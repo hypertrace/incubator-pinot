@@ -29,11 +29,38 @@ import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 import org.testng.collections.Lists;
 
+import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.expectThrows;
+
 
 /**
  * Tests Groovy functions for transforming schema columns
  */
 public class GroovyFunctionEvaluatorTest {
+
+  @Test
+  public void testIngestionCompilationGate() {
+    String expression = "Groovy({value + 1}, value)";
+    GroovyFunctionEvaluator evaluator = new GroovyFunctionEvaluator(expression);
+    assertEquals(evaluator.evaluate(new Object[]{1}), 2);
+    try {
+      GroovyFunctionEvaluator.setIngestionGroovyDisabled(true);
+      for (String script : List.of(expression, "Groovy({not valid groovy!!!})")) {
+        assertEquals(expectThrows(IllegalStateException.class, () -> new GroovyFunctionEvaluator(script)).getMessage(),
+            "Groovy ingestion compilation is disabled");
+        assertEquals(expectThrows(IllegalStateException.class,
+            () -> GroovyFunctionEvaluator.parseGroovyScript(script)).getMessage(),
+            "Groovy ingestion compilation is disabled");
+      }
+      assertEquals(evaluator.evaluate(new Object[]{2}), 3);
+
+      GroovyFunctionEvaluator.setIngestionGroovyDisabled(false);
+      GroovyFunctionEvaluator.parseGroovyScript(expression);
+      assertEquals(new GroovyFunctionEvaluator(expression).evaluate(new Object[]{3}), 4);
+    } finally {
+      GroovyFunctionEvaluator.setIngestionGroovyDisabled(false);
+    }
+  }
 
   @Test(dataProvider = "groovyFunctionEvaluationDataProvider")
   public void testGroovyFunctionEvaluation(String transformFunction, List<String> arguments, GenericRow genericRow,

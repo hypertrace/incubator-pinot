@@ -21,7 +21,7 @@ package org.apache.pinot.controller.api;
 import java.io.IOException;
 import java.util.List;
 import org.apache.pinot.client.admin.PinotAdminClient;
-import org.apache.pinot.common.evaluator.GroovyFunctionEvaluator;
+import org.apache.pinot.segment.local.function.GroovyFunctionEvaluator;
 import org.apache.pinot.common.utils.SimpleHttpResponse;
 import org.apache.pinot.controller.ControllerConf;
 import org.apache.pinot.controller.helix.ControllerTest;
