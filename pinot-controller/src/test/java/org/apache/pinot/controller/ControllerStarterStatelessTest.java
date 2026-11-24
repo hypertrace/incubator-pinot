@@ -22,7 +22,6 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import org.apache.helix.HelixManager;
 import org.apache.helix.model.ClusterConfig;
@@ -52,6 +51,29 @@ import static org.testng.Assert.fail;
 
 @Test(groups = "stateless")
 public class ControllerStarterStatelessTest extends ControllerTest {
+  private static class Policy {
+    private final Map<String, String> _settings;
+    private final boolean _disabled;
+
+    private Policy(Map<String, String> settings, boolean disabled) {
+      _settings = settings;
+      _disabled = disabled;
+    }
+
+    private Map<String, String> settings() {
+      return _settings;
+    }
+
+    private boolean disabled() {
+      return _disabled;
+    }
+
+    @Override
+    public String toString() {
+      return "Policy{settings=" + _settings + ", disabled=" + _disabled + '}';
+    }
+  }
+
   private final Map<String, Object> _configOverride = new HashMap<>();
 
   @Override
@@ -61,9 +83,6 @@ public class ControllerStarterStatelessTest extends ControllerTest {
 
   @Test
   public void testClusterIngestionGroovyPolicyAtStartup() {
-    record Policy(Map<String, String> settings, boolean disabled) {
-    }
-
     List<Policy> policies = List.of(
         new Policy(Map.of(), true),
         new Policy(Map.of(DISABLE_GROOVY, " FaLsE "), false),

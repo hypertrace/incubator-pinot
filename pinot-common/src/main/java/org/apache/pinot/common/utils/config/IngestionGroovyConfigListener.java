@@ -22,7 +22,6 @@ import java.util.Map;
 import java.util.Set;
 import org.apache.helix.HelixManager;
 import org.apache.pinot.common.config.DefaultClusterConfigChangeHandler;
-import org.apache.pinot.segment.local.function.GroovyFunctionEvaluator;
 import org.apache.pinot.spi.config.provider.PinotClusterConfigChangeListener;
 import org.apache.pinot.spi.utils.CommonConstants.Groovy;
 
@@ -32,6 +31,8 @@ import org.apache.pinot.spi.utils.CommonConstants.Groovy;
 /// Missing, removed, and invalid values disable new ingestion compilation; only `false` enables it. Query Groovy
 /// and previously compiled scripts retain their own behavior. Thread-safe: updates publish through a volatile flag.
 public class IngestionGroovyConfigListener implements PinotClusterConfigChangeListener {
+  private static volatile boolean _ingestionGroovyDisabled;
+
   @Override
   public void onChange(Set<String> changedConfigs, Map<String, String> clusterConfigs) {
     applyClusterConfig(clusterConfigs);
@@ -39,8 +40,16 @@ public class IngestionGroovyConfigListener implements PinotClusterConfigChangeLi
 
   /// Applies a raw cluster snapshot before a server or minion starts ingestion or query processing.
   public static void applyClusterConfig(Map<String, String> clusterConfigs) {
-    GroovyFunctionEvaluator.setIngestionGroovyDisabled(
-        Groovy.isIngestionGroovyDisabled(clusterConfigs.get(Groovy.DISABLE_INGESTION_GROOVY)));
+    _ingestionGroovyDisabled =
+        Groovy.isIngestionGroovyDisabled(clusterConfigs.get(Groovy.DISABLE_INGESTION_GROOVY));
+  }
+
+  public static boolean isIngestionGroovyDisabled() {
+    return _ingestionGroovyDisabled;
+  }
+
+  public static void setIngestionGroovyDisabled(boolean disabled) {
+    _ingestionGroovyDisabled = disabled;
   }
 
   /// Subscribes a runtime role to cluster updates. On failure, disables ingestion compilation, disconnects the
