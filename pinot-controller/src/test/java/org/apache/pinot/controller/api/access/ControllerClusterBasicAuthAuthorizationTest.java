@@ -24,7 +24,7 @@ import java.util.Map;
 import javax.ws.rs.core.HttpHeaders;
 import org.apache.commons.lang3.tuple.Pair;
 import org.apache.helix.zookeeper.datamodel.ZNRecord;
-import org.apache.pinot.common.auth.BasicAuthTokenUtils;
+import org.apache.pinot.common.auth.BasicAuthUtils;
 import org.apache.pinot.common.exception.HttpErrorStatusException;
 import org.apache.pinot.controller.ControllerConf;
 import org.apache.pinot.controller.helix.ControllerTest;
@@ -310,7 +310,7 @@ public class ControllerClusterBasicAuthAuthorizationTest extends ControllerTest 
   }
 
   private static Map<String, String> authHeaders(String username, String password) {
-    return Map.of(HttpHeaders.AUTHORIZATION, BasicAuthTokenUtils.toBasicAuthToken(username, password));
+    return Map.of(HttpHeaders.AUTHORIZATION, BasicAuthUtils.toBasicAuthToken(username, password));
   }
 
   private static int getStatus(String url, Map<String, String> headers) {

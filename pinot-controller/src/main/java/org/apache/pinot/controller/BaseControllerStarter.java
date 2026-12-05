@@ -92,6 +92,7 @@ import org.apache.pinot.controller.api.access.AccessControlFactory;
 import org.apache.pinot.controller.api.events.MetadataEventNotifierFactory;
 import org.apache.pinot.controller.api.resources.ControllerFilePathProvider;
 import org.apache.pinot.controller.api.resources.InvalidControllerConfigException;
+import org.apache.pinot.controller.api.upload.SegmentUploadSourcePolicy;
 import org.apache.pinot.controller.cursors.ResponseStoreCleaner;
 import org.apache.pinot.controller.helix.RealtimeConsumerMonitor;
 import org.apache.pinot.controller.helix.SegmentStatusChecker;
@@ -224,6 +225,7 @@ public abstract class BaseControllerStarter implements ServiceStartable {
     boolean ingestionGroovyDisabled = _config.getProperty(ControllerConf.DISABLE_GROOVY,
         ControllerConf.DEFAULT_DISABLE_GROOVY);
     _config.setClusterIngestionGroovyDisabled(ingestionGroovyDisabled);
+    SegmentUploadSourcePolicy.validateConfiguredSources(_config);
 
     PinotInsecureMode.setPinotInInsecureMode(Boolean.valueOf(
         _config.getProperty(CommonConstants.CONFIG_OF_PINOT_INSECURE_MODE,

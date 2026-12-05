@@ -294,6 +294,8 @@ public class ControllerConf extends PinotConfiguration {
   // Amount of the time the segment can take from the beginning of upload to the end of upload. Used when parallel push
   // protection is enabled. If the upload does not finish within the timeout, next upload can override the previous one.
   private static final String SEGMENT_UPLOAD_TIMEOUT_IN_MILLIS = "controller.segment.upload.timeoutInMillis";
+  /// Comma-separated trusted source prefixes for segment uploads, optionally scoped as rawTableName=URI.
+  public static final String SEGMENT_UPLOAD_ALLOWED_SOURCES = "controller.segment.upload.allowedSources";
   private static final String REALTIME_SEGMENT_METADATA_COMMIT_NUMLOCKS =
       "controller.realtime.segment.metadata.commit.numLocks";
   private static final String ENABLE_STORAGE_QUOTA_CHECK = "controller.enable.storage.quota.check";
@@ -964,6 +966,30 @@ public class ControllerConf extends PinotConfiguration {
 
   public void setSegmentUploadTimeoutInMillis(long segmentUploadTimeoutInMillis) {
     setProperty(SEGMENT_UPLOAD_TIMEOUT_IN_MILLIS, segmentUploadTimeoutInMillis);
+  }
+
+  public List<String> getSegmentUploadAllowedSources(@Nullable String rawTableName) {
+    return getSegmentUploadAllowedSources(rawTableName, false);
+  }
+
+  public List<String> getAllSegmentUploadAllowedSources() {
+    return getSegmentUploadAllowedSources(null, true);
+  }
+
+  private List<String> getSegmentUploadAllowedSources(@Nullable String rawTableName, boolean includeAllTables) {
+    List<String> allowed = new ArrayList<>();
+    for (String entry : getProperty(SEGMENT_UPLOAD_ALLOWED_SOURCES, List.of())) {
+      int selector = entry.indexOf('=');
+      int scheme = entry.indexOf(':');
+      if (selector < 0 || (scheme >= 0 && scheme < selector)) {
+        allowed.add(entry);
+      } else if (selector == 0) {
+        throw new IllegalArgumentException("Empty table name in " + SEGMENT_UPLOAD_ALLOWED_SOURCES);
+      } else if (includeAllTables || entry.substring(0, selector).equals(rawTableName)) {
+        allowed.add(entry.substring(selector + 1));
+      }
+    }
+    return allowed;
   }
 
   public int getRealtimeSegmentMetadataCommitNumLocks() {

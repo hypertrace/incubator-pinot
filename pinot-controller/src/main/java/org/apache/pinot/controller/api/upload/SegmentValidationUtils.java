@@ -18,11 +18,14 @@
  */
 package org.apache.pinot.controller.api.upload;
 
+import java.net.URI;
 import javax.ws.rs.core.Response;
 import org.apache.pinot.controller.api.exception.ControllerApplicationException;
 import org.apache.pinot.controller.validation.StorageQuotaChecker;
 import org.apache.pinot.segment.spi.SegmentMetadata;
 import org.apache.pinot.spi.config.table.TableConfig;
+import org.apache.pinot.spi.filesystem.PinotFS;
+import org.apache.pinot.spi.filesystem.PinotFSFactory;
 import org.apache.pinot.spi.utils.TimeUtils;
 import org.joda.time.Interval;
 import org.slf4j.Logger;
@@ -37,6 +40,20 @@ public class SegmentValidationUtils {
   }
 
   private static final Logger LOGGER = LoggerFactory.getLogger(SegmentValidationUtils.class);
+
+  public static long getSegmentSizeFromFile(URI source) {
+    String scheme = source.getScheme();
+    if ("http".equalsIgnoreCase(scheme) || "https".equalsIgnoreCase(scheme)) {
+      return -1;
+    }
+    try {
+      PinotFS pinotFS = PinotFSFactory.create(scheme);
+      return pinotFS.length(source);
+    } catch (Exception e) {
+      LOGGER.warn("Could not determine segment source size ({}): {}", scheme, e.getClass().getSimpleName());
+      return -1;
+    }
+  }
 
   public static void validateTimeInterval(SegmentMetadata segmentMetadata, TableConfig tableConfig) {
     Interval timeInterval = segmentMetadata.getTimeInterval();

@@ -18,14 +18,21 @@
  */
 package org.apache.pinot.common.utils.fetcher;
 
+import com.sun.net.httpserver.HttpServer;
 import java.io.File;
+import java.net.InetSocketAddress;
 import java.net.URI;
+import java.nio.file.Files;
 import java.util.List;
 import java.util.function.Supplier;
 import org.apache.commons.io.FileUtils;
+import org.apache.hc.core5.http.HttpStatus;
+import org.apache.pinot.common.exception.HttpErrorStatusException;
 import org.apache.pinot.common.utils.FileUploadDownloadClient;
 import org.apache.pinot.spi.env.PinotConfiguration;
 import org.apache.pinot.spi.utils.retry.AttemptsExceededException;
+import org.apache.pinot.spi.utils.retry.RetriableOperationException;
+import org.testng.Assert;
 import org.testng.annotations.BeforeClass;
 import org.testng.annotations.Test;
 
@@ -111,5 +118,40 @@ public class HttpSegmentFetcherTest {
     HttpSegmentFetcher segmentFetcher = getSegmentFetcher(client);
     List<URI> uris = List.of();
     segmentFetcher.fetchSegmentToLocal(SEGMENT_NAME, () -> uris, SEGMENT_FILE);
+  }
+
+  @Test
+  public void testUploadFetchDoesNotFollowRedirects()
+      throws Exception {
+    HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+    File dest = Files.createTempFile("upload-segment", ".tar.gz").toFile();
+    try (FileUploadDownloadClient client = new FileUploadDownloadClient()) {
+      server.createContext("/redirect", exchange -> {
+        exchange.getResponseHeaders().set("Location", "/segment");
+        exchange.sendResponseHeaders(HttpStatus.SC_MOVED_TEMPORARILY, -1);
+        exchange.close();
+      });
+      server.createContext("/segment", exchange -> {
+        exchange.sendResponseHeaders(HttpStatus.SC_OK, 1);
+        exchange.getResponseBody().write(0);
+        exchange.close();
+      });
+      server.start();
+      HttpSegmentFetcher fetcher = getSegmentFetcher(client);
+      URI redirect = URI.create("http://127.0.0.1:" + server.getAddress().getPort() + "/redirect");
+
+      RetriableOperationException exception = Assert.expectThrows(RetriableOperationException.class,
+          () -> fetcher.fetchSegmentToLocalForUpload(redirect, dest));
+      Assert.assertTrue(exception.getCause() instanceof HttpErrorStatusException);
+      Assert.assertEquals(((HttpErrorStatusException) exception.getCause()).getStatusCode(),
+          HttpStatus.SC_MOVED_TEMPORARILY);
+      Assert.assertEquals(dest.length(), 0L);
+
+      fetcher.fetchSegmentToLocal(redirect, dest);
+      Assert.assertEquals(dest.length(), 1L);
+    } finally {
+      server.stop(0);
+      FileUtils.deleteQuietly(dest);
+    }
   }
 }

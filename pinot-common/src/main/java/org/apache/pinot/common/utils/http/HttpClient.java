@@ -393,17 +393,25 @@ public class HttpClient implements AutoCloseable {
    */
   public int downloadFile(URI uri, int socketTimeoutMs, File dest, AuthProvider authProvider, List<Header> httpHeaders)
       throws IOException, HttpErrorStatusException {
+    return downloadFile(uri, socketTimeoutMs, dest, authProvider, httpHeaders, true);
+  }
+
+  public int downloadFile(URI uri, int socketTimeoutMs, File dest, AuthProvider authProvider,
+      List<Header> httpHeaders, boolean followRedirects)
+      throws IOException, HttpErrorStatusException {
     ClassicHttpRequest request = getDownloadFileRequest(uri, authProvider, httpHeaders);
 
-    RequestConfig requestConfig =
-        RequestConfig.custom().setResponseTimeout(Timeout.ofMilliseconds(socketTimeoutMs)).build();
+    RequestConfig requestConfig = RequestConfig.custom().setResponseTimeout(Timeout.ofMilliseconds(socketTimeoutMs))
+        .setRedirectsEnabled(followRedirects).build();
     HttpClientContext clientContext = HttpClientContext.create();
     clientContext.setRequestConfig(requestConfig);
 
     try (CloseableHttpResponse response = _httpClient.execute(request, clientContext)) {
       int statusCode = response.getCode();
       if (statusCode >= 300) {
-        throw new HttpErrorStatusException(HttpClient.getErrorMessage(request, response), statusCode);
+        String message = followRedirects ? HttpClient.getErrorMessage(request, response)
+            : "Unexpected HTTP download status: " + statusCode;
+        throw new HttpErrorStatusException(message, statusCode);
       }
 
       HttpEntity entity = response.getEntity();
