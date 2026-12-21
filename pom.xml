@@ -152,7 +152,7 @@
       JsonNode / JsonParser / TypeReference) is binary compatible with parquet-hadoop/column 1.15.2,
       so the rest of parquet stays on 1.15.2.
     -->
-    <parquet.jackson.version>1.18.0</parquet.jackson.version>
+    <parquet.jackson.version>1.18.2</parquet.jackson.version>
     <orc.version>1.9.5</orc.version>
     <hive.version>2.8.1</hive.version>
     <helix.version>1.3.2</helix.version>
@@ -246,6 +246,7 @@
     <httpcore5.version>5.4.3</httpcore5.version>
 
     <!-- Google Libraries -->
+    <guava.version>33.7.2-jre</guava.version>
     <protobuf.version>3.25.5</protobuf.version>
     <grpc.version>1.69.0</grpc.version>
     <google.cloud.libraries.version>26.52.0</google.cloud.libraries.version>
@@ -265,6 +266,8 @@
     <wildfly.version>2.0.1</wildfly.version>
     <jettison.version>1.5.4</jettison.version>
     <nimbus-jose-jwt.version>10.0.2</nimbus-jose-jwt.version>
+    <jose4j.version>0.9.6</jose4j.version>
+    <hadoop-shaded-guava.version>1.6.0</hadoop-shaded-guava.version>
     <dnsjava.version>3.6.2</dnsjava.version>
     <eclipse.jetty.version>9.4.58.v20250814</eclipse.jetty.version>
     <woodstox.version>7.1.0</woodstox.version>
@@ -1211,6 +1214,11 @@
       </dependency>
 
       <!-- Google Libraries -->
+      <dependency>
+        <groupId>com.google.guava</groupId>
+        <artifactId>guava</artifactId>
+        <version>${guava.version}</version>
+      </dependency>
       <!-- protobuf-bom -->
       <dependency>
         <groupId>com.google.protobuf</groupId>
@@ -1457,6 +1465,11 @@
         <groupId>org.apache.hadoop.thirdparty</groupId>
         <artifactId>hadoop-shaded-protobuf_3_25</artifactId>
         <version>1.4.0</version>
+      </dependency>
+      <dependency>
+        <groupId>org.apache.hadoop.thirdparty</groupId>
+        <artifactId>hadoop-shaded-guava</artifactId>
+        <version>${hadoop-shaded-guava.version}</version>
       </dependency>
 
       <!-- Metrics -->
@@ -1868,6 +1881,11 @@
         <groupId>com.nimbusds</groupId>
         <artifactId>nimbus-jose-jwt</artifactId>
         <version>${nimbus-jose-jwt.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>org.bitbucket.b_c</groupId>
+        <artifactId>jose4j</artifactId>
+        <version>${jose4j.version}</version>
       </dependency>
       <dependency>
         <groupId>dnsjava</groupId>
