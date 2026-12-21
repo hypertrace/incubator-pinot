@@ -31,9 +31,7 @@ import org.apache.pinot.spi.utils.IngestionConfigUtils;
 import org.slf4j.Logger;
 
 
-/**
- * Factory for the SegmentCommitter interface
- */
+/// Factory for the SegmentCommitter interface
 public class SegmentCommitterFactory {
   private static Logger _logger;
   private final ServerSegmentCompletionProtocolHandler _protocolHandler;
@@ -81,8 +79,10 @@ public class SegmentCommitterFactory {
 
     if (PauselessConsumptionUtils.isPauselessEnabled(_tableConfig)) {
       return new PauselessSegmentCommitter(_logger, _protocolHandler, params, segmentUploader,
-          peerSegmentDownloadScheme);
+          peerSegmentDownloadScheme, _serverMetrics);
     }
-    return new SplitSegmentCommitter(_logger, _protocolHandler, params, segmentUploader, peerSegmentDownloadScheme);
+    return new SplitSegmentCommitter(_logger, _protocolHandler, params, segmentUploader, peerSegmentDownloadScheme,
+        instanceDataManagerConfig.isUploadSegmentMetadataTarGz(),
+        instanceDataManagerConfig.getUploadSegmentMetadataTarGzTimeoutMs(), _serverMetrics);
   }
 }

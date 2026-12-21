@@ -25,7 +25,9 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import javax.annotation.Nullable;
+import org.apache.calcite.rel.core.JoinRelType;
 import org.apache.pinot.common.utils.DataSchema;
+import org.apache.pinot.core.data.table.Key;
 import org.apache.pinot.query.planner.partitioning.KeySelector;
 import org.apache.pinot.query.planner.partitioning.KeySelectorFactory;
 import org.apache.pinot.query.planner.plannode.JoinNode;
@@ -39,30 +41,48 @@ import org.apache.pinot.query.runtime.operator.join.ObjectLookupTable;
 import org.apache.pinot.query.runtime.plan.OpChainExecutionContext;
 
 
-/**
- * This {@code HashJoinOperator} join algorithm with join keys. Right table is materialized into a hash table.
- */
+/// This `HashJoinOperator` join algorithm with join keys. Right table is materialized into a hash table.
 // TODO: Support memory size based resource limit.
 @SuppressWarnings("unchecked")
 public class HashJoinOperator extends BaseJoinOperator {
   private static final String EXPLAIN_NAME = "HASH_JOIN";
+  private static final String ADD_ROWS_TO_RIGHT_TABLE_SCOPE = "HashJoinOperator#addRowsToRightTable";
+  private static final String BUILD_JOINED_ROWS_SCOPE = "HashJoinOperator#buildJoinedRows";
+  private static final String BUILD_NON_MATCH_RIGHT_ROWS_SCOPE = "HashJoinOperator#buildNonMatchRightRows";
 
   // Placeholder for BitSet in _matchedRightRows when all keys are unique in the right table.
-  private static final BitSet BIT_SET_PLACEHOLDER = new BitSet(0);
+  protected static final BitSet BIT_SET_PLACEHOLDER = new BitSet(0);
 
-  private final KeySelector<?> _leftKeySelector;
-  private final KeySelector<?> _rightKeySelector;
+  protected final KeySelector<?> _leftKeySelector;
+  protected final KeySelector<?> _rightKeySelector;
   @Nullable
-  private LookupTable _rightTable;
+  protected LookupTable _rightTable;
   // Track matched right rows for right join and full join to output non-matched right rows.
   // TODO: Revisit whether we should use IntList or RoaringBitmap for smaller memory footprint.
   // TODO: Optimize this
   @Nullable
-  private Map<Object, BitSet> _matchedRightRows;
+  protected Map<Object, BitSet> _matchedRightRows;
+  // Store null key rows separately for RIGHT and FULL JOINs
+  @Nullable
+  private List<Object[]> _nullKeyRightRows;
 
   public HashJoinOperator(OpChainExecutionContext context, MultiStageOperator leftInput, DataSchema leftSchema,
       MultiStageOperator rightInput, JoinNode node) {
     super(context, leftInput, leftSchema, rightInput, node);
+    List<Integer> leftKeys = node.getLeftKeys();
+    Preconditions.checkState(!leftKeys.isEmpty(), "Hash join operator requires join keys");
+    _leftKeySelector = KeySelectorFactory.getKeySelector(leftKeys);
+    _rightKeySelector = KeySelectorFactory.getKeySelector(node.getRightKeys());
+    _rightTable = createLookupTable(leftKeys, leftSchema);
+    _matchedRightRows = needUnmatchedRightRows() ? new HashMap<>() : null;
+    // Initialize _nullKeyRightRows for both RIGHT and FULL JOINs
+    _nullKeyRightRows = needUnmatchedRightRows() ? new ArrayList<>() : null;
+  }
+
+  /// Constructor that takes the schema for NonEquiEvaluator as an argument
+  public HashJoinOperator(OpChainExecutionContext context, MultiStageOperator leftInput, DataSchema leftSchema,
+      MultiStageOperator rightInput, JoinNode node, DataSchema nonEquiEvaluationSchema) {
+    super(context, leftInput, leftSchema, rightInput, node, nonEquiEvaluationSchema);
     List<Integer> leftKeys = node.getLeftKeys();
     Preconditions.checkState(!leftKeys.isEmpty(), "Hash join operator requires join keys");
     _leftKeySelector = KeySelectorFactory.getKeySelector(leftKeys);
@@ -98,8 +118,36 @@ public class HashJoinOperator extends BaseJoinOperator {
   protected void addRowsToRightTable(List<Object[]> rows) {
     assert _rightTable != null : "Right table should not be null when adding rows";
     for (Object[] row : rows) {
-      _rightTable.addRow(_rightKeySelector.getKey(row), row);
+      Object key = _rightKeySelector.getKey(row);
+      // Skip rows with null join keys - they should not participate in equi-joins per SQL standard
+      if (isNullKey(key)) {
+        // For RIGHT and FULL JOIN, we need to preserve null key rows for the final output
+        if (_nullKeyRightRows != null) {
+          _nullKeyRightRows.add(row);
+        }
+        continue;
+      }
+      checkTerminationAndSampleUsagePeriodically(_rightTable.size(), ADD_ROWS_TO_RIGHT_TABLE_SCOPE);
+      _rightTable.addRow(key, row);
     }
+  }
+
+  /// Check if a join key contains null values. In SQL standard, null keys should not match in equi-joins.
+  private boolean isNullKey(Object key) {
+    if (key == null) {
+      return true;
+    }
+    if (key instanceof Key) {
+      Object[] components = ((Key) key).getValues();
+      for (Object comp : components) {
+        if (comp == null) {
+          return true;
+        }
+      }
+      return false;
+    }
+    // For single keys (non-composite), key == null is already checked above
+    return false;
   }
 
   @Override
@@ -109,9 +157,15 @@ public class HashJoinOperator extends BaseJoinOperator {
   }
 
   @Override
-  protected void onEosProduced() {
+  protected void releaseBuffers() {
     _rightTable = null;
     _matchedRightRows = null;
+    _nullKeyRightRows = null;
+  }
+
+  @Override
+  protected boolean hasBufferedState() {
+    return _rightTable != null || _matchedRightRows != null || _nullKeyRightRows != null;
   }
 
   @Override
@@ -132,6 +186,17 @@ public class HashJoinOperator extends BaseJoinOperator {
     }
   }
 
+  private boolean handleNullKey(Object key, Object[] leftRow, List<Object[]> rows) {
+    if (isNullKey(key)) {
+      // For INNER joins, don't add anything when key is null
+      if (_joinType == JoinRelType.LEFT || _joinType == JoinRelType.FULL) {
+        handleUnmatchedLeftRow(leftRow, rows);
+      }
+      return true;
+    }
+    return false;
+  }
+
   private List<Object[]> buildJoinedDataBlockUniqueKeys(MseBlock.Data leftBlock) {
     assert _rightTable != null : "Right table should not be null when building joined rows";
     List<Object[]> leftRows = leftBlock.asRowHeap().getRows();
@@ -139,16 +204,22 @@ public class HashJoinOperator extends BaseJoinOperator {
 
     for (Object[] leftRow : leftRows) {
       Object key = _leftKeySelector.getKey(leftRow);
+      // Skip rows with null join keys - they should not participate in equi-joins per SQL standard
+      if (handleNullKey(key, leftRow, rows)) {
+        continue;
+      }
       Object[] rightRow = (Object[]) _rightTable.lookup(key);
       if (rightRow == null) {
         handleUnmatchedLeftRow(leftRow, rows);
       } else {
-        Object[] resultRow = joinRow(leftRow, rightRow);
-        if (matchNonEquiConditions(resultRow)) {
+        List<Object> resultRowView = joinRowView(leftRow, rightRow);
+        if (matchNonEquiConditions(resultRowView)) {
           if (isMaxRowsLimitReached(rows.size())) {
             break;
           }
-          rows.add(resultRow);
+          // defer copying of the content until row matches
+          checkTerminationAndSampleUsagePeriodically(rows.size(), BUILD_JOINED_ROWS_SCOPE);
+          rows.add(resultRowView.toArray());
           if (_matchedRightRows != null) {
             _matchedRightRows.put(key, BIT_SET_PLACEHOLDER);
           }
@@ -168,6 +239,10 @@ public class HashJoinOperator extends BaseJoinOperator {
 
     for (Object[] leftRow : leftRows) {
       Object key = _leftKeySelector.getKey(leftRow);
+      // Skip rows with null join keys - they should not participate in equi-joins per SQL standard
+      if (handleNullKey(key, leftRow, rows)) {
+        continue;
+      }
       List<Object[]> rightRows = (List<Object[]>) _rightTable.lookup(key);
       if (rightRows == null) {
         handleUnmatchedLeftRow(leftRow, rows);
@@ -176,13 +251,14 @@ public class HashJoinOperator extends BaseJoinOperator {
         boolean hasMatchForLeftRow = false;
         int numRightRows = rightRows.size();
         for (int i = 0; i < numRightRows; i++) {
-          Object[] resultRow = joinRow(leftRow, rightRows.get(i));
-          if (matchNonEquiConditions(resultRow)) {
+          List<Object> resultRowView = joinRowView(leftRow, rightRows.get(i));
+          if (matchNonEquiConditions(resultRowView)) {
             if (isMaxRowsLimitReached(rows.size())) {
               maxRowsLimitReached = true;
               break;
             }
-            rows.add(resultRow);
+            checkTerminationAndSampleUsagePeriodically(rows.size(), BUILD_JOINED_ROWS_SCOPE);
+            rows.add(resultRowView.toArray());
             hasMatchForLeftRow = true;
             if (_matchedRightRows != null) {
               _matchedRightRows.computeIfAbsent(key, k -> new BitSet(numRightRows)).set(i);
@@ -206,6 +282,7 @@ public class HashJoinOperator extends BaseJoinOperator {
       if (isMaxRowsLimitReached(rows.size())) {
         return;
       }
+      checkTerminationAndSampleUsagePeriodically(rows.size(), BUILD_JOINED_ROWS_SCOPE);
       rows.add(joinRow(leftRow, null));
     }
   }
@@ -217,8 +294,8 @@ public class HashJoinOperator extends BaseJoinOperator {
 
     for (Object[] leftRow : leftRows) {
       Object key = _leftKeySelector.getKey(leftRow);
-      // SEMI-JOIN only checks existence of the key
       if (_rightTable.containsKey(key)) {
+        checkTerminationAndSampleUsagePeriodically(rows.size(), BUILD_JOINED_ROWS_SCOPE);
         rows.add(leftRow);
       }
     }
@@ -233,8 +310,8 @@ public class HashJoinOperator extends BaseJoinOperator {
 
     for (Object[] leftRow : leftRows) {
       Object key = _leftKeySelector.getKey(leftRow);
-      // ANTI-JOIN only checks non-existence of the key
       if (!_rightTable.containsKey(key)) {
+        checkTerminationAndSampleUsagePeriodically(rows.size(), BUILD_JOINED_ROWS_SCOPE);
         rows.add(leftRow);
       }
     }
@@ -251,6 +328,7 @@ public class HashJoinOperator extends BaseJoinOperator {
       for (Map.Entry<Object, Object> entry : _rightTable.entrySet()) {
         Object[] rightRow = (Object[]) entry.getValue();
         if (!_matchedRightRows.containsKey(entry.getKey())) {
+          checkTerminationAndSampleUsagePeriodically(rows.size(), BUILD_NON_MATCH_RIGHT_ROWS_SCOPE);
           rows.add(joinRow(null, rightRow));
         }
       }
@@ -260,15 +338,24 @@ public class HashJoinOperator extends BaseJoinOperator {
         BitSet matchedIndices = _matchedRightRows.get(entry.getKey());
         if (matchedIndices == null) {
           for (Object[] rightRow : rightRows) {
+            checkTerminationAndSampleUsagePeriodically(rows.size(), BUILD_NON_MATCH_RIGHT_ROWS_SCOPE);
             rows.add(joinRow(null, rightRow));
           }
         } else {
           int numRightRows = rightRows.size();
           int unmatchedIndex = 0;
           while ((unmatchedIndex = matchedIndices.nextClearBit(unmatchedIndex)) < numRightRows) {
+            checkTerminationAndSampleUsagePeriodically(rows.size(), BUILD_NON_MATCH_RIGHT_ROWS_SCOPE);
             rows.add(joinRow(null, rightRows.get(unmatchedIndex++)));
           }
         }
+      }
+    }
+    // Add unmatched null key rows from right side for RIGHT and FULL JOIN
+    if (_nullKeyRightRows != null) {
+      for (Object[] nullKeyRow : _nullKeyRightRows) {
+        checkTerminationAndSampleUsagePeriodically(rows.size(), BUILD_NON_MATCH_RIGHT_ROWS_SCOPE);
+        rows.add(joinRow(null, nullKeyRow));
       }
     }
     return rows;

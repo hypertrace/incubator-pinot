@@ -26,6 +26,7 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.stream.Collectors;
+import org.apache.commons.io.FileUtils;
 import org.apache.commons.lang3.tuple.Pair;
 import org.apache.pinot.spi.config.table.TableConfig;
 import org.apache.pinot.spi.data.Schema;
@@ -33,7 +34,6 @@ import org.apache.pinot.spi.env.PinotConfiguration;
 import org.apache.pinot.spi.utils.CommonConstants;
 import org.apache.pinot.util.TestUtils;
 import org.intellij.lang.annotations.Language;
-import org.testcontainers.shaded.org.apache.commons.io.FileUtils;
 import org.testng.Assert;
 import org.testng.annotations.AfterClass;
 import org.testng.annotations.BeforeClass;
@@ -127,18 +127,90 @@ public class SpoolIntegrationTest extends BaseClusterIntegrationTest
     checkSpoolSame(parsed, 4, 3, 7);
   }
 
-  /**
-   * Test a complex with nested spools.
-   * <p>
-   * Don't try to understand the query, just check that the spools are correct.
-   * This query is an actual simplification of a query used in production.
-   * It was the way we detected problems fixed in <a href="https://github.com/apache/pinot/pull/15135">#15135</a>.
-   * <p>
-   * This test was disabled after upgrading Calcite to 1.39.0 which introduces an optimization that removes some of the
-   * "nested spools" that this test expects. We should consider replacing the query in this test with a different one
-   * that doesn't get optimized similarly. In the long term, we should allow providing hints that disable such
-   * optimizations that would prevent spooling.
-   */
+  /// The query of [#intermediateSpool()] spools stage 4 into the probe input of the join and, through an aggregate,
+  /// into its build input. The join reads the probe input only after the build input finishes, so with a full probe
+  /// mailbox the shared stage stops and the build input never finishes. `auto` must refuse that spool.
+  @Test
+  public void autoRejectsSpoolThatCanBlock()
+      throws Exception {
+    JsonNode jsonNode = postQuery("SET useSpools = 'auto';\n"
+        + "SET spoolsFeedback = true;\n"
+        + "WITH group_and_sum AS (\n"
+        + "  SELECT ArrTimeBlk, Dest, SUM(ArrTime) AS ArrTime\n"
+        + "  FROM mytable\n"
+        + "  GROUP BY ArrTimeBlk, Dest\n"
+        + "  limit 1000\n"
+        + "),\n"
+        + "aggregated_data AS (\n"
+        + "  SELECT Dest, SUM(ArrTime) AS ArrTime\n"
+        + "  FROM group_and_sum\n"
+        + "  GROUP BY Dest\n"
+        + ")\n"
+        + "SELECT s.Dest, s.ArrTime, o.ArrTime AS ArrTime2\n"
+        + "FROM group_and_sum s\n"
+        + "JOIN aggregated_data o\n"
+        + "ON s.Dest = o.Dest\n"
+        + "LIMIT 1");
+    assertNoError(jsonNode);
+    JsonNode spools = jsonNode.get("responseMetadata").get("spools");
+    Assert.assertEquals(spools.get("mode").asText(), "auto", spools.toString());
+    // The shared intermediate stage is refused. The leaf stage below it can still be shared, because both of its
+    // consumers aggregate it, so this test does not assert that no spool is applied.
+    Assert.assertTrue(hasOutcome(spools, "REJECTED_BY_GUARD"), spools.toString());
+  }
+
+  /// Both consumers of the shared stage aggregate it, so each consumer reads the whole shared stage before the join
+  /// waits for any input. `auto` must apply that spool, and the result must not change.
+  @Test
+  public void autoAppliesSpoolWhenConsumersAggregate()
+      throws Exception {
+    // The ORDER BY makes g deterministic. Without it, each copy of g can keep a different set of 1000 groups when
+    // spools are off, so the results differ for a reason that has nothing to do with spools.
+    String query = "WITH g AS (\n"
+        + "  SELECT ArrTimeBlk, Dest, SUM(ArrTime) AS ArrTime\n"
+        + "  FROM mytable\n"
+        + "  GROUP BY ArrTimeBlk, Dest\n"
+        + "  ORDER BY ArrTimeBlk, Dest\n"
+        + "  LIMIT 1000\n"
+        + ")\n"
+        + "SELECT a.Dest, a.s, b.m\n"
+        // Both consumers read the same columns of g. Otherwise the planner prunes each copy of g to different columns,
+        // and the two copies are not equivalent.
+        + "FROM (SELECT Dest, SUM(ArrTime) AS s FROM g GROUP BY Dest) a\n"
+        + "JOIN (SELECT Dest, MAX(ArrTime) AS m FROM g GROUP BY Dest) b\n"
+        + "ON a.Dest = b.Dest\n"
+        + "ORDER BY a.Dest\n"
+        + "LIMIT 10000";
+    JsonNode withSpools = postQuery("SET useSpools = 'auto';\nSET spoolsFeedback = true;\n" + query);
+    assertNoError(withSpools);
+    JsonNode spools = withSpools.get("responseMetadata").get("spools");
+    Assert.assertTrue(hasOutcome(spools, "APPLIED"), spools.toString());
+    Assert.assertFalse(hasOutcome(spools, "REJECTED_BY_GUARD"), spools.toString());
+
+    JsonNode withoutSpools = postQuery("SET useSpools = 'off';\n" + query);
+    assertNoError(withoutSpools);
+    Assert.assertEquals(withSpools.get("resultTable").get("rows"), withoutSpools.get("resultTable").get("rows"));
+  }
+
+  private static boolean hasOutcome(JsonNode spools, String outcome) {
+    for (JsonNode substitution : spools.get("substitutions")) {
+      if (substitution.get("outcome").asText().equals(outcome)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /// Test a complex with nested spools.
+  ///
+  /// Don't try to understand the query, just check that the spools are correct.
+  /// This query is an actual simplification of a query used in production.
+  /// It was the way we detected problems fixed in [#15135](https://github.com/apache/pinot/pull/15135).
+  ///
+  /// This test was disabled after upgrading Calcite to 1.39.0 which introduces an optimization that removes some of the
+  /// "nested spools" that this test expects. We should consider replacing the query in this test with a different one
+  /// that doesn't get optimized similarly. In the long term, we should allow providing hints that disable such
+  /// optimizations that would prevent spooling.
   @Test(enabled = false)
   public void testNestedSpools()
       throws Exception {
@@ -239,11 +311,9 @@ public class SpoolIntegrationTest extends BaseClusterIntegrationTest
     checkSpoolSame(parsed, 4, 3, 7, 9, 12, 18);
   }
 
-  /**
-   * Returns the nodes that have the given descendant id and also have the given parent id as one of their ancestors.
-   * @param parent the parent id
-   * @param descendant the descendant id
-   */
+  /// Returns the nodes that have the given descendant id and also have the given parent id as one of their ancestors.
+  /// @param parent the parent id
+  /// @param descendant the descendant id
   private List<Map<String, Object>> findDescendantById(DocumentContext stats, int parent, int descendant) {
     @Language("jsonpath")
     String jsonPath = "$..[?(@.stage == " + parent + ")]..[?(@.stage == " + descendant + ")]";

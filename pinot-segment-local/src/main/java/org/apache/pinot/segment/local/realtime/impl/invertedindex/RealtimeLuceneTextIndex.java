@@ -18,36 +18,43 @@
  */
 package org.apache.pinot.segment.local.realtime.impl.invertedindex;
 
+import it.unimi.dsi.fastutil.ints.Int2FloatMap;
 import java.io.File;
+import java.io.IOException;
 import java.lang.reflect.Constructor;
+import java.util.Map;
 import java.util.concurrent.Callable;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Future;
+import javax.annotation.Nullable;
 import org.apache.lucene.analysis.Analyzer;
 import org.apache.lucene.document.Document;
 import org.apache.lucene.index.IndexWriter;
+import org.apache.lucene.index.StoredFields;
 import org.apache.lucene.queryparser.classic.QueryParserBase;
 import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.Query;
 import org.apache.lucene.search.SearcherManager;
 import org.apache.pinot.common.utils.LLCSegmentName;
-import org.apache.pinot.segment.local.indexsegment.mutable.MutableSegmentImpl;
 import org.apache.pinot.segment.local.segment.creator.impl.text.LuceneTextIndexCreator;
+import org.apache.pinot.segment.local.segment.index.readers.text.LuceneDocScoreCollector;
+import org.apache.pinot.segment.local.segment.index.readers.text.LuceneTextScoreStatsUtils;
 import org.apache.pinot.segment.local.segment.store.TextIndexUtils;
 import org.apache.pinot.segment.local.utils.LuceneTextIndexUtils;
 import org.apache.pinot.segment.spi.index.TextIndexConfig;
 import org.apache.pinot.segment.spi.index.mutable.MutableTextIndex;
+import org.apache.pinot.segment.spi.index.reader.TextScoreStats;
+import org.apache.pinot.spi.exception.QueryException;
 import org.roaringbitmap.IntIterator;
 import org.roaringbitmap.buffer.ImmutableRoaringBitmap;
 import org.roaringbitmap.buffer.MutableRoaringBitmap;
 import org.slf4j.LoggerFactory;
 
 
-/**
- * Lucene text index reader supporting near realtime search. An instance of this
- * is created per consuming segment by {@link MutableSegmentImpl}.
- * Internally it uses {@link LuceneTextIndexCreator} for adding documents to the lucene index
- * as and when they are indexed by the consuming segment.
- */
+/// Lucene text index reader supporting near realtime search. An instance of this
+/// is created per consuming segment by [org.apache.pinot.segment.local.indexsegment.mutable.MutableSegmentImpl].
+/// Internally it uses [LuceneTextIndexCreator] for adding documents to the lucene index
+/// as and when they are indexed by the consuming segment.
 public class RealtimeLuceneTextIndex implements MutableTextIndex {
   private static final org.slf4j.Logger LOGGER = LoggerFactory.getLogger(RealtimeLuceneTextIndex.class);
   private static final RealtimeLuceneTextIndexSearcherPool SEARCHER_POOL =
@@ -63,14 +70,12 @@ public class RealtimeLuceneTextIndex implements MutableTextIndex {
   private final RealtimeLuceneRefreshListener _refreshListener;
   private final RealtimeLuceneIndexRefreshManager.SearcherManagerHolder _searcherManagerHolder;
 
-  /**
-   * Created by {@link MutableSegmentImpl}
-   * for each column on which text index has been enabled
-   * @param column column name
-   * @param segmentIndexDir realtime segment consumer dir
-   * @param segmentName realtime segment name
-   * @param config the table index config
-   */
+  /// Created by [org.apache.pinot.segment.local.indexsegment.mutable.MutableSegmentImpl]
+  /// for each column on which text index has been enabled
+  /// @param column column name
+  /// @param segmentIndexDir realtime segment consumer dir
+  /// @param segmentName realtime segment name
+  /// @param config the table index config
   public RealtimeLuceneTextIndex(String column, File segmentIndexDir, String segmentName, TextIndexConfig config) {
     _column = column;
     _segmentName = segmentName;
@@ -110,17 +115,13 @@ public class RealtimeLuceneTextIndex implements MutableTextIndex {
     }
   }
 
-  /**
-   * Adds a new document.
-   */
+  /// Adds a new document.
   @Override
   public void add(String document) {
     _indexCreator.add(document);
   }
 
-  /**
-   * Adds a new document, made up of multiple values.
-   */
+  /// Adds a new document, made up of multiple values.
   @Override
   public void add(String[] documents) {
     _indexCreator.add(documents, documents.length);
@@ -133,61 +134,208 @@ public class RealtimeLuceneTextIndex implements MutableTextIndex {
 
   @Override
   public MutableRoaringBitmap getDocIds(String searchQuery) {
+    return getDocIdsWithoutOptions(searchQuery);
+  }
+
+  @Override
+  public MutableRoaringBitmap getDocIds(String searchQuery, @Nullable String optionsString) {
+    if (optionsString != null && !optionsString.trim().isEmpty()) {
+      LuceneTextIndexUtils.LuceneTextIndexOptions options = LuceneTextIndexUtils.createOptions(optionsString);
+      Map<String, String> optionsMap = options.getOptions();
+      if (!optionsMap.isEmpty()) {
+        return getDocIdsWithOptions(searchQuery, options);
+      }
+    }
+    return getDocIdsWithoutOptions(searchQuery);
+  }
+
+  // TODO: Consider creating a base class (e.g., BaseLuceneTextIndexReader) to avoid code duplication
+  // for getDocIdsWithOptions method across LuceneTextIndexReader, MultiColumnLuceneTextIndexReader,
+  // RealtimeLuceneTextIndex, and MultiColumnRealtimeLuceneTextIndex
+  private MutableRoaringBitmap getDocIdsWithOptions(String actualQuery,
+      LuceneTextIndexUtils.LuceneTextIndexOptions options) {
     MutableRoaringBitmap docIDs = new MutableRoaringBitmap();
     RealtimeLuceneDocIdCollector docIDCollector = new RealtimeLuceneDocIdCollector(docIDs);
-    // A thread interrupt during indexSearcher.search() can break the underlying FSDirectory used by the IndexWriter
-    // which the SearcherManager is created with. To ensure the index is never corrupted the search is executed
-    // in a child thread and the interrupt is handled in the current thread by canceling the search gracefully.
+    // Search is executed in SEARCHER_POOL which is wrapped with contextAwareExecutorService(executor, false).
+    // This propagates QueryThreadContext for CPU/memory tracking without registering the task for cancellation,
+    // preventing Thread.interrupt() during Lucene search which could corrupt FSDirectory.
     // See https://github.com/apache/lucene/issues/3315 and https://github.com/apache/lucene/issues/9309
-    Callable<MutableRoaringBitmap> searchCallable = () -> {
-      IndexSearcher indexSearcher = null;
-      try {
-        // Lucene query parsers are generally stateful and a new instance must be created per query.
-        QueryParserBase parser = _queryParserClassConstructor.newInstance(_column, _analyzer);
-        if (_enablePrefixSuffixMatchingInPhraseQueries) {
-          // Note: Lucene's built-in QueryParser has limited wildcard functionality in phrase queries. It does not use
-          // the provided analyzer when wildcards are present, defaulting to the default analyzer for tokenization.
-          // Additionally, it does not support wildcards that span across terms.
-          // For more details, see: https://github.com/elastic/elasticsearch/issues/22540
-          // Workaround: Use a custom query parser that correctly implements wildcard searches.
-          parser.setAllowLeadingWildcard(true);
-        }
-        Query query = parser.parse(searchQuery);
-        if (_enablePrefixSuffixMatchingInPhraseQueries) {
-          // Note: Lucene's built-in QueryParser has limited wildcard functionality in phrase queries. It does not use
-          // the provided analyzer when wildcards are present, defaulting to the default analyzer for tokenization.
-          // Additionally, it does not support wildcards that span across terms.
-          // For more details, see: https://github.com/elastic/elasticsearch/issues/22540
-          // Workaround: Use a custom query parser that correctly implements wildcard searches.
-          query = LuceneTextIndexUtils.convertToMultiTermSpanQuery(query);
-        }
-        indexSearcher = _searcherManager.acquire();
-        indexSearcher.search(query, docIDCollector);
-        return getPinotDocIds(indexSearcher, docIDs);
-      } finally {
+    Future<MutableRoaringBitmap> searchFuture = SEARCHER_POOL.getExecutorService().submit(
+        () -> executeSearchWithOptions(actualQuery, options, docIDCollector));
+    try {
+      return searchFuture.get();
+    } catch (InterruptedException e) {
+      docIDCollector.markShouldCancel();
+      throw new RuntimeException("TEXT_MATCH query interrupted while querying the consuming segment " + _segmentName
+          + " for column " + _column + " with search query: " + actualQuery, e);
+    } catch (Exception e) {
+      throw new RuntimeException("Failed while searching the realtime text index for segment " + _segmentName
+          + " for column " + _column + " with search query: " + actualQuery, e);
+    }
+  }
+
+  /// Executes Lucene search with options. Extracted to a separate method for clarity.
+  private MutableRoaringBitmap executeSearchWithOptions(String actualQuery,
+      LuceneTextIndexUtils.LuceneTextIndexOptions options, RealtimeLuceneDocIdCollector docIDCollector)
+      throws Exception {
+    IndexSearcher indexSearcher = null;
+    try {
+      Query query = LuceneTextIndexUtils.createQueryParserWithOptions(actualQuery, options, _column, _analyzer);
+      indexSearcher = _searcherManager.acquire();
+      indexSearcher.search(query, docIDCollector);
+      return getPinotDocIds(indexSearcher, docIDCollector.getDocIds());
+    } finally {
+      if (indexSearcher != null) {
         try {
-          if (indexSearcher != null) {
-            _searcherManager.release(indexSearcher);
-          }
+          _searcherManager.release(indexSearcher);
+        } catch (Exception e) {
+          LOGGER.error("Failed while releasing searcher manager for column {}", _column, e);
+        }
+      }
+    }
+  }
+
+  private MutableRoaringBitmap getDocIdsWithoutOptions(String searchQuery) {
+    MutableRoaringBitmap docIDs = new MutableRoaringBitmap();
+    RealtimeLuceneDocIdCollector docIDCollector = new RealtimeLuceneDocIdCollector(docIDs);
+    // Search is executed in SEARCHER_POOL which is wrapped with contextAwareExecutorService(executor, false).
+    // This propagates QueryThreadContext for CPU/memory tracking without registering the task for cancellation,
+    // preventing Thread.interrupt() during Lucene search which could corrupt FSDirectory.
+    // See https://github.com/apache/lucene/issues/3315 and https://github.com/apache/lucene/issues/9309
+    Future<MutableRoaringBitmap> searchFuture = SEARCHER_POOL.getExecutorService().submit(
+        () -> executeSearchWithoutOptions(searchQuery, docIDCollector));
+    try {
+      return searchFuture.get();
+    } catch (InterruptedException e) {
+      docIDCollector.markShouldCancel();
+      throw new RuntimeException("TEXT_MATCH query interrupted while querying the consuming segment " + _segmentName
+          + " for column " + _column + " with search query: " + searchQuery, e);
+    } catch (Exception e) {
+      throw new RuntimeException("Failed while searching the realtime text index for segment " + _segmentName
+          + " for column " + _column + " with search query: " + searchQuery, e);
+    }
+  }
+
+  /// Executes Lucene search without options.
+  private MutableRoaringBitmap executeSearchWithoutOptions(String searchQuery,
+      RealtimeLuceneDocIdCollector docIDCollector) throws Exception {
+    IndexSearcher indexSearcher = null;
+    try {
+      Query query = parseQueryWithoutOptions(searchQuery);
+      indexSearcher = _searcherManager.acquire();
+      indexSearcher.search(query, docIDCollector);
+      return getPinotDocIds(indexSearcher, docIDCollector.getDocIds());
+    } finally {
+      if (indexSearcher != null) {
+        try {
+          _searcherManager.release(indexSearcher);
         } catch (Exception e) {
           LOGGER.error(
               "Failed while releasing the searcher manager for realtime text index for column {}, exception {}",
               _column, e.getMessage());
         }
       }
-    };
-    Future<MutableRoaringBitmap> searchFuture = SEARCHER_POOL.getExecutorService().submit(searchCallable);
+    }
+  }
+
+  private Query parseQueryWithoutOptions(String searchQuery)
+      throws Exception {
+    // Lucene query parsers are generally stateful and a new instance must be created per query.
+    QueryParserBase parser = _queryParserClassConstructor.newInstance(_column, _analyzer);
+    if (_enablePrefixSuffixMatchingInPhraseQueries) {
+      // Note: Lucene's built-in QueryParser has limited wildcard functionality in phrase queries. It does not use
+      // the provided analyzer when wildcards are present, defaulting to the default analyzer for tokenization.
+      // Additionally, it does not support wildcards that span across terms.
+      // For more details, see: https://github.com/elastic/elasticsearch/issues/22540
+      // Workaround: Use a custom query parser that correctly implements wildcard searches.
+      parser.setAllowLeadingWildcard(true);
+    }
+    Query query = parser.parse(searchQuery);
+    if (_enablePrefixSuffixMatchingInPhraseQueries) {
+      // Note: Lucene's built-in QueryParser has limited wildcard functionality in phrase queries. It does not use
+      // the provided analyzer when wildcards are present, defaulting to the default analyzer for tokenization.
+      // Additionally, it does not support wildcards that span across terms.
+      // For more details, see: https://github.com/elastic/elasticsearch/issues/22540
+      // Workaround: Use a custom query parser that correctly implements wildcard searches.
+      query = LuceneTextIndexUtils.convertToMultiTermSpanQuery(query);
+    }
+    return query;
+  }
+
+  @Override
+  public Int2FloatMap getDocScores(String searchQuery, @Nullable String optionsString) {
+    return getDocScores(searchQuery, optionsString, null);
+  }
+
+  @Override
+  public Int2FloatMap getDocScores(String searchQuery, @Nullable String optionsString,
+      @Nullable TextScoreStats globalStats) {
+    // Created here so an interrupted query thread can cancel the search it stops waiting for
+    LuceneDocScoreCollector collector = LuceneDocScoreCollector.forConsumingSegment();
+    return runOnSearcherPool(() -> {
+      Query query = parseQuery(searchQuery, optionsString);
+      IndexSearcher acquiredSearcher = _searcherManager.acquire();
+      try {
+        IndexSearcher indexSearcher =
+            LuceneTextScoreStatsUtils.scoringSearcher(acquiredSearcher, query, _column, globalStats);
+        return collector.collectScores(indexSearcher, query);
+      } finally {
+        releaseSearcher(acquiredSearcher);
+      }
+    }, "scoring", searchQuery, collector::markShouldCancel);
+  }
+
+  @Override
+  public TextScoreStats getTextScoreStats(String searchQuery, @Nullable String optionsString) {
+    return runOnSearcherPool(() -> {
+      Query query = parseQuery(searchQuery, optionsString);
+      IndexSearcher indexSearcher = _searcherManager.acquire();
+      try {
+        return LuceneTextScoreStatsUtils.collect(indexSearcher, query, _column);
+      } finally {
+        releaseSearcher(indexSearcher);
+      }
+    }, "collecting text score statistics on", searchQuery, null);
+  }
+
+  /// Runs a Lucene task on the searcher pool, like getDocIds: avoids interrupting a Lucene search on the query thread
+  /// (see getDocIdsWithOptions).
+  private <T> T runOnSearcherPool(Callable<T> task, String action, String searchQuery, @Nullable Runnable onInterrupt) {
+    Future<T> searchFuture = SEARCHER_POOL.getExecutorService().submit(task);
     try {
       return searchFuture.get();
     } catch (InterruptedException e) {
-      docIDCollector.markShouldCancel();
-      LOGGER.warn("TEXT_MATCH query interrupted while querying the consuming segment {}, column {}, search query {}",
-          _segmentName, _column, searchQuery);
-      throw new RuntimeException("TEXT_MATCH query interrupted while querying the consuming segment");
+      searchFuture.cancel(false);
+      if (onInterrupt != null) {
+        onInterrupt.run();
+      }
+      throw new RuntimeException("TEXT_SCORE interrupted while querying the consuming segment " + _segmentName
+          + " for column " + _column + " with search query: " + searchQuery, e);
+    } catch (ExecutionException e) {
+      if (e.getCause() instanceof QueryException cause) {
+        throw cause;
+      }
+      throw new RuntimeException("Failed while " + action + " the realtime text index for segment " + _segmentName
+          + " for column " + _column + " with search query: " + searchQuery, e);
+    }
+  }
+
+  private Query parseQuery(String searchQuery, @Nullable String optionsString)
+      throws Exception {
+    if (optionsString != null && !optionsString.trim().isEmpty()) {
+      LuceneTextIndexUtils.LuceneTextIndexOptions options = LuceneTextIndexUtils.createOptions(optionsString);
+      if (!options.getOptions().isEmpty()) {
+        return LuceneTextIndexUtils.createQueryParserWithOptions(searchQuery, options, _column, _analyzer);
+      }
+    }
+    return parseQueryWithoutOptions(searchQuery);
+  }
+
+  private void releaseSearcher(IndexSearcher indexSearcher) {
+    try {
+      _searcherManager.release(indexSearcher);
     } catch (Exception e) {
-      LOGGER.error("Failed while searching the realtime text index for segment {}, column {}, search query {},"
-          + " exception {}", _segmentName, _column, searchQuery, e.getMessage());
-      throw new RuntimeException(e);
+      LOGGER.error("Failed while releasing the searcher manager for realtime text index for column {}", _column, e);
     }
   }
 
@@ -198,10 +346,11 @@ public class RealtimeLuceneTextIndex implements MutableTextIndex {
     IntIterator luceneDocIDIterator = luceneDocIds.getIntIterator();
     MutableRoaringBitmap actualDocIDs = new MutableRoaringBitmap();
     try {
+      StoredFields storedFields = indexSearcher.storedFields();
       while (luceneDocIDIterator.hasNext()) {
         int luceneDocId = luceneDocIDIterator.next();
-        Document document = indexSearcher.doc(luceneDocId);
-        int pinotDocId = Integer.parseInt(document.get(LuceneTextIndexCreator.LUCENE_INDEX_DOC_ID_COLUMN_NAME));
+        Document document = storedFields.document(luceneDocId);
+        int pinotDocId = Integer.parseInt(document.get(LuceneTextIndexCreator.PINOT_DOC_ID_STORED_FIELD_NAME));
         actualDocIDs.add(pinotDocId);
       }
     } catch (Exception e) {
@@ -209,27 +358,6 @@ public class RealtimeLuceneTextIndex implements MutableTextIndex {
       throw new RuntimeException(e);
     }
     return actualDocIDs;
-  }
-
-  private Constructor<QueryParserBase> getQueryParserWithStringAndAnalyzerTypeConstructor(String queryParserClassName)
-          throws ReflectiveOperationException {
-    // Fail-fast if the query parser is specified class is not QueryParseBase class
-    final Class<?> queryParserClass = Class.forName(queryParserClassName);
-    if (!QueryParserBase.class.isAssignableFrom(queryParserClass)) {
-      throw new ReflectiveOperationException("The specified lucene query parser class " + queryParserClassName
-              + " is not assignable from " + QueryParserBase.class.getName());
-    }
-    // Fail-fast if the query parser does not have the required constructor used by this class
-    try {
-      queryParserClass.getConstructor(String.class, Analyzer.class);
-    } catch (NoSuchMethodException ex) {
-      throw new NoSuchMethodException("The specified lucene query parser class " + queryParserClassName
-              + " is not assignable because the class does not have the required constructor method with parameter "
-              + "type [String.class, Analyzer.class]"
-      );
-    }
-
-    return (Constructor<QueryParserBase>) queryParserClass.getConstructor(String.class, Analyzer.class);
   }
 
   @Override
@@ -282,5 +410,28 @@ public class RealtimeLuceneTextIndex implements MutableTextIndex {
 
   public SearcherManager getSearcherManager() {
     return _searcherManager;
+  }
+
+  @Override
+  public int getSearchableDocCount() {
+    // The refresh listener records a lower bound that can miss documents added during a refresh.
+    SearcherManager searcherManager = _searcherManager;
+    IndexSearcher indexSearcher = null;
+    try {
+      indexSearcher = searcherManager.acquire();
+      // Lucene can keep a document it rejects as a deleted one, so only live documents are counted.
+      return indexSearcher.getIndexReader().numDocs();
+    } catch (IOException e) {
+      throw new RuntimeException("Failed to get searchable document count for realtime text index for segment "
+          + _segmentName + " for column " + _column, e);
+    } finally {
+      if (indexSearcher != null) {
+        try {
+          searcherManager.release(indexSearcher);
+        } catch (IOException e) {
+          LOGGER.error("Failed while releasing searcher manager for column {}", _column, e);
+        }
+      }
+    }
   }
 }

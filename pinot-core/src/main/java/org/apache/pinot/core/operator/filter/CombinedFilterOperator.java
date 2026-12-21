@@ -23,29 +23,31 @@ import java.util.List;
 import java.util.Map;
 import org.apache.pinot.core.common.BlockDocIdSet;
 import org.apache.pinot.core.operator.docidsets.AndDocIdSet;
+import org.apache.pinot.core.operator.docidsets.AndRestrictionPushdown;
+import org.apache.pinot.core.operator.docidsets.EmptyDocIdSet;
 import org.apache.pinot.spi.trace.Tracing;
 
 
-/**
- * A combined filter operator consisting of one main filter operator and one sub filter operator. The result block is
- * the AND result of the main and sub filter.
- */
+/// A combined filter operator consisting of one main filter operator and one sub filter operator. The result block is
+/// the AND result of the main and sub filter.
 public class CombinedFilterOperator extends BaseFilterOperator {
   private static final String EXPLAIN_NAME = "FILTER_COMBINED";
 
   private final BaseFilterOperator _mainFilterOperator;
   private final BaseFilterOperator _subFilterOperator;
   private final Map<String, String> _queryOptions;
+  private final AndRestrictionPushdown _restrictionPushdown;
 
   public CombinedFilterOperator(BaseFilterOperator mainFilterOperator, BaseFilterOperator subFilterOperator,
-      Map<String, String> queryOptions) {
+      Map<String, String> queryOptions, AndRestrictionPushdown restrictionPushdown) {
     // This filter operator does not support AND/OR/NOT operations.
-    super(0, false);
+    super(Math.min(mainFilterOperator._numDocs, subFilterOperator._numDocs), false);
     assert !mainFilterOperator.isResultEmpty() && !mainFilterOperator.isResultMatchingAll()
         && !subFilterOperator.isResultEmpty() && !subFilterOperator.isResultMatchingAll();
     _mainFilterOperator = mainFilterOperator;
     _subFilterOperator = subFilterOperator;
     _queryOptions = queryOptions;
+    _restrictionPushdown = restrictionPushdown;
   }
 
   @Override
@@ -62,7 +64,11 @@ public class CombinedFilterOperator extends BaseFilterOperator {
   protected BlockDocIdSet getTrues() {
     Tracing.activeRecording().setNumChildren(2);
     BlockDocIdSet mainFilterDocIdSet = _mainFilterOperator.nextBlock().getNonScanFilterBLockDocIdSet();
+    if (mainFilterDocIdSet instanceof EmptyDocIdSet) {
+      return EmptyDocIdSet.unscanned();
+    }
     BlockDocIdSet subFilterDocIdSet = _subFilterOperator.nextBlock().getBlockDocIdSet();
-    return new AndDocIdSet(Arrays.asList(mainFilterDocIdSet, subFilterDocIdSet), _queryOptions);
+    return new AndDocIdSet(Arrays.asList(mainFilterDocIdSet, subFilterDocIdSet), _queryOptions,
+        _restrictionPushdown);
   }
 }

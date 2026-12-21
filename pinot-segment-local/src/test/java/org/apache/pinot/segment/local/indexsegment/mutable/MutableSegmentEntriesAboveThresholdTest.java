@@ -27,11 +27,10 @@ import org.apache.commons.io.FileUtils;
 import org.apache.pinot.segment.local.PinotBuffersAfterClassCheckRule;
 import org.apache.pinot.segment.local.realtime.impl.dictionary.StringOnHeapMutableDictionary;
 import org.apache.pinot.segment.local.segment.creator.SegmentTestUtils;
-import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriverImpl;
+import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriver;
 import org.apache.pinot.segment.local.segment.index.forward.ForwardIndexPlugin;
 import org.apache.pinot.segment.local.segment.virtualcolumn.VirtualColumnProviderFactory;
 import org.apache.pinot.segment.spi.creator.SegmentGeneratorConfig;
-import org.apache.pinot.segment.spi.creator.SegmentIndexCreationDriver;
 import org.apache.pinot.segment.spi.index.IndexType;
 import org.apache.pinot.segment.spi.index.StandardIndexes;
 import org.apache.pinot.segment.spi.index.mutable.MutableDictionary;
@@ -49,6 +48,7 @@ import org.mockito.stubbing.Answer;
 import org.testng.Assert;
 import org.testng.annotations.Test;
 
+import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.spy;
 
 
@@ -56,6 +56,7 @@ public class MutableSegmentEntriesAboveThresholdTest implements PinotBuffersAfte
   private static final File TEMP_DIR =
       new File(FileUtils.getTempDirectory(), MutableSegmentEntriesAboveThresholdTest.class.getSimpleName());
   private static final String AVRO_FILE = "data/test_data-mv.avro";
+  private static final StreamMessageMetadata METADATA = mock(StreamMessageMetadata.class);
   private Schema _schema;
 
   private File getAvroFile() {
@@ -70,8 +71,7 @@ public class MutableSegmentEntriesAboveThresholdTest implements PinotBuffersAfte
 
     SegmentGeneratorConfig config =
         SegmentTestUtils.getSegmentGeneratorConfigWithoutTimeColumn(avroFile, TEMP_DIR, "testTable");
-    SegmentIndexCreationDriver driver = new SegmentIndexCreationDriverImpl();
-    driver.init(config);
+    SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(config);
     driver.build();
 
     _schema = config.getSchema();
@@ -85,12 +85,11 @@ public class MutableSegmentEntriesAboveThresholdTest implements PinotBuffersAfte
     File avroFile = getAvroFile();
     MutableSegmentImpl mutableSegment = getMutableSegment(avroFile);
     try {
-      StreamMessageMetadata defaultMetadata = new StreamMessageMetadata(System.currentTimeMillis(), new GenericRow());
       try (RecordReader recordReader = RecordReaderFactory
           .getRecordReader(FileFormat.AVRO, avroFile, _schema.getColumnNames(), null)) {
         GenericRow reuse = new GenericRow();
         while (recordReader.hasNext()) {
-          mutableSegment.index(recordReader.next(reuse), defaultMetadata);
+          mutableSegment.index(recordReader.next(reuse), METADATA);
         }
       }
       assert mutableSegment.canAddMore();
@@ -105,7 +104,6 @@ public class MutableSegmentEntriesAboveThresholdTest implements PinotBuffersAfte
     File avroFile = getAvroFile();
     MutableSegmentImpl mutableSegment = getMutableSegment(avroFile);
     try {
-
       Field indexContainerMapField = MutableSegmentImpl.class.getDeclaredField("_indexContainerMap");
       indexContainerMapField.setAccessible(true);
       Map<String, Object> colVsIndexContainer = (Map<String, Object>) indexContainerMapField.get(mutableSegment);
@@ -129,12 +127,11 @@ public class MutableSegmentEntriesAboveThresholdTest implements PinotBuffersAfte
         indexTypeVsMutableIndex.put(new ForwardIndexPlugin().getIndexType(),
             new FakeMutableForwardIndex(mutableForwardIndex));
       }
-      StreamMessageMetadata defaultMetadata = new StreamMessageMetadata(System.currentTimeMillis(), new GenericRow());
       try (RecordReader recordReader = RecordReaderFactory
           .getRecordReader(FileFormat.AVRO, avroFile, _schema.getColumnNames(), null)) {
         GenericRow reuse = new GenericRow();
         while (recordReader.hasNext()) {
-          mutableSegment.index(recordReader.next(reuse), defaultMetadata);
+          mutableSegment.index(recordReader.next(reuse), METADATA);
         }
       }
 
@@ -166,12 +163,11 @@ public class MutableSegmentEntriesAboveThresholdTest implements PinotBuffersAfte
           mutableDictinaryField.set(indexContainer, mockedDictionary);
         }
       }
-      StreamMessageMetadata defaultMetadata = new StreamMessageMetadata(System.currentTimeMillis(), new GenericRow());
       try (RecordReader recordReader = RecordReaderFactory
           .getRecordReader(FileFormat.AVRO, avroFile, _schema.getColumnNames(), null)) {
         GenericRow reuse = new GenericRow();
         while (recordReader.hasNext()) {
-          mutableSegment.index(recordReader.next(reuse), defaultMetadata);
+          mutableSegment.index(recordReader.next(reuse), METADATA);
         }
       }
 
@@ -211,6 +207,11 @@ public class MutableSegmentEntriesAboveThresholdTest implements PinotBuffersAfte
     @Override
     public int getLengthOfLongestElement() {
       return _mutableForwardIndex.getLengthOfLongestElement();
+    }
+
+    @Override
+    public boolean isAscii() {
+      return _mutableForwardIndex.isAscii();
     }
 
     @Override

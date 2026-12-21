@@ -20,23 +20,23 @@ package org.apache.pinot.controller.validation;
 
 import com.google.common.base.Preconditions;
 import org.apache.pinot.common.exception.InvalidConfigException;
+import org.apache.pinot.common.metadata.segment.SegmentZKMetadata;
 import org.apache.pinot.common.metrics.ControllerGauge;
+import org.apache.pinot.common.metrics.ControllerMeter;
 import org.apache.pinot.common.metrics.ControllerMetrics;
 import org.apache.pinot.controller.ControllerConf;
 import org.apache.pinot.controller.LeadControllerManager;
 import org.apache.pinot.controller.helix.core.PinotHelixResourceManager;
 import org.apache.pinot.controller.util.TableSizeReader;
 import org.apache.pinot.spi.config.table.QuotaConfig;
+import org.apache.pinot.spi.config.table.QuotaEnforcementMode;
 import org.apache.pinot.spi.config.table.TableConfig;
 import org.apache.pinot.spi.utils.DataSizeUtils;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 
-/**
- * Class to check if a new segment is within the configured storage quota for the table
- *
- */
+/// Class to check if a new segment is within the configured storage quota for the table
 public class StorageQuotaChecker {
   private static final Logger LOGGER = LoggerFactory.getLogger(StorageQuotaChecker.class);
 
@@ -59,6 +59,19 @@ public class StorageQuotaChecker {
     Preconditions.checkArgument(_timeoutMs > 0, "Timeout value must be > 0, input: %s", _timeoutMs);
   }
 
+  /// Resolves the effective storage quota enforcement mode for a table: DISABLED if the controller-wide storage quota
+  /// check is turned off, otherwise the table's own mode, defaulting to ENFORCED when the table does not set one.
+  public QuotaEnforcementMode getEnforcementMode(TableConfig tableConfig) {
+    if (!_isEnabled) {
+      return QuotaEnforcementMode.DISABLED;
+    }
+    QuotaConfig quotaConfig = tableConfig.getQuotaConfig();
+    if (quotaConfig != null && quotaConfig.getStorageQuotaEnforcementMode() != null) {
+      return quotaConfig.getStorageQuotaEnforcementMode();
+    }
+    return QuotaEnforcementMode.ENFORCED;
+  }
+
   public static class QuotaCheckerResponse {
     public boolean _isSegmentWithinQuota;
     public String _reason;
@@ -77,13 +90,14 @@ public class StorageQuotaChecker {
     return new QuotaCheckerResponse(false, msg);
   }
 
-  /**
-   * Returns whether the new added segment is within the storage quota.
-   */
+  /// Returns whether the new added segment is within the storage quota. Note: this reflects the actual quota state
+  /// regardless of enforcement mode; callers should use [#getEnforcementMode(TableConfig)] to decide whether to act on
+  /// a breach (see [QuotaEnforcementMode#SHADOW]).
   public QuotaCheckerResponse isSegmentStorageWithinQuota(TableConfig tableConfig, String segmentName,
-      long segmentSizeInBytes)
+      long tarSegmentSizeInBytes, long untarredSegmentSizeInBytes)
       throws InvalidConfigException {
-    if (!_isEnabled) {
+    QuotaEnforcementMode enforcementMode = getEnforcementMode(tableConfig);
+    if (enforcementMode == QuotaEnforcementMode.DISABLED) {
       return success("Storage quota check is disabled, skipping the check");
     }
 
@@ -124,9 +138,10 @@ public class StorageQuotaChecker {
     // The logic inside this if block is applicable for missing segments as well as
     // when we are checking the quota for only existing segments (segmentSizeInBytes == 0)
     // as in both cases quota is checked across existing segments estimated size alone
-    if (segmentSizeInBytes == 0 || tableSubtypeSize._missingSegments > 0) {
+    if (untarredSegmentSizeInBytes == 0 || tableSubtypeSize._missingSegments > 0) {
       emitStorageQuotaUtilizationMetric(tableNameWithType, tableSubtypeSize, allowedStorageBytes);
       if (tableSubtypeSize._estimatedSizeInBytes > allowedStorageBytes) {
+        recordBreach(tableNameWithType);
         return failure("Table " + tableNameWithType + " already over quota. Estimated size for all replicas is "
             + DataSizeUtils.fromBytes(tableSubtypeSize._estimatedSizeInBytes) + ". Configured size for " + numReplicas
             + " is " + DataSizeUtils.fromBytes(allowedStorageBytes));
@@ -139,6 +154,10 @@ public class StorageQuotaChecker {
     // If the segment exists(refresh), get the existing size
     TableSizeReader.SegmentSizeDetails sizeDetails = tableSubtypeSize._segments.get(segmentName);
     long existingSegmentSizeBytes = sizeDetails != null ? sizeDetails._estimatedSizeInBytes : 0;
+    SegmentZKMetadata existingSegmentZkMetadata =
+        _pinotHelixResourceManager.getSegmentZKMetadata(tableNameWithType, segmentName);
+    long existingTarSegmentSize = existingSegmentZkMetadata != null
+        ? _pinotHelixResourceManager.getSegmentZKMetadata(tableNameWithType, segmentName).getSizeInBytes() : 0;
 
     // Since tableNameWithType comes with the table type(OFFLINE), thus we guarantee that
     // tableSubtypeSize.estimatedSizeInBytes is the offline table size.
@@ -150,9 +169,19 @@ public class StorageQuotaChecker {
 
     emitStorageQuotaUtilizationMetric(tableNameWithType, tableSubtypeSize, allowedStorageBytes);
 
+    if (existingSegmentZkMetadata != null && tarSegmentSizeInBytes <= existingTarSegmentSize) {
+      // If the segment already exists and the tarred size of the incoming segment is less than or equal to the
+      // existing segment size, we can skip the quota check.
+      String message = String.format(
+          "Skipping storage quota check for segment %s of table %s since incoming tarred segment size %s is less than "
+              + "or equal to existing segment size %s", segmentName, tableNameWithType,
+          DataSizeUtils.fromBytes(tarSegmentSizeInBytes), DataSizeUtils.fromBytes(existingTarSegmentSize));
+      LOGGER.info(message);
+      return success(message);
+    }
     // Note: incomingSegmentSizeBytes is uncompressed data size for just 1 replica,
     // while estimatedFinalSizeBytes is for all replicas of all segments put together.
-    long totalIncomingSegmentSizeBytes = segmentSizeInBytes * numReplicas;
+    long totalIncomingSegmentSizeBytes = untarredSegmentSizeInBytes * numReplicas;
     long estimatedFinalSizeBytes =
         tableSubtypeSize._estimatedSizeInBytes - existingSegmentSizeBytes + totalIncomingSegmentSizeBytes;
     if (estimatedFinalSizeBytes <= allowedStorageBytes) {
@@ -168,7 +197,7 @@ public class StorageQuotaChecker {
             DataSizeUtils.fromBytes(allowedStorageBytes), quotaConfig.getStorage(), numReplicas,
             DataSizeUtils.fromBytes(estimatedFinalSizeBytes),
             DataSizeUtils.fromBytes(tableSubtypeSize._estimatedSizeInBytes),
-            DataSizeUtils.fromBytes(totalIncomingSegmentSizeBytes), DataSizeUtils.fromBytes(segmentSizeInBytes),
+            DataSizeUtils.fromBytes(totalIncomingSegmentSizeBytes), DataSizeUtils.fromBytes(untarredSegmentSizeInBytes),
             numReplicas);
       } else {
         // refresh use case
@@ -181,7 +210,7 @@ public class StorageQuotaChecker {
                 + "segment size", segmentName, tableNameWithType, DataSizeUtils.fromBytes(allowedStorageBytes),
             quotaConfig.getStorage(), numReplicas, DataSizeUtils.fromBytes(estimatedFinalSizeBytes),
             DataSizeUtils.fromBytes(tableSubtypeSize._estimatedSizeInBytes),
-            DataSizeUtils.fromBytes(totalIncomingSegmentSizeBytes), DataSizeUtils.fromBytes(segmentSizeInBytes),
+            DataSizeUtils.fromBytes(totalIncomingSegmentSizeBytes), DataSizeUtils.fromBytes(untarredSegmentSizeInBytes),
             numReplicas, DataSizeUtils.fromBytes(existingSegmentSizeBytes));
       }
       LOGGER.info(message);
@@ -203,12 +232,17 @@ public class StorageQuotaChecker {
                 + "allowed storage size = configured quota: %s * number replicas: %d", tableNameWithType,
             DataSizeUtils.fromBytes(estimatedFinalSizeBytes), DataSizeUtils.fromBytes(allowedStorageBytes),
             DataSizeUtils.fromBytes(tableSubtypeSize._estimatedSizeInBytes),
-            DataSizeUtils.fromBytes(existingSegmentSizeBytes), DataSizeUtils.fromBytes(segmentSizeInBytes), numReplicas,
-            quotaConfig.getStorage(), numReplicas);
+            DataSizeUtils.fromBytes(existingSegmentSizeBytes), DataSizeUtils.fromBytes(untarredSegmentSizeInBytes),
+            numReplicas, quotaConfig.getStorage(), numReplicas);
       }
       LOGGER.warn(message);
+      recordBreach(tableNameWithType);
       return failure(message);
     }
+  }
+
+  private void recordBreach(String tableNameWithType) {
+    _controllerMetrics.addMeteredTableValue(tableNameWithType, ControllerMeter.STORAGE_QUOTA_EXCEEDED, 1L);
   }
 
   private void emitStorageQuotaUtilizationMetric(String tableNameWithType, TableSizeReader.TableSubTypeSizeDetails
@@ -223,13 +257,11 @@ public class StorageQuotaChecker {
     }
   }
 
-  /**
-   * Checks whether the table is within the storage quota.
-   * @return true if storage quota is exceeded by the table, else false.
-   */
+  /// Checks whether the table is within the storage quota.
+  /// @return true if storage quota is exceeded by the table, else false.
   public boolean isTableStorageQuotaExceeded(TableConfig tableConfig) {
     try {
-      return !isSegmentStorageWithinQuota(tableConfig, null, 0)._isSegmentWithinQuota;
+      return !isSegmentStorageWithinQuota(tableConfig, null, 0, 0)._isSegmentWithinQuota;
     } catch (InvalidConfigException e) {
       // skip the check upon exception
       return false;

@@ -19,16 +19,20 @@
 package org.apache.pinot.integration.tests;
 
 import com.fasterxml.jackson.databind.JsonNode;
-import com.google.common.base.Function;
 import com.google.common.collect.Lists;
 import java.io.File;
 import java.io.IOException;
+import java.net.URI;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
-import javax.annotation.Nullable;
 import org.apache.commons.io.FileUtils;
 import org.apache.commons.lang3.RandomStringUtils;
-import org.apache.pinot.controller.helix.ControllerTest;
+import org.apache.hc.core5.http.HttpStatus;
+import org.apache.pinot.common.exception.HttpErrorStatusException;
+import org.apache.pinot.common.metrics.ControllerMeter;
+import org.apache.pinot.common.utils.FileUploadDownloadClient;
+import org.apache.pinot.controller.ControllerConf;
 import org.apache.pinot.plugin.ingestion.batch.common.BaseSegmentPushJobRunner;
 import org.apache.pinot.plugin.ingestion.batch.standalone.SegmentMetadataPushJobRunner;
 import org.apache.pinot.plugin.ingestion.batch.standalone.SegmentTarPushJobRunner;
@@ -42,9 +46,8 @@ import org.apache.pinot.spi.ingestion.batch.spec.PinotFSSpec;
 import org.apache.pinot.spi.ingestion.batch.spec.PushJobSpec;
 import org.apache.pinot.spi.ingestion.batch.spec.SegmentGenerationJobSpec;
 import org.apache.pinot.spi.ingestion.batch.spec.TableSpec;
+import org.apache.pinot.spi.metrics.PinotMeter;
 import org.apache.pinot.spi.utils.JsonUtils;
-import org.apache.pinot.spi.utils.builder.ControllerRequestURLBuilder;
-import org.apache.pinot.spi.utils.builder.TableNameBuilder;
 import org.apache.pinot.util.TestUtils;
 import org.testng.Assert;
 import org.testng.annotations.AfterClass;
@@ -53,14 +56,38 @@ import org.testng.annotations.BeforeClass;
 import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.Test;
 
+import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertFalse;
+import static org.testng.Assert.assertNotNull;
+import static org.testng.Assert.assertTrue;
+import static org.testng.Assert.expectThrows;
 
-/**
- * Test for advanced push types.
- * Currently only tests METADATA push type.
- * todo: add test for URI push
- */
-public class SegmentUploadIntegrationTest extends BaseClusterIntegrationTest {
+
+/// Test for advanced push types.
+/// Currently only tests METADATA push type.
+/// todo: add test for URI push
+@Test(suiteName = "CustomClusterIntegrationTest")
+public class SegmentUploadIntegrationTest extends SharedOfflineUploadIntegrationTestSuite {
   private static String _tableNameSuffix;
+  private Boolean _originalRejectOutOfRetention;
+  private Object _originalAllowedSources;
+
+  @Override
+  @BeforeClass
+  public void setUp() {
+    ControllerConf controllerConf = getSharedControllerStarter().getConfig();
+    _originalRejectOutOfRetention = controllerConf.isSegmentUploadRejectOutOfRetention();
+    // Scope the policy to this class without changing the other shared-suite participants.
+    controllerConf.setSegmentUploadRejectOutOfRetention(true);
+  }
+
+  @Override
+  @AfterClass(alwaysRun = true)
+  public void tearDown() {
+    if (_originalRejectOutOfRetention != null) {
+      getSharedControllerStarter().getConfig().setSegmentUploadRejectOutOfRetention(_originalRejectOutOfRetention);
+    }
+  }
 
   @Override
   protected Map<String, String> getStreamConfigs() {
@@ -95,20 +122,24 @@ public class SegmentUploadIntegrationTest extends BaseClusterIntegrationTest {
   @BeforeMethod
   public void setUpTest()
       throws IOException {
-    _tableNameSuffix = RandomStringUtils.randomAlphabetic(12);
+    _tableNameSuffix = RandomStringUtils.secure().nextAlphabetic(12);
     TestUtils.ensureDirectoriesExistAndEmpty(_tempDir, _segmentDir, _tarDir);
+    ControllerConf controllerConf = getSharedControllerStarter().getConfig();
+    _originalAllowedSources = controllerConf.getRawProperty(ControllerConf.SEGMENT_UPLOAD_ALLOWED_SOURCES);
+    List<String> sourceDirs = new ArrayList<>(controllerConf.getCommaSeparatedList(
+        ControllerConf.SEGMENT_UPLOAD_ALLOWED_SOURCES, List.of()));
+    sourceDirs.add(getTableName() + "=" + _tarDir.toURI());
+    controllerConf.setProperty(ControllerConf.SEGMENT_UPLOAD_ALLOWED_SOURCES, sourceDirs);
   }
 
-  @BeforeClass
-  public void setUp()
-      throws Exception {
-    // Start Zk and Kafka
-    startZk();
-
-    // Start the Pinot cluster
-    startController();
-    startBroker();
-    startServer();
+  @AfterMethod(alwaysRun = true)
+  public void restoreAllowedSources() {
+    ControllerConf controllerConf = getSharedControllerStarter().getConfig();
+    if (_originalAllowedSources == null) {
+      controllerConf.clearProperty(ControllerConf.SEGMENT_UPLOAD_ALLOWED_SOURCES);
+    } else {
+      controllerConf.setProperty(ControllerConf.SEGMENT_UPLOAD_ALLOWED_SOURCES, _originalAllowedSources);
+    }
   }
 
   @Test
@@ -140,7 +171,7 @@ public class SegmentUploadIntegrationTest extends BaseClusterIntegrationTest {
     jobSpec.setOutputDirURI(_tarDir.getAbsolutePath());
     TableSpec tableSpec = new TableSpec();
     tableSpec.setTableName(getTableName());
-    tableSpec.setTableConfigURI(_controllerRequestURLBuilder.forUpdateTableConfig(getTableName()));
+    tableSpec.setTableConfigURI(getControllerBaseApiUrl() + "/tables/" + getTableName());
     jobSpec.setTableSpec(tableSpec);
     PinotClusterSpec clusterSpec = new PinotClusterSpec();
     clusterSpec.setControllerURI(getControllerBaseApiUrl());
@@ -239,7 +270,7 @@ public class SegmentUploadIntegrationTest extends BaseClusterIntegrationTest {
     jobSpec.setOutputDirURI(_tarDir.getAbsolutePath());
     TableSpec tableSpec = new TableSpec();
     tableSpec.setTableName(getTableName() + "_OFFLINE");
-    tableSpec.setTableConfigURI(_controllerRequestURLBuilder.forUpdateTableConfig(getTableName()));
+    tableSpec.setTableConfigURI(getControllerBaseApiUrl() + "/tables/" + getTableName());
     jobSpec.setTableSpec(tableSpec);
     PinotClusterSpec clusterSpec = new PinotClusterSpec();
     clusterSpec.setControllerURI(getControllerBaseApiUrl());
@@ -264,7 +295,7 @@ public class SegmentUploadIntegrationTest extends BaseClusterIntegrationTest {
     JsonNode segmentsList = getSegmentsList();
     Assert.assertEquals(segmentsList.size(), 12);
     long numDocs = 0;
-    for (JsonNode segmentName: segmentsList) {
+    for (JsonNode segmentName : segmentsList) {
       numDocs += getNumDocs(segmentName.asText());
     }
     testCountStar(numDocs);
@@ -278,10 +309,8 @@ public class SegmentUploadIntegrationTest extends BaseClusterIntegrationTest {
     }
   }
 
-  /**
-   * Runs both SegmentMetadataPushJobRunner and SegmentTarPushJobRunner while enabling consistent data push.
-   * Checks that segments are properly loaded and segment lineage entry were also in expected states.
-   */
+  /// Runs both SegmentMetadataPushJobRunner and SegmentTarPushJobRunner while enabling consistent data push.
+  /// Checks that segments are properly loaded and segment lineage entry were also in expected states.
   @Test
   public void testUploadAndQueryWithConsistentPush()
       throws Exception {
@@ -312,7 +341,7 @@ public class SegmentUploadIntegrationTest extends BaseClusterIntegrationTest {
     jobSpec.setOutputDirURI(_tarDir.getAbsolutePath());
     TableSpec tableSpec = new TableSpec();
     tableSpec.setTableName(getTableName());
-    tableSpec.setTableConfigURI(_controllerRequestURLBuilder.forUpdateTableConfig(getTableName()));
+    tableSpec.setTableConfigURI(getControllerBaseApiUrl() + "/tables/" + getTableName());
     jobSpec.setTableSpec(tableSpec);
     PinotClusterSpec clusterSpec = new PinotClusterSpec();
     clusterSpec.setControllerURI(getControllerBaseApiUrl());
@@ -340,9 +369,8 @@ public class SegmentUploadIntegrationTest extends BaseClusterIntegrationTest {
     testCountStar(numDocs);
 
     // Fetch segment lineage entry after running segment metadata push with consistent push enabled.
-    String segmentLineageResponse = ControllerTest.sendGetRequest(
-        ControllerRequestURLBuilder.baseUrl(getControllerBaseApiUrl())
-            .forListAllSegmentLineages(getTableName(), TableType.OFFLINE.toString()));
+    String segmentLineageResponse =
+        getOrCreateAdminClient().getSegmentClient().listSegmentLineage(getTableName(), TableType.OFFLINE.toString());
     // Segment lineage should be in completed state.
     Assert.assertTrue(segmentLineageResponse.contains("\"state\":\"COMPLETED\""));
     // SegmentsFrom should be empty as we started with a blank table.
@@ -389,15 +417,77 @@ public class SegmentUploadIntegrationTest extends BaseClusterIntegrationTest {
     testCountStar(numDocs);
 
     // Fetch segment lineage entry after running segment tar push with consistent push enabled.
-    segmentLineageResponse = ControllerTest.sendGetRequest(
-        ControllerRequestURLBuilder.baseUrl(getControllerBaseApiUrl())
-            .forListAllSegmentLineages(getTableName(), TableType.OFFLINE.toString()));
+    segmentLineageResponse =
+        getOrCreateAdminClient().getSegmentClient().listSegmentLineage(getTableName(), TableType.OFFLINE.toString());
     // Segment lineage should be in completed state.
     Assert.assertTrue(segmentLineageResponse.contains("\"state\":\"COMPLETED\""));
     // SegmentsFrom should contain the previous segment
     Assert.assertTrue(segmentLineageResponse.contains("\"segmentsFrom\":[\"" + firstSegmentName + "\"]"));
     // SegmentsTo should contain uploaded segment.
     Assert.assertTrue(segmentLineageResponse.contains("\"segmentsTo\":[\"" + secondSegmentName + "\"]"));
+  }
+
+  @Test
+  public void testUploadRejectedWhenSegmentOutOfRetention()
+      throws Exception {
+    // The test data ends in 2014, so it is far outside a 7-day retention window.
+    File segmentTarFile = createTableAndBuildSegment("7");
+    long rejectedBefore = getOutOfRetentionRejectedCount();
+
+    try (FileUploadDownloadClient fileUploadDownloadClient = new FileUploadDownloadClient()) {
+      HttpErrorStatusException exception = expectThrows(HttpErrorStatusException.class,
+          () -> fileUploadDownloadClient.uploadSegment(URI.create(getOrCreateAdminClient().getSegmentUploadUrl()),
+              segmentTarFile.getName(), segmentTarFile, getTableName(), TableType.OFFLINE));
+      assertEquals(exception.getStatusCode(), HttpStatus.SC_FORBIDDEN);
+      assertTrue(exception.getMessage().contains("outside the retention window"), exception.getMessage());
+    }
+
+    assertEquals(getSegmentsList().size(), 0);
+    assertFalse(new File(_controllerConfig.getDataDir(), getTableName()).exists());
+    assertEquals(getOutOfRetentionRejectedCount(), rejectedBefore + 1);
+  }
+
+  @Test
+  public void testUploadAcceptedWhenSegmentWithinRetention()
+      throws Exception {
+    File segmentTarFile = createTableAndBuildSegment("36500");
+    long rejectedBefore = getOutOfRetentionRejectedCount();
+
+    try (FileUploadDownloadClient fileUploadDownloadClient = new FileUploadDownloadClient()) {
+      assertEquals(
+          fileUploadDownloadClient.uploadSegment(URI.create(getOrCreateAdminClient().getSegmentUploadUrl()),
+              segmentTarFile.getName(), segmentTarFile, getTableName(), TableType.OFFLINE).getStatusCode(),
+          HttpStatus.SC_OK);
+    }
+
+    assertEquals(getSegmentsList().size(), 1);
+    assertEquals(getOutOfRetentionRejectedCount(), rejectedBefore);
+    // Table deletion targets servers in the external view, so wait for the accepted segment to appear there.
+    waitForNumSegmentsInDesiredStateInEV(getTableName(), "ONLINE", getNumReplicas(), TableType.OFFLINE);
+  }
+
+  private File createTableAndBuildSegment(String retentionDays)
+      throws Exception {
+    Schema schema = createSchema();
+    addSchema(schema);
+    TableConfig offlineTableConfig = createOfflineTableConfig();
+    offlineTableConfig.getValidationConfig().setRetentionTimeUnit("DAYS");
+    offlineTableConfig.getValidationConfig().setRetentionTimeValue(retentionDays);
+    waitForEVToDisappear(offlineTableConfig.getTableName());
+    addTableConfig(offlineTableConfig);
+
+    ClusterIntegrationTestUtils.buildSegmentFromAvro(getAllAvroFiles().get(0), offlineTableConfig, schema,
+        "_retention", _segmentDir, _tarDir);
+    File[] tarFiles = _tarDir.listFiles();
+    assertNotNull(tarFiles);
+    assertEquals(tarFiles.length, 1);
+    return tarFiles[0];
+  }
+
+  private long getOutOfRetentionRejectedCount() {
+    PinotMeter meter = getSharedControllerStarter().getControllerMetrics()
+        .getMeteredValue(ControllerMeter.OUT_OF_RETENTION_SEGMENT_UPLOAD_REJECTED);
+    return meter != null ? meter.count() : 0L;
   }
 
   protected TableConfig createOfflineTableConfigWithConsistentPush() {
@@ -409,51 +499,27 @@ public class SegmentUploadIntegrationTest extends BaseClusterIntegrationTest {
   }
 
   private long getNumDocs(String segmentName)
-      throws IOException {
-    return JsonUtils.stringToJsonNode(
-            sendGetRequest(_controllerRequestURLBuilder.forSegmentMetadata(getTableName(), segmentName)))
-        .get("segment.total.docs").asLong();
+      throws Exception {
+    Map<String, Object> metadata =
+        getOrCreateAdminClient().getSegmentClient().getSegmentMetadata(getTableName(), segmentName, null);
+    Object totalDocs = metadata.get("segment.total.docs");
+    return totalDocs == null ? 0L : Long.parseLong(totalDocs.toString());
   }
 
   private JsonNode getSegmentsList()
-      throws IOException {
-    return JsonUtils.stringToJsonNode(sendGetRequest(
-            _controllerRequestURLBuilder.forSegmentListAPI(getTableName(), TableType.OFFLINE.toString())))
-        .get(0).get("OFFLINE");
+      throws Exception {
+    List<String> segments =
+        getOrCreateAdminClient().getSegmentClient().listSegments(getTableName(), TableType.OFFLINE.toString(), false);
+    return JsonUtils.objectToJsonNode(segments);
   }
 
-  protected void testCountStar(final long countStarResult) {
-    TestUtils.waitForCondition(new Function<Void, Boolean>() {
-      @Nullable
-      @Override
-      public Boolean apply(@Nullable Void aVoid) {
-        try {
-          return getCurrentCountStarResult() == countStarResult;
-        } catch (Exception e) {
-          return null;
-        }
-      }
-    }, 100L, 300_000, "Failed to load " + countStarResult + " documents", true);
+  protected void testCountStar(long countStarResult) {
+    TestUtils.waitForCondition(() -> getCurrentCountStarResult() == countStarResult, 100L, 300_000L,
+        "Failed to load " + countStarResult + " documents", null);
   }
 
   @Override
   public String getTableName() {
     return DEFAULT_TABLE_NAME + _tableNameSuffix;
-  }
-
-  @AfterMethod
-  public void tearDownTest()
-      throws IOException {
-    String offlineTableName = TableNameBuilder.OFFLINE.tableNameWithType(getTableName());
-    dropOfflineTable(offlineTableName);
-  }
-
-  @AfterClass
-  public void tearDown()
-      throws Exception {
-    stopServer();
-    stopBroker();
-    stopController();
-    stopZk();
   }
 }

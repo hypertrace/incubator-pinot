@@ -18,13 +18,15 @@
  */
 package org.apache.pinot.broker.requesthandler;
 
-import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
 import org.apache.helix.HelixAdmin;
 import org.apache.helix.HelixConstants;
 import org.apache.helix.HelixManager;
+import org.apache.helix.model.IdealState;
+import org.apache.pinot.spi.env.PinotConfiguration;
 import org.apache.pinot.spi.utils.CommonConstants;
 import org.mockito.Mock;
 import org.mockito.MockitoAnnotations;
@@ -53,10 +55,21 @@ public class MultiStageQueryThrottlerTest {
     when(_helixManager.getClusterManagmentTool()).thenReturn(_helixAdmin);
     when(_helixManager.getClusterName()).thenReturn("testCluster");
     when(_helixAdmin.getConfig(any(),
-        eq(Collections.singletonList(CommonConstants.Helix.CONFIG_OF_MULTI_STAGE_ENGINE_MAX_SERVER_QUERY_THREADS)))
+        eq(List.of(CommonConstants.Helix.CONFIG_OF_MULTI_STAGE_ENGINE_MAX_SERVER_QUERY_THREADS)))
     ).thenReturn(Map.of(CommonConstants.Helix.CONFIG_OF_MULTI_STAGE_ENGINE_MAX_SERVER_QUERY_THREADS, "4"));
     when(_helixAdmin.getInstancesInCluster(eq("testCluster"))).thenReturn(
         List.of("Broker_0", "Broker_1", "Server_0", "Server_1"));
+    setBrokersServingTables("Broker_0", "Broker_1");
+  }
+
+  private void setBrokersServingTables(String... brokers) {
+    IdealState brokerResource = new IdealState(CommonConstants.Helix.BROKER_RESOURCE_INSTANCE);
+    brokerResource.setRebalanceMode(IdealState.RebalanceMode.CUSTOMIZED);
+    for (String broker : brokers) {
+      brokerResource.setPartitionState("myTable_OFFLINE", broker, "ONLINE");
+    }
+    when(_helixAdmin.getResourceIdealState(eq("testCluster"), eq(CommonConstants.Helix.BROKER_RESOURCE_INSTANCE)))
+        .thenReturn(brokerResource);
   }
 
   @AfterMethod
@@ -68,7 +81,7 @@ public class MultiStageQueryThrottlerTest {
   @Test
   public void testBasicAcquireRelease()
       throws Exception {
-    _multiStageQueryThrottler = new MultiStageQueryThrottler();
+    _multiStageQueryThrottler = new MultiStageQueryThrottler(new PinotConfiguration());
     _multiStageQueryThrottler.init(_helixManager);
 
     Assert.assertTrue(_multiStageQueryThrottler.tryAcquire(1, 100, TimeUnit.MILLISECONDS));
@@ -81,9 +94,9 @@ public class MultiStageQueryThrottlerTest {
   public void testAcquireTimeout()
       throws Exception {
     when(_helixAdmin.getConfig(any(),
-        eq(Collections.singletonList(CommonConstants.Helix.CONFIG_OF_MULTI_STAGE_ENGINE_MAX_SERVER_QUERY_THREADS)))
+        eq(List.of(CommonConstants.Helix.CONFIG_OF_MULTI_STAGE_ENGINE_MAX_SERVER_QUERY_THREADS)))
     ).thenReturn(Map.of(CommonConstants.Helix.CONFIG_OF_MULTI_STAGE_ENGINE_MAX_SERVER_QUERY_THREADS, "2"));
-    _multiStageQueryThrottler = new MultiStageQueryThrottler();
+    _multiStageQueryThrottler = new MultiStageQueryThrottler(new PinotConfiguration());
     _multiStageQueryThrottler.init(_helixManager);
 
     Assert.assertTrue(_multiStageQueryThrottler.tryAcquire(1, 100, TimeUnit.MILLISECONDS));
@@ -94,12 +107,38 @@ public class MultiStageQueryThrottlerTest {
   }
 
   @Test
+  public void testAcquireReleaseLogExceedStrategy()
+      throws Exception {
+    when(_helixAdmin.getConfig(any(),
+        eq(List.of(CommonConstants.Helix.CONFIG_OF_MULTI_STAGE_ENGINE_MAX_SERVER_QUERY_THREADS)))
+    ).thenReturn(Map.of(CommonConstants.Helix.CONFIG_OF_MULTI_STAGE_ENGINE_MAX_SERVER_QUERY_THREADS, "2"));
+    Map<String, Object> configMap = new HashMap<>();
+    configMap.put(CommonConstants.Broker.CONFIG_OF_MSE_MAX_SERVER_QUERY_THREADS_EXCEED_STRATEGY, "LOG");
+    PinotConfiguration config = new PinotConfiguration(configMap);
+    _multiStageQueryThrottler = new MultiStageQueryThrottler(config);
+    _multiStageQueryThrottler.init(_helixManager);
+
+    Assert.assertTrue(_multiStageQueryThrottler.tryAcquire(1, 100, TimeUnit.MILLISECONDS));
+    Assert.assertTrue(_multiStageQueryThrottler.tryAcquire(1, 100, TimeUnit.MILLISECONDS));
+    // over limit but should acquire since log-only is enabled
+    Assert.assertTrue(_multiStageQueryThrottler.tryAcquire(1, 100, TimeUnit.MILLISECONDS));
+    Assert.assertTrue(_multiStageQueryThrottler.tryAcquire(1, 100, TimeUnit.MILLISECONDS));
+
+    Assert.assertEquals(_multiStageQueryThrottler.currentQueryServerThreads(), 4);
+
+    _multiStageQueryThrottler.release(2);
+    Assert.assertEquals(_multiStageQueryThrottler.currentQueryServerThreads(), 2);
+    _multiStageQueryThrottler.release(2);
+    Assert.assertEquals(_multiStageQueryThrottler.currentQueryServerThreads(), 0);
+  }
+
+  @Test
   public void testDisabledThrottling()
       throws Exception {
     when(_helixAdmin.getConfig(any(),
-        eq(Collections.singletonList(CommonConstants.Helix.CONFIG_OF_MULTI_STAGE_ENGINE_MAX_SERVER_QUERY_THREADS)))
+        eq(List.of(CommonConstants.Helix.CONFIG_OF_MULTI_STAGE_ENGINE_MAX_SERVER_QUERY_THREADS)))
     ).thenReturn(Map.of(CommonConstants.Helix.CONFIG_OF_MULTI_STAGE_ENGINE_MAX_SERVER_QUERY_THREADS, "-1"));
-    _multiStageQueryThrottler = new MultiStageQueryThrottler();
+    _multiStageQueryThrottler = new MultiStageQueryThrottler(new PinotConfiguration());
     _multiStageQueryThrottler.init(_helixManager);
 
     // If maxConcurrentQueries is <= 0, the throttling mechanism should be "disabled" and any attempt to acquire should
@@ -107,12 +146,13 @@ public class MultiStageQueryThrottlerTest {
     for (int i = 0; i < 100; i++) {
       Assert.assertTrue(_multiStageQueryThrottler.tryAcquire(10, 100, TimeUnit.MILLISECONDS));
     }
+    Assert.assertEquals(_multiStageQueryThrottler.getMaxPermits(), Integer.MAX_VALUE);
   }
 
   @Test
   public void testIncreaseNumBrokers()
       throws Exception {
-    _multiStageQueryThrottler = new MultiStageQueryThrottler();
+    _multiStageQueryThrottler = new MultiStageQueryThrottler(new PinotConfiguration());
     _multiStageQueryThrottler.init(_helixManager);
 
     for (int i = 0; i < 2; i++) {
@@ -122,8 +162,7 @@ public class MultiStageQueryThrottlerTest {
     Assert.assertEquals(_multiStageQueryThrottler.availablePermits(), 0);
 
     // Increase the number of brokers
-    when(_helixAdmin.getInstancesInCluster(eq("testCluster"))).thenReturn(
-        List.of("Broker_0", "Broker_1", "Broker_2", "Broker_3", "Server_0", "Server_1"));
+    setBrokersServingTables("Broker_0", "Broker_1", "Broker_2", "Broker_3");
     _multiStageQueryThrottler.processClusterChange(HelixConstants.ChangeType.EXTERNAL_VIEW);
 
     // Verify that the number of permits on this broker have been reduced to account for the new brokers
@@ -140,7 +179,7 @@ public class MultiStageQueryThrottlerTest {
   @Test
   public void testDecreaseNumBrokers()
       throws Exception {
-    _multiStageQueryThrottler = new MultiStageQueryThrottler();
+    _multiStageQueryThrottler = new MultiStageQueryThrottler(new PinotConfiguration());
     _multiStageQueryThrottler.init(_helixManager);
 
     for (int i = 0; i < 2; i++) {
@@ -150,19 +189,32 @@ public class MultiStageQueryThrottlerTest {
     Assert.assertEquals(_multiStageQueryThrottler.availablePermits(), 0);
 
     // Decrease the number of brokers
-    when(_helixAdmin.getInstancesInCluster(eq("testCluster"))).thenReturn(List.of("Broker_0", "Server_0", "Server_1"));
+    setBrokersServingTables("Broker_0");
     _multiStageQueryThrottler.processClusterChange(HelixConstants.ChangeType.EXTERNAL_VIEW);
 
     // Ensure that the permits from the removed broker are added to this one.
     Assert.assertEquals(_multiStageQueryThrottler.availablePermits(), 4);
+    Assert.assertEquals(_multiStageQueryThrottler.getMaxPermits(), 8);
     Assert.assertTrue(_multiStageQueryThrottler.tryAcquire(3, 100, TimeUnit.MILLISECONDS));
     Assert.assertEquals(_multiStageQueryThrottler.availablePermits(), 1);
   }
 
   @Test
+  public void testBrokerServingNoTableIsNotCounted() {
+    // Broker_2 serves no table, so it gets no queries
+    when(_helixAdmin.getInstancesInCluster(eq("testCluster"))).thenReturn(
+        List.of("Broker_0", "Broker_1", "Broker_2", "Server_0", "Server_1"));
+    _multiStageQueryThrottler = new MultiStageQueryThrottler(new PinotConfiguration());
+    _multiStageQueryThrottler.init(_helixManager);
+
+    // 4 threads per server * 2 servers / 2 brokers
+    Assert.assertEquals(_multiStageQueryThrottler.availablePermits(), 4);
+  }
+
+  @Test
   public void testIncreaseNumServers()
       throws Exception {
-    _multiStageQueryThrottler = new MultiStageQueryThrottler();
+    _multiStageQueryThrottler = new MultiStageQueryThrottler(new PinotConfiguration());
     _multiStageQueryThrottler.init(_helixManager);
 
     for (int i = 0; i < 2; i++) {
@@ -185,7 +237,7 @@ public class MultiStageQueryThrottlerTest {
   @Test
   public void testDecreaseNumServers()
       throws Exception {
-    _multiStageQueryThrottler = new MultiStageQueryThrottler();
+    _multiStageQueryThrottler = new MultiStageQueryThrottler(new PinotConfiguration());
     _multiStageQueryThrottler.init(_helixManager);
 
     for (int i = 0; i < 2; i++) {
@@ -212,7 +264,7 @@ public class MultiStageQueryThrottlerTest {
   @Test
   public void testIncreaseMaxServerQueryThreads()
       throws Exception {
-    _multiStageQueryThrottler = new MultiStageQueryThrottler();
+    _multiStageQueryThrottler = new MultiStageQueryThrottler(new PinotConfiguration());
     _multiStageQueryThrottler.init(_helixManager);
 
     for (int i = 0; i < 2; i++) {
@@ -233,7 +285,7 @@ public class MultiStageQueryThrottlerTest {
   @Test
   public void testDecreaseMaxServerQueryThreads()
       throws Exception {
-    _multiStageQueryThrottler = new MultiStageQueryThrottler();
+    _multiStageQueryThrottler = new MultiStageQueryThrottler(new PinotConfiguration());
     _multiStageQueryThrottler.init(_helixManager);
 
     for (int i = 0; i < 2; i++) {
@@ -260,7 +312,7 @@ public class MultiStageQueryThrottlerTest {
   @Test
   public void testEnabledToDisabledTransitionDisallowed()
       throws Exception {
-    _multiStageQueryThrottler = new MultiStageQueryThrottler();
+    _multiStageQueryThrottler = new MultiStageQueryThrottler(new PinotConfiguration());
     _multiStageQueryThrottler.init(_helixManager);
 
     Assert.assertEquals(_multiStageQueryThrottler.availablePermits(), 4);
@@ -284,9 +336,9 @@ public class MultiStageQueryThrottlerTest {
   public void testDisabledToEnabledTransitionDisallowed()
       throws Exception {
     when(_helixAdmin.getConfig(any(),
-        eq(Collections.singletonList(CommonConstants.Helix.CONFIG_OF_MULTI_STAGE_ENGINE_MAX_SERVER_QUERY_THREADS)))
+        eq(List.of(CommonConstants.Helix.CONFIG_OF_MULTI_STAGE_ENGINE_MAX_SERVER_QUERY_THREADS)))
     ).thenReturn(Map.of(CommonConstants.Helix.CONFIG_OF_MULTI_STAGE_ENGINE_MAX_SERVER_QUERY_THREADS, "-1"));
-    _multiStageQueryThrottler = new MultiStageQueryThrottler();
+    _multiStageQueryThrottler = new MultiStageQueryThrottler(new PinotConfiguration());
     _multiStageQueryThrottler.init(_helixManager);
 
     // If maxServerQueryThreads is <= 0, the throttling mechanism should be "disabled" and any attempt to acquire should
@@ -297,7 +349,7 @@ public class MultiStageQueryThrottlerTest {
 
     // Enable the throttling mechanism via cluster config change
     when(_helixAdmin.getConfig(any(),
-        eq(Collections.singletonList(CommonConstants.Helix.CONFIG_OF_MULTI_STAGE_ENGINE_MAX_SERVER_QUERY_THREADS)))
+        eq(List.of(CommonConstants.Helix.CONFIG_OF_MULTI_STAGE_ENGINE_MAX_SERVER_QUERY_THREADS)))
     ).thenReturn(Map.of(CommonConstants.Helix.CONFIG_OF_MULTI_STAGE_ENGINE_MAX_SERVER_QUERY_THREADS, "4"));
     _multiStageQueryThrottler.processClusterChange(HelixConstants.ChangeType.CLUSTER_CONFIG);
 
@@ -308,20 +360,85 @@ public class MultiStageQueryThrottlerTest {
   }
 
   @Test
+  public void testCalculateMaxServerQueryThreads() {
+    // Neither config is set, both use defaults
+    when(_helixAdmin.getConfig(any(),
+        eq(List.of(CommonConstants.Helix.CONFIG_OF_MULTI_STAGE_ENGINE_MAX_SERVER_QUERY_THREADS)))
+    ).thenReturn(Map.of());
+
+    PinotConfiguration emptyConfig = new PinotConfiguration(); // No MSE_MAX_SERVER_QUERY_THREADS set
+    _multiStageQueryThrottler = new MultiStageQueryThrottler(emptyConfig);
+    _multiStageQueryThrottler.init(_helixManager);
+
+    Assert.assertEquals(_multiStageQueryThrottler.calculateMaxServerQueryThreads(), -1);
+
+    // Only cluster config is set
+    when(_helixAdmin.getConfig(any(),
+        eq(List.of(CommonConstants.Helix.CONFIG_OF_MULTI_STAGE_ENGINE_MAX_SERVER_QUERY_THREADS)))
+    ).thenReturn(Map.of(CommonConstants.Helix.CONFIG_OF_MULTI_STAGE_ENGINE_MAX_SERVER_QUERY_THREADS, "10"));
+
+    _multiStageQueryThrottler = new MultiStageQueryThrottler(emptyConfig);
+    _multiStageQueryThrottler.init(_helixManager);
+
+    Assert.assertEquals(_multiStageQueryThrottler.calculateMaxServerQueryThreads(), 10);
+
+    // Only broker config is set
+    when(_helixAdmin.getConfig(any(),
+        eq(List.of(CommonConstants.Helix.CONFIG_OF_MULTI_STAGE_ENGINE_MAX_SERVER_QUERY_THREADS)))
+    ).thenReturn(Map.of(CommonConstants.Helix.CONFIG_OF_MULTI_STAGE_ENGINE_MAX_SERVER_QUERY_THREADS, "-1"));
+
+    Map<String, Object> brokerConfigMap = new HashMap<>();
+    brokerConfigMap.put(CommonConstants.Broker.CONFIG_OF_MSE_MAX_SERVER_QUERY_THREADS, "20");
+    PinotConfiguration brokerConfig = new PinotConfiguration(brokerConfigMap);
+
+    _multiStageQueryThrottler = new MultiStageQueryThrottler(brokerConfig);
+    _multiStageQueryThrottler.init(_helixManager);
+
+    Assert.assertEquals(_multiStageQueryThrottler.calculateMaxServerQueryThreads(), 20);
+
+    // Both configs are set. Cluster config is lower. Broker config prioritized.
+    when(_helixAdmin.getConfig(any(),
+        eq(List.of(CommonConstants.Helix.CONFIG_OF_MULTI_STAGE_ENGINE_MAX_SERVER_QUERY_THREADS)))
+    ).thenReturn(Map.of(CommonConstants.Helix.CONFIG_OF_MULTI_STAGE_ENGINE_MAX_SERVER_QUERY_THREADS, "15"));
+
+    Map<String, Object> brokerConfigMap2 = new HashMap<>();
+    brokerConfigMap2.put(CommonConstants.Broker.CONFIG_OF_MSE_MAX_SERVER_QUERY_THREADS, "25");
+    PinotConfiguration brokerConfig2 = new PinotConfiguration(brokerConfigMap2);
+
+    _multiStageQueryThrottler = new MultiStageQueryThrottler(brokerConfig2);
+    _multiStageQueryThrottler.init(_helixManager);
+
+    Assert.assertEquals(_multiStageQueryThrottler.calculateMaxServerQueryThreads(), 25);
+
+    // Both configs are set. Broker config is lower. Broker config prioritized.
+    when(_helixAdmin.getConfig(any(),
+        eq(List.of(CommonConstants.Helix.CONFIG_OF_MULTI_STAGE_ENGINE_MAX_SERVER_QUERY_THREADS)))
+    ).thenReturn(Map.of(CommonConstants.Helix.CONFIG_OF_MULTI_STAGE_ENGINE_MAX_SERVER_QUERY_THREADS, "30"));
+
+    Map<String, Object> brokerConfigMap3 = new HashMap<>();
+    brokerConfigMap3.put(CommonConstants.Broker.CONFIG_OF_MSE_MAX_SERVER_QUERY_THREADS, "5");
+    PinotConfiguration brokerConfig3 = new PinotConfiguration(brokerConfigMap3);
+
+    _multiStageQueryThrottler = new MultiStageQueryThrottler(brokerConfig3);
+    _multiStageQueryThrottler.init(_helixManager);
+
+    Assert.assertEquals(_multiStageQueryThrottler.calculateMaxServerQueryThreads(), 5);
+  }
+
+  @Test
   public void testLowMaxServerQueryThreads() {
-    _multiStageQueryThrottler = new MultiStageQueryThrottler();
+    _multiStageQueryThrottler = new MultiStageQueryThrottler(new PinotConfiguration());
     _multiStageQueryThrottler.init(_helixManager);
 
     Assert.assertEquals(_multiStageQueryThrottler.availablePermits(), 4);
-    // Thrown if the estimated number of query threads is greater than the number of available permits to this broker
-    Assert.assertThrows(RuntimeException.class,
-        () -> _multiStageQueryThrottler.tryAcquire(10, 100, TimeUnit.MILLISECONDS));
+    // A query estimated above this limit acquires this limit instead of failing
+    Assert.assertEquals(_multiStageQueryThrottler.getMaxPermits(), 4);
   }
 
   @Test
   public void testAcquireReleaseWithDifferentQuerySizes()
       throws Exception {
-    _multiStageQueryThrottler = new MultiStageQueryThrottler();
+    _multiStageQueryThrottler = new MultiStageQueryThrottler(new PinotConfiguration());
     _multiStageQueryThrottler.init(_helixManager);
 
     Assert.assertEquals(_multiStageQueryThrottler.availablePermits(), 4);

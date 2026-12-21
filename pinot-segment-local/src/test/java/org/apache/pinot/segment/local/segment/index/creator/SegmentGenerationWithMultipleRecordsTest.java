@@ -26,7 +26,7 @@ import java.util.List;
 import java.util.Random;
 import org.apache.commons.io.FileUtils;
 import org.apache.commons.lang3.RandomStringUtils;
-import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriverImpl;
+import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriver;
 import org.apache.pinot.segment.local.segment.readers.GenericRowRecordReader;
 import org.apache.pinot.segment.spi.creator.SegmentGeneratorConfig;
 import org.apache.pinot.segment.spi.index.metadata.SegmentMetadataImpl;
@@ -42,9 +42,7 @@ import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.Test;
 
 
-/**
- * Tests many to one flattening based on presence of MULTIPLE_RECORDS_KEY in GenericRow
- */
+/// Tests many to one flattening based on presence of MULTIPLE_RECORDS_KEY in GenericRow
 public class SegmentGenerationWithMultipleRecordsTest {
   private static final String SUB_COLUMN_1 = "sub1";
   private static final String SUB_COLUMN_2 = "sub2";
@@ -96,8 +94,7 @@ public class SegmentGenerationWithMultipleRecordsTest {
         Lists.newArrayList(getRandomArrayElement(), getRandomArrayElement()));
     rows.add(genericRow3);
 
-    SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
-    driver.init(config, new GenericRowRecordReader(rows));
+    SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(config, new GenericRowRecordReader(rows));
     driver.build();
     driver.getOutputDirectory().deleteOnExit();
     return driver.getOutputDirectory();
@@ -106,7 +103,7 @@ public class SegmentGenerationWithMultipleRecordsTest {
   private GenericRow getRandomArrayElement() {
     GenericRow element = new GenericRow();
     Random random = new Random();
-    element.putValue(SUB_COLUMN_1, RandomStringUtils.randomAlphabetic(4));
+    element.putValue(SUB_COLUMN_1, RandomStringUtils.secure().nextAlphabetic(4));
     element.putValue(SUB_COLUMN_2, random.nextLong());
     return element;
   }

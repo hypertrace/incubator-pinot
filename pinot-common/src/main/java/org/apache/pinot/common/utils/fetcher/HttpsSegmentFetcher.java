@@ -23,6 +23,7 @@ import javax.net.ssl.SSLContext;
 import org.apache.pinot.common.utils.ClientSSLContextGenerator;
 import org.apache.pinot.common.utils.FileUploadDownloadClient;
 import org.apache.pinot.common.utils.http.HttpClientConfig;
+import org.apache.pinot.common.utils.tls.TlsUtils;
 import org.apache.pinot.spi.env.PinotConfiguration;
 import org.apache.pinot.spi.utils.CommonConstants;
 
@@ -42,8 +43,8 @@ import org.apache.pinot.spi.utils.CommonConstants;
  * Also note that this is ONE of many combinations of algorithms and types that can be used
  * for an Https client. Clearly, more configurations are possible, and can be added as needed.
  *
- * This implementation verifies the server's certificate against a Certifying Authority (CA)
- * if verification is turned on AND X509 certificate of the CA is configured.
+ * With legacy ssl.* settings, server certificate verification uses ssl.server.ca-cert when configured
+ * and the JVM's default trust store otherwise, unless ssl.server.enable-verification is explicitly false.
  *
  * This implementation provides for optional configuration for key managers (where client certificate
  * is stored). If configured, the client will present its certificate to the server during TLS
@@ -69,7 +70,18 @@ public class HttpsSegmentFetcher extends HttpSegmentFetcher {
       }
     }
 
-    SSLContext sslContext = new ClientSSLContextGenerator(sslConfig).generate();
+    SSLContext sslContext;
+    if (config.getProperty(CommonConstants.CONFIG_OF_SSL_USE_RENEWABLE_CONTEXT, false)) {
+      sslContext = TlsUtils.getSslContext();
+    } else if (sslConfig.getKeys().isEmpty()) {
+      // No explicit ssl.* config provided for the segment fetcher; use the globally-installed
+      // SSL context which is initialized from the component's tls.* config (keystore + truststore).
+      // This is needed because the default fetcher config namespace (e.g. pinot.server.segment.fetcher)
+      // typically does not contain ssl.* keys — the TLS config lives under pinot.server.tls.*.
+      sslContext = TlsUtils.getSslContext();
+    } else {
+      sslContext = new ClientSSLContextGenerator(sslConfig).generate();
+    }
     _httpClient = new FileUploadDownloadClient(HttpClientConfig.newBuilder(config).build(), sslContext);
     super.doInit(config);
   }

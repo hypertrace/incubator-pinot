@@ -19,17 +19,14 @@
 package org.apache.pinot.integration.tests.custom;
 
 import com.fasterxml.jackson.databind.JsonNode;
-import com.google.common.collect.ImmutableList;
 import java.io.File;
+import java.lang.foreign.MemorySegment;
 import java.nio.ByteBuffer;
 import java.util.Base64;
 import java.util.List;
-import java.util.Random;
 import org.apache.avro.file.DataFileWriter;
 import org.apache.avro.generic.GenericData;
-import org.apache.avro.generic.GenericDatumWriter;
 import org.apache.datasketches.cpc.CpcSketch;
-import org.apache.pinot.core.common.ObjectSerDeUtils;
 import org.apache.pinot.spi.data.FieldSpec;
 import org.apache.pinot.spi.data.Schema;
 import org.testng.annotations.Test;
@@ -59,7 +56,7 @@ public class CpcSketchTest extends CustomDataQueryClusterIntegrationTest {
     JsonNode jsonNode = postQuery(query);
     long distinctCount = jsonNode.get("resultTable").get("rows").get(0).get(0).asLong();
     byte[] rawSketchBytes = Base64.getDecoder().decode(jsonNode.get("resultTable").get("rows").get(0).get(1).asText());
-    CpcSketch deserializedSketch = ObjectSerDeUtils.DATA_SKETCH_CPC_SER_DE.deserialize(rawSketchBytes);
+    CpcSketch deserializedSketch = CpcSketch.heapify(MemorySegment.ofArray(rawSketchBytes));
 
     assertTrue(distinctCount > 0);
     assertEquals(Math.round(deserializedSketch.getEstimate()), distinctCount);
@@ -124,7 +121,7 @@ public class CpcSketchTest extends CustomDataQueryClusterIntegrationTest {
     JsonNode jsonNode = postQuery(query);
     long distinctCount = jsonNode.get("resultTable").get("rows").get(0).get(0).asLong();
     byte[] rawSketchBytes = Base64.getDecoder().decode(jsonNode.get("resultTable").get("rows").get(0).get(1).asText());
-    CpcSketch deserializedSketch = ObjectSerDeUtils.DATA_SKETCH_CPC_SER_DE.deserialize(rawSketchBytes);
+    CpcSketch deserializedSketch = CpcSketch.heapify(MemorySegment.ofArray(rawSketchBytes));
 
     assertTrue(distinctCount > 0);
     assertEquals(Math.round(deserializedSketch.getEstimate()), distinctCount);
@@ -143,13 +140,13 @@ public class CpcSketchTest extends CustomDataQueryClusterIntegrationTest {
     JsonNode jsonNode = postQuery(query);
     long distinctCount = jsonNode.get("resultTable").get("rows").get(0).get(0).asLong();
     byte[] rawSketchBytes = Base64.getDecoder().decode(jsonNode.get("resultTable").get("rows").get(0).get(1).asText());
-    CpcSketch deserializedSketch = ObjectSerDeUtils.DATA_SKETCH_CPC_SER_DE.deserialize(rawSketchBytes);
+    CpcSketch deserializedSketch = CpcSketch.heapify(MemorySegment.ofArray(rawSketchBytes));
     assertTrue(distinctCount > 0);
     assertEquals(Math.round(deserializedSketch.getEstimate()), distinctCount);
 
     distinctCount = jsonNode.get("resultTable").get("rows").get(0).get(2).asLong();
     rawSketchBytes = Base64.getDecoder().decode(jsonNode.get("resultTable").get("rows").get(0).get(3).asText());
-    deserializedSketch = ObjectSerDeUtils.DATA_SKETCH_CPC_SER_DE.deserialize(rawSketchBytes);
+    deserializedSketch = CpcSketch.heapify(MemorySegment.ofArray(rawSketchBytes));
     assertTrue(distinctCount > 0);
     assertEquals(Math.round(deserializedSketch.getEstimate()), distinctCount);
   }
@@ -170,31 +167,28 @@ public class CpcSketchTest extends CustomDataQueryClusterIntegrationTest {
       throws Exception {
     // create avro schema
     org.apache.avro.Schema avroSchema = org.apache.avro.Schema.createRecord("myRecord", null, null, false);
-    avroSchema.setFields(ImmutableList.of(
+    avroSchema.setFields(List.of(
         new org.apache.avro.Schema.Field(ID, org.apache.avro.Schema.create(org.apache.avro.Schema.Type.INT), null,
             null), new org.apache.avro.Schema.Field(MET_CPC_SKETCH_BYTES,
             org.apache.avro.Schema.create(org.apache.avro.Schema.Type.BYTES), null, null)));
 
-    // create avro file
-    File avroFile = new File(_tempDir, "data.avro");
-    Random random = new Random();
-    try (DataFileWriter<GenericData.Record> fileWriter = new DataFileWriter<>(new GenericDatumWriter<>(avroSchema))) {
-      fileWriter.create(avroSchema, avroFile);
+    try (AvroFilesAndWriters avroFilesAndWriters = createAvroFilesAndWriters(avroSchema)) {
+      List<DataFileWriter<GenericData.Record>> writers = avroFilesAndWriters.getWriters();
       for (int i = 0; i < getCountStarResult(); i++) {
         // create avro record
         GenericData.Record record = new GenericData.Record(avroSchema);
-        record.put(ID, random.nextInt(10));
+        record.put(ID, RANDOM.nextInt(10));
         record.put(MET_CPC_SKETCH_BYTES, ByteBuffer.wrap(getRandomRawValue()));
         // add avro record to file
-        fileWriter.append(record);
+        writers.get(i % getNumAvroFiles()).append(record);
       }
+      return avroFilesAndWriters.getAvroFiles();
     }
-    return List.of(avroFile);
   }
 
   private byte[] getRandomRawValue() {
     CpcSketch sketch = new CpcSketch(4);
     sketch.update(RANDOM.nextInt(100));
-    return ObjectSerDeUtils.DATA_SKETCH_CPC_SER_DE.serialize(sketch);
+    return sketch.toByteArray();
   }
 }

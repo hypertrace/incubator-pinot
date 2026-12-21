@@ -28,7 +28,7 @@ import org.apache.commons.io.FileUtils;
 import org.apache.commons.lang3.RandomStringUtils;
 import org.apache.pinot.core.operator.query.SelectionOnlyOperator;
 import org.apache.pinot.segment.local.indexsegment.immutable.ImmutableSegmentLoader;
-import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriverImpl;
+import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriver;
 import org.apache.pinot.segment.local.segment.readers.GenericRowRecordReader;
 import org.apache.pinot.segment.spi.ImmutableSegment;
 import org.apache.pinot.segment.spi.IndexSegment;
@@ -112,7 +112,7 @@ public class RangePredicateWithSortedInvertedIndexTest extends BaseQueriesTest {
     List<GenericRow> rows = new ArrayList<>(NUM_ROWS);
     for (int rowIndex = 0; rowIndex < NUM_ROWS; rowIndex++) {
       GenericRow row = new GenericRow();
-      _stringValues[rowIndex] = RandomStringUtils.randomAlphanumeric(10);
+      _stringValues[rowIndex] = RandomStringUtils.secure().nextAlphanumeric(10);
       row.putValue(D1, _stringValues[rowIndex]);
       row.putValue(M1, INT_BASE_VALUE + rowIndex);
       _longValues[rowIndex] = RANDOM.nextLong();
@@ -133,9 +133,8 @@ public class RangePredicateWithSortedInvertedIndexTest extends BaseQueriesTest {
     config.setTableName(TABLE_NAME);
     config.setSegmentName(SEGMENT_NAME);
 
-    SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
     try (RecordReader recordReader = new GenericRowRecordReader(rows)) {
-      driver.init(config, recordReader);
+      SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(config, recordReader);
       driver.build();
     }
   }

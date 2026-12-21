@@ -29,9 +29,11 @@ import java.nio.ByteOrder;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.PriorityQueue;
+import java.util.Set;
 import javax.annotation.Nullable;
 import org.apache.commons.lang3.tuple.Pair;
 import org.apache.pinot.common.request.context.ExpressionContext;
@@ -44,6 +46,7 @@ import org.apache.pinot.common.request.context.predicate.NotInPredicate;
 import org.apache.pinot.common.request.context.predicate.Predicate;
 import org.apache.pinot.common.request.context.predicate.RangePredicate;
 import org.apache.pinot.common.request.context.predicate.RegexpLikePredicate;
+import org.apache.pinot.common.utils.MutableRoaringBitmapUnion;
 import org.apache.pinot.common.utils.regex.Matcher;
 import org.apache.pinot.common.utils.regex.Pattern;
 import org.apache.pinot.segment.local.segment.creator.impl.inv.json.BaseJsonIndexCreator;
@@ -54,19 +57,16 @@ import org.apache.pinot.segment.spi.index.reader.JsonIndexReader;
 import org.apache.pinot.segment.spi.memory.PinotDataBuffer;
 import org.apache.pinot.spi.data.FieldSpec;
 import org.apache.pinot.spi.exception.BadQueryRequestException;
-import org.apache.pinot.spi.trace.Tracing;
+import org.apache.pinot.spi.query.QueryThreadContext;
 import org.apache.pinot.spi.utils.JsonUtils;
 import org.apache.pinot.sql.parsers.CalciteSqlParser;
 import org.roaringbitmap.IntConsumer;
-import org.roaringbitmap.PeekableIntIterator;
 import org.roaringbitmap.RoaringBitmap;
 import org.roaringbitmap.buffer.ImmutableRoaringBitmap;
 import org.roaringbitmap.buffer.MutableRoaringBitmap;
 
 
-/**
- * Reader for json index.
- */
+/// Reader for json index.
 public class ImmutableJsonIndexReader implements JsonIndexReader {
   // NOTE: Use long type for _numDocs to comply with the RoaringBitmap APIs.
   private final long _numDocs;
@@ -136,11 +136,15 @@ public class ImmutableJsonIndexReader implements JsonIndexReader {
     if (!(filterObj instanceof FilterContext)) {
       throw new BadQueryRequestException("Invalid json match filter: " + filterObj);
     }
-    FilterContext filter = (FilterContext) filterObj;
-    if (filter.getType() == FilterContext.Type.PREDICATE && isExclusive(filter.getPredicate().getType())) {
+    return getMatchingDocIds((FilterContext) filterObj);
+  }
+
+  private MutableRoaringBitmap getMatchingDocIds(FilterContext filter) {
+    Predicate predicate = filter.getPredicate();
+    if (predicate != null && isExclusive(predicate.getType())) {
       // Handle exclusive predicate separately because the flip can only be applied to the unflattened doc ids in order
       // to get the correct result, and it cannot be nested
-      ImmutableRoaringBitmap flattenedDocIds = getMatchingFlattenedDocIds(filter.getPredicate());
+      ImmutableRoaringBitmap flattenedDocIds = getMatchingFlattenedDocIds(predicate);
       MutableRoaringBitmap resultDocIds = new MutableRoaringBitmap();
       flattenedDocIds.forEach((IntConsumer) flattenedDocId -> resultDocIds.add(getDocId(flattenedDocId)));
       resultDocIds.flip(0, _numDocs);
@@ -153,111 +157,121 @@ public class ImmutableJsonIndexReader implements JsonIndexReader {
     }
   }
 
-  /**
-   * Returns {@code true} if the given predicate type is exclusive for json_match calculation, {@code false} otherwise.
-   */
+  /// Returns `true` if the given predicate type is exclusive for json_match calculation, `false` otherwise.
   private boolean isExclusive(Predicate.Type predicateType) {
     return predicateType == Predicate.Type.IS_NULL;
   }
 
-  // AND given bitmaps, optionally converting first one to mutable (if it's not already)
-  private static MutableRoaringBitmap and(ImmutableRoaringBitmap target, ImmutableRoaringBitmap other) {
-    if (target instanceof MutableRoaringBitmap) {
-      MutableRoaringBitmap mutableTarget = (MutableRoaringBitmap) target;
-      mutableTarget.and(other);
-      return mutableTarget;
-    } else if (other instanceof MutableRoaringBitmap) {
-      MutableRoaringBitmap mutableOther = (MutableRoaringBitmap) other;
-      mutableOther.and(target);
-      return mutableOther;
-    } else { // base implementation
-      MutableRoaringBitmap mutableTarget = toMutable(target);
-      mutableTarget.and(other);
-      return mutableTarget;
-    }
-  }
-
-  private static ImmutableRoaringBitmap filter(ImmutableRoaringBitmap result,
-      ImmutableRoaringBitmap matchingDocIds) {
-    if (result == null) {
+  private static ImmutableRoaringBitmap and(ImmutableRoaringBitmap target, ImmutableRoaringBitmap other) {
+    if (target.isEmpty() || other.isEmpty()) {
       return EMPTY_BITMAP;
-    } else if (matchingDocIds == null) {
-      return result;
-    } else {
-      return and(matchingDocIds, result);
     }
-  }
-
-  // OR given bitmaps, optionally converting first one to mutable (if it's not already)
-  private static MutableRoaringBitmap or(ImmutableRoaringBitmap target, ImmutableRoaringBitmap other) {
     if (target instanceof MutableRoaringBitmap) {
-      MutableRoaringBitmap mutableTarget = (MutableRoaringBitmap) target;
-      mutableTarget.or(other);
-      return mutableTarget;
-    } else if (other instanceof MutableRoaringBitmap) {
-      MutableRoaringBitmap mutableOther = (MutableRoaringBitmap) other;
-      mutableOther.or(target);
-      return mutableOther;
-    } else { // base implementation
-      MutableRoaringBitmap mutableTarget = toMutable(target);
-      mutableTarget.or(other);
-      return mutableTarget;
+      ((MutableRoaringBitmap) target).and(other);
+      return target;
+    }
+    if (other instanceof MutableRoaringBitmap) {
+      ((MutableRoaringBitmap) other).and(target);
+      return other;
+    }
+    return ImmutableRoaringBitmap.and(target, other);
+  }
+
+  /// Folds many posting lists into one result through a [MutableRoaringBitmapUnion], which unions lazily and
+  /// finalizes the bitmap once at [#get]. The zero- and single-input cases return the borrowed posting list without
+  /// copying, matching the ownership behavior of [#or].
+  private static class UnionAccumulator {
+    @Nullable
+    private ImmutableRoaringBitmap _first;
+    @Nullable
+    private MutableRoaringBitmapUnion _union;
+
+    void add(ImmutableRoaringBitmap docIds) {
+      if (docIds.isEmpty()) {
+        return;
+      }
+      if (_union != null) {
+        _union.add(docIds);
+      } else if (_first == null) {
+        _first = docIds;
+      } else {
+        // The borrowed first posting list is copied into the union, never adopted
+        _union = new MutableRoaringBitmapUnion();
+        _union.add(_first);
+        _union.add(docIds);
+        _first = null;
+      }
+    }
+
+    ImmutableRoaringBitmap get() {
+      if (_union != null) {
+        return _union.take();
+      }
+      return _first != null ? _first : EMPTY_BITMAP;
     }
   }
 
-  // If given bitmap is not mutable, convert it to such
-  // used to delay immutable -> mutable conversion as much as possible
-  private static MutableRoaringBitmap toMutable(ImmutableRoaringBitmap bitmap) {
-    if (bitmap instanceof MutableRoaringBitmap) {
-      return (MutableRoaringBitmap) bitmap;
-    } else {
-      return bitmap.toMutableRoaringBitmap();
+  private static ImmutableRoaringBitmap or(ImmutableRoaringBitmap target, ImmutableRoaringBitmap other) {
+    if (target.isEmpty()) {
+      return other;
     }
+    if (other.isEmpty()) {
+      return target;
+    }
+    if (target instanceof MutableRoaringBitmap) {
+      ((MutableRoaringBitmap) target).or(other);
+      return target;
+    }
+    if (other instanceof MutableRoaringBitmap) {
+      ((MutableRoaringBitmap) other).or(target);
+      return other;
+    }
+    return ImmutableRoaringBitmap.or(target, other);
   }
 
-  /**
-   * Returns the matching flattened doc ids for the given filter.
-   */
+  private static ImmutableRoaringBitmap andNot(ImmutableRoaringBitmap target, ImmutableRoaringBitmap other) {
+    if (target.isEmpty()) {
+      return EMPTY_BITMAP;
+    }
+    if (other.isEmpty()) {
+      return target;
+    }
+    if (target instanceof MutableRoaringBitmap) {
+      ((MutableRoaringBitmap) target).andNot(other);
+      return target;
+    }
+    return ImmutableRoaringBitmap.andNot(target, other);
+  }
+
+  /// Returns the matching flattened doc ids for the given filter.
   private ImmutableRoaringBitmap getMatchingFlattenedDocIds(FilterContext filter) {
     switch (filter.getType()) {
       case AND: {
         List<FilterContext> filters = filter.getChildren();
         ImmutableRoaringBitmap matchingDocIds = getMatchingFlattenedDocIds(filters.get(0));
-
         for (int i = 1, numFilters = filters.size(); i < numFilters; i++) {
           // if current set is empty then there is no point AND-ing it with another one
           if (matchingDocIds.isEmpty()) {
-            break;
+            return EMPTY_BITMAP;
           }
-
           ImmutableRoaringBitmap filterDocIds = getMatchingFlattenedDocIds(filters.get(i));
-          if (filterDocIds.isEmpty()) {
-            // potentially avoid converting matchingDocIds to mutable map
-            return filterDocIds;
-          } else {
-            matchingDocIds = and(matchingDocIds, filterDocIds);
-          }
+          matchingDocIds = and(matchingDocIds, filterDocIds);
         }
         return matchingDocIds;
       }
       case OR: {
         List<FilterContext> filters = filter.getChildren();
         ImmutableRoaringBitmap matchingDocIds = getMatchingFlattenedDocIds(filters.get(0));
-
         for (int i = 1, numFilters = filters.size(); i < numFilters; i++) {
           ImmutableRoaringBitmap filterDocIds = getMatchingFlattenedDocIds(filters.get(i));
-          // avoid having to convert matchingDocIds to mutable map
-          if (filterDocIds.isEmpty()) {
-            continue;
-          }
           matchingDocIds = or(matchingDocIds, filterDocIds);
         }
         return matchingDocIds;
       }
       case PREDICATE: {
         Predicate predicate = filter.getPredicate();
-        Preconditions
-            .checkArgument(!isExclusive(predicate.getType()), "Exclusive predicate: %s cannot be nested", predicate);
+        Preconditions.checkArgument(!isExclusive(predicate.getType()), "Exclusive predicate: %s cannot be nested",
+            predicate);
         return getMatchingFlattenedDocIds(predicate);
       }
       default:
@@ -265,21 +279,21 @@ public class ImmutableJsonIndexReader implements JsonIndexReader {
     }
   }
 
-  /**
-   * Returns the matching flattened doc ids for the given predicate.
-   * <p>Exclusive predicate is handled as the inclusive predicate, and the caller should flip the unflattened doc ids in
-   * order to get the correct exclusive predicate result.
-   * Note: returned bitmap could actually be mutable
-   */
+  /// Returns the matching flattened doc ids for the given predicate.
+  ///
+  /// Exclusive predicate is handled as the inclusive predicate, and the caller should flip the unflattened doc ids in
+  /// order to get the correct exclusive predicate result.
+  /// Note: returned bitmap could actually be mutable
   private ImmutableRoaringBitmap getMatchingFlattenedDocIds(Predicate predicate) {
     ExpressionContext lhs = predicate.getLhs();
     Preconditions.checkArgument(lhs.getType() == ExpressionContext.Type.IDENTIFIER,
         "Left-hand side of the predicate must be an identifier, got: %s (%s). Put double quotes around the identifier"
             + " if needed.", lhs, lhs.getType());
-    String key = lhs.getIdentifier();
+
     // Support 2 formats:
     // - JSONPath format (e.g. "$.a[1].b"='abc', "$[0]"=1, "$"='abc')
     // - Legacy format (e.g. "a[1].b"='abc')
+    String key = lhs.getIdentifier();
     if (_version == BaseJsonIndexCreator.VERSION_2) {
       if (key.startsWith("$")) {
         key = key.substring(1);
@@ -292,176 +306,160 @@ public class ImmutableJsonIndexReader implements JsonIndexReader {
         key = key.substring(2);
       }
     }
+
     Pair<String, ImmutableRoaringBitmap> pair = getKeyAndFlattenedDocIds(key);
     key = pair.getLeft();
-    ImmutableRoaringBitmap matchingDocIds = pair.getRight();
-    if (matchingDocIds != null && matchingDocIds.isEmpty()) {
-      return matchingDocIds;
+    ImmutableRoaringBitmap matchingDocIdsForKey = pair.getRight();
+    if (matchingDocIdsForKey != null && matchingDocIdsForKey.isEmpty()) {
+      return EMPTY_BITMAP;
     }
+    ImmutableRoaringBitmap matchingDocIdsForKeyValue = getMatchingFlattenedDocIdsForKeyValue(predicate, key);
+    if (matchingDocIdsForKey == null) {
+      return matchingDocIdsForKeyValue;
+    } else {
+      return and(matchingDocIdsForKeyValue, matchingDocIdsForKey);
+    }
+  }
 
+  private ImmutableRoaringBitmap getMatchingFlattenedDocIdsForKeyValue(Predicate predicate, String key) {
     Predicate.Type predicateType = predicate.getType();
     switch (predicateType) {
       case EQ: {
         String value = ((EqPredicate) predicate).getValue();
-        String keyValuePair = key + JsonIndexCreator.KEY_VALUE_SEPARATOR + value;
-        int dictId = _dictionary.indexOf(keyValuePair);
-        ImmutableRoaringBitmap result = null;
+        int dictId = _dictionary.indexOf(key + JsonIndexCreator.KEY_VALUE_SEPARATOR + value);
         if (dictId >= 0) {
-          result = _invertedIndex.getDocIds(dictId);
+          return _invertedIndex.getDocIds(dictId);
+        } else {
+          return EMPTY_BITMAP;
         }
-        return filter(result, matchingDocIds);
       }
 
       case NOT_EQ: {
-        // each array is un-nested and so flattened json document contains only one value
-        // that means for each key-value pair the set of flattened document ids is disjoint
-        String notEqualValue = ((NotEqPredicate) predicate).getValue();
-        ImmutableRoaringBitmap result = null;
-
         // read bitmap with all values for this key instead of OR-ing many per-value bitmaps
         int allValuesDictId = _dictionary.indexOf(key);
-        if (allValuesDictId >= 0) {
-          ImmutableRoaringBitmap allValuesDocIds = _invertedIndex.getDocIds(allValuesDictId);
-
-          if (!allValuesDocIds.isEmpty()) {
-            int notEqDictId = _dictionary.indexOf(key + JsonIndexCreator.KEY_VALUE_SEPARATOR + notEqualValue);
-            if (notEqDictId >= 0) {
-              ImmutableRoaringBitmap notEqDocIds = _invertedIndex.getDocIds(notEqDictId);
-              if (notEqDocIds.isEmpty()) {
-                //  there's no value to remove, use found bitmap (is this possible ?)
-                result = allValuesDocIds;
-              } else {
-                // remove doc ids for unwanted value
-                MutableRoaringBitmap mutableBitmap = allValuesDocIds.toMutableRoaringBitmap();
-                mutableBitmap.andNot(notEqDocIds);
-                result = mutableBitmap;
-              }
-            } else { // there's no value to remove, use found bitmap
-              result = allValuesDocIds;
-            }
-          }
+        if (allValuesDictId < 0) {
+          return EMPTY_BITMAP;
         }
-
-        return filter(result, matchingDocIds);
+        ImmutableRoaringBitmap allValuesDocIds = _invertedIndex.getDocIds(allValuesDictId);
+        String value = ((NotEqPredicate) predicate).getValue();
+        int dictId = _dictionary.indexOf(key + JsonIndexCreator.KEY_VALUE_SEPARATOR + value);
+        if (dictId >= 0) {
+          return andNot(allValuesDocIds, _invertedIndex.getDocIds(dictId));
+        } else {
+          // there's no value to remove, use found bitmap
+          return allValuesDocIds;
+        }
       }
 
       case IN: {
+        StringBuilder buffer = new StringBuilder(key);
+        buffer.append(JsonIndexCreator.KEY_VALUE_SEPARATOR);
+        int pos = buffer.length();
+        UnionAccumulator result = new UnionAccumulator();
         List<String> values = ((InPredicate) predicate).getValues();
-        ImmutableRoaringBitmap result = null;
         for (String value : values) {
-          String keyValuePair = key + JsonIndexCreator.KEY_VALUE_SEPARATOR + value;
-          int dictId = _dictionary.indexOf(keyValuePair);
+          buffer.setLength(pos);
+          buffer.append(value);
+          int dictId = _dictionary.indexOf(buffer.toString());
           if (dictId >= 0) {
-            ImmutableRoaringBitmap docIds = _invertedIndex.getDocIds(dictId);
-            if (result == null) {
-              result = docIds;
-            } else {
-              result = or(result, docIds);
-            }
+            result.add(_invertedIndex.getDocIds(dictId));
           }
         }
-
-        return filter(result, matchingDocIds);
+        return result.get();
       }
 
       case NOT_IN: {
-        List<String> notInValues = ((NotInPredicate) predicate).getValues();
-        int[] dictIds = getDictIdRangeForKey(key);
-        ImmutableRoaringBitmap result = null;
-
-        int valueCount = dictIds[1] - dictIds[0];
-
-        if (notInValues.size() < valueCount / 2) {
+        int[] dictIdRange = getDictIdRangeForKey(key);
+        int minDictId = dictIdRange[0];
+        if (minDictId < 0) {
+          return EMPTY_BITMAP;
+        }
+        StringBuilder buffer = new StringBuilder(key);
+        buffer.append(JsonIndexCreator.KEY_VALUE_SEPARATOR);
+        int pos = buffer.length();
+        int valueCount = dictIdRange[1] - minDictId;
+        List<String> values = ((NotInPredicate) predicate).getValues();
+        if (values.size() < valueCount / 2) {
           // if there is less notIn values than In values
           // read bitmap for all values and then remove values from bitmaps associated with notIn values
 
-          int allValuesDictId = _dictionary.indexOf(key);
-          if (allValuesDictId >= 0) {
-            ImmutableRoaringBitmap allValuesDocIds = _invertedIndex.getDocIds(allValuesDictId);
-
-            if (!allValuesDocIds.isEmpty()) {
-              result = allValuesDocIds;
-
-              for (String notInValue : notInValues) {
-                int notInDictId = _dictionary.indexOf(key + JsonIndexCreator.KEY_VALUE_SEPARATOR + notInValue);
-                if (notInDictId >= 0) {
-                  ImmutableRoaringBitmap notEqDocIds = _invertedIndex.getDocIds(notInDictId);
-                  // remove doc ids for unwanted value
-                  MutableRoaringBitmap mutableBitmap = toMutable(result);
-                  mutableBitmap.andNot(notEqDocIds);
-                  result = mutableBitmap;
-                }
-              }
+          int allValuesDictId = minDictId - 1;
+          ImmutableRoaringBitmap result = _invertedIndex.getDocIds(allValuesDictId);
+          for (String value : values) {
+            if (result.isEmpty()) {
+              return EMPTY_BITMAP;
+            }
+            buffer.setLength(pos);
+            buffer.append(value);
+            int dictId = _dictionary.indexOf(buffer.toString());
+            if (dictId >= 0) {
+              // remove doc ids for unwanted value
+              result = andNot(result, _invertedIndex.getDocIds(dictId));
             }
           }
+          return result;
         } else {
           // if there is more In values than notIn then OR bitmaps for all values except notIn values
           // resolve dict ids for string values to avoid comparing strings
-          IntOpenHashSet notInDictIds = null;
-          if (dictIds[0] < dictIds[1]) {
-            notInDictIds = new IntOpenHashSet();
-            for (String notInValue : notInValues) {
-              int dictId = _dictionary.indexOf(key + JsonIndexCreator.KEY_VALUE_SEPARATOR + notInValue);
-              if (dictId >= 0) {
-                notInDictIds.add(dictId);
-              }
+
+          IntOpenHashSet notInDictIds = new IntOpenHashSet();
+          for (String value : values) {
+            buffer.setLength(pos);
+            buffer.append(value);
+            int dictId = _dictionary.indexOf(buffer.toString());
+            if (dictId >= 0) {
+              notInDictIds.add(dictId);
             }
           }
-
-          for (int dictId = dictIds[0]; dictId < dictIds[1]; dictId++) {
-            if (notInDictIds.contains(dictId)) {
-              continue;
-            }
-
-            if (result == null) {
-              result = _invertedIndex.getDocIds(dictId);
-            } else {
-              result = or(result, _invertedIndex.getDocIds(dictId));
+          UnionAccumulator result = new UnionAccumulator();
+          for (int dictId = dictIdRange[0]; dictId < dictIdRange[1]; dictId++) {
+            if (!notInDictIds.contains(dictId)) {
+              result.add(_invertedIndex.getDocIds(dictId));
             }
           }
+          return result.get();
         }
-
-        return filter(result, matchingDocIds);
       }
 
       case IS_NOT_NULL:
       case IS_NULL: {
-        ImmutableRoaringBitmap result = null;
         int dictId = _dictionary.indexOf(key);
         if (dictId >= 0) {
-          result = _invertedIndex.getDocIds(dictId);
+          return _invertedIndex.getDocIds(dictId);
+        } else {
+          return EMPTY_BITMAP;
         }
-
-        return filter(result, matchingDocIds);
       }
 
       case REGEXP_LIKE: {
+        int[] dictIds = getDictIdRangeForKey(key);
+        int minDictId = dictIds[0];
+        if (minDictId < 0) {
+          return EMPTY_BITMAP;
+        }
         Pattern pattern = ((RegexpLikePredicate) predicate).getPattern();
         Matcher matcher = pattern.matcher("");
-        int[] dictIds = getDictIdRangeForKey(key);
-
-        ImmutableRoaringBitmap result = null;
-        byte[] dictBuffer = dictIds[0] < dictIds[1] ? _dictionary.getBuffer() : null;
+        UnionAccumulator result = new UnionAccumulator();
+        byte[] dictBuffer = _dictionary.getBuffer();
         StringBuilder value = new StringBuilder();
-
+        int valueStart = key.length() + 1;
         for (int dictId = dictIds[0]; dictId < dictIds[1]; dictId++) {
-          String stringValue = _dictionary.getStringValue(dictId, dictBuffer);
+          String keyValue = _dictionary.getStringValue(dictId, dictBuffer);
           value.setLength(0);
-          value.append(stringValue, key.length() + 1, stringValue.length());
-
+          value.append(keyValue, valueStart, keyValue.length());
           if (matcher.reset(value).matches()) {
-            if (result == null) {
-              result = _invertedIndex.getDocIds(dictId);
-            } else {
-              result = or(result, _invertedIndex.getDocIds(dictId));
-            }
+            result.add(_invertedIndex.getDocIds(dictId));
           }
         }
-
-        return filter(result, matchingDocIds);
+        return result.get();
       }
 
       case RANGE: {
+        int[] dictIds = getDictIdRangeForKey(key);
+        int minDictId = dictIds[0];
+        if (minDictId < 0) {
+          return EMPTY_BITMAP;
+        }
         RangePredicate rangePredicate = (RangePredicate) predicate;
         FieldSpec.DataType rangeDataType = rangePredicate.getRangeDataType();
         // Simplify to only support numeric and string types
@@ -470,20 +468,17 @@ public class ImmutableJsonIndexReader implements JsonIndexReader {
         } else {
           rangeDataType = FieldSpec.DataType.STRING;
         }
-
         boolean lowerUnbounded = rangePredicate.getLowerBound().equals(RangePredicate.UNBOUNDED);
         boolean upperUnbounded = rangePredicate.getUpperBound().equals(RangePredicate.UNBOUNDED);
         boolean lowerInclusive = lowerUnbounded || rangePredicate.isLowerInclusive();
         boolean upperInclusive = upperUnbounded || rangePredicate.isUpperInclusive();
         Object lowerBound = lowerUnbounded ? null : rangeDataType.convert(rangePredicate.getLowerBound());
         Object upperBound = upperUnbounded ? null : rangeDataType.convert(rangePredicate.getUpperBound());
-
-        int[] dictIds = getDictIdRangeForKey(key);
-        ImmutableRoaringBitmap result = null;
-        byte[] dictBuffer = dictIds[0] < dictIds[1] ? _dictionary.getBuffer() : null;
-
+        UnionAccumulator result = new UnionAccumulator();
+        byte[] dictBuffer = _dictionary.getBuffer();
+        int valueStart = key.length() + 1;
         for (int dictId = dictIds[0]; dictId < dictIds[1]; dictId++) {
-          String value = _dictionary.getStringValue(dictId, dictBuffer).substring(key.length() + 1);
+          String value = _dictionary.getStringValue(dictId, dictBuffer).substring(valueStart);
           Object valueObj = rangeDataType.convert(value);
           boolean lowerCompareResult =
               lowerUnbounded || (lowerInclusive ? rangeDataType.compare(valueObj, lowerBound) >= 0
@@ -491,17 +486,11 @@ public class ImmutableJsonIndexReader implements JsonIndexReader {
           boolean upperCompareResult =
               upperUnbounded || (upperInclusive ? rangeDataType.compare(valueObj, upperBound) <= 0
                   : rangeDataType.compare(valueObj, upperBound) < 0);
-
           if (lowerCompareResult && upperCompareResult) {
-            if (result == null) {
-              result = _invertedIndex.getDocIds(dictId);
-            } else {
-              result = or(result, _invertedIndex.getDocIds(dictId));
-            }
+            result.add(_invertedIndex.getDocIds(dictId));
           }
         }
-
-        return filter(result, matchingDocIds);
+        return result.get();
       }
 
       default:
@@ -582,8 +571,9 @@ public class ImmutableJsonIndexReader implements JsonIndexReader {
       }
 
       if (!docIds.isEmpty()) {
+        QueryThreadContext.checkTerminationAndSampleUsagePeriodically(result.size(),
+            "ImmutableJsonIndexReader.getMatchingFlattenedDocsMap");
         result.put(key.substring(jsonPathKey.length() + 1), docIds);
-        Tracing.ThreadAccountantOps.sampleAndCheckInterruptionPeriodically(result.size());
       }
     }
 
@@ -591,8 +581,199 @@ public class ImmutableJsonIndexReader implements JsonIndexReader {
   }
 
   @Override
-  public String[][] getValuesMV(int[] docIds, int length,
-      Map<String, RoaringBitmap> valueToMatchingFlattenedDocs) {
+  public Set<String> getMatchingDistinctValues(String jsonPathKey, @Nullable String filterString) {
+    // Normalize the path key (same logic as getMatchingFlattenedDocsMap)
+    if (_version == BaseJsonIndexCreator.VERSION_2) {
+      if (jsonPathKey.startsWith("$")) {
+        jsonPathKey = jsonPathKey.substring(1);
+      } else {
+        jsonPathKey = JsonUtils.KEY_SEPARATOR + jsonPathKey;
+      }
+    } else {
+      if (jsonPathKey.startsWith("$.")) {
+        jsonPathKey = jsonPathKey.substring(2);
+      }
+    }
+
+    Pair<String, ImmutableRoaringBitmap> pathKey = getKeyAndFlattenedDocIds(jsonPathKey);
+    if (pathKey.getRight() != null && pathKey.getRight().isEmpty()) {
+      return new HashSet<>();
+    }
+    jsonPathKey = pathKey.getLeft();
+
+    // Array index paths need bitmap intersection — fall back to the default implementation
+    if (pathKey.getRight() != null) {
+      return collectValuesFromFlattenedDocsMap(jsonPathKey, filterString);
+    }
+
+    if (filterString == null) {
+      return collectAllValues(jsonPathKey);
+    }
+
+    // Parse the filter and attempt single-pass evaluation for same-path predicates
+    FilterContext filter;
+    try {
+      filter = RequestContextUtils.getFilter(CalciteSqlParser.compileToExpression(filterString));
+      Preconditions.checkArgument(!filter.isConstant());
+    } catch (Exception e) {
+      throw new BadQueryRequestException("Invalid json match filter: " + filterString);
+    }
+
+    // Only optimize simple single-predicate, non-exclusive, same-path filters
+    if (filter.getType() != FilterContext.Type.PREDICATE || isExclusive(filter.getPredicate().getType())) {
+      return collectValuesFromFlattenedDocsMap(jsonPathKey, filterString);
+    }
+
+    Predicate predicate = filter.getPredicate();
+    String predicateKey = normalizePredicateKey(predicate);
+    if (predicateKey == null || !predicateKey.equals(jsonPathKey)) {
+      return collectValuesFromFlattenedDocsMap(jsonPathKey, filterString);
+    }
+
+    return collectDistinctValuesByPredicate(predicate, jsonPathKey);
+  }
+
+  /// Collects all distinct values for the key without any filter — no posting list reads.
+  private Set<String> collectAllValues(String jsonPathKey) {
+    int[] dictIds = getDictIdRangeForKey(jsonPathKey);
+    if (dictIds[0] < 0) {
+      return new HashSet<>();
+    }
+    Set<String> result = new HashSet<>();
+    byte[] dictBuffer = _dictionary.getBuffer();
+    int valueStart = jsonPathKey.length() + 1;
+    for (int dictId = dictIds[0]; dictId < dictIds[1]; dictId++) {
+      String keyValue = _dictionary.getStringValue(dictId, dictBuffer);
+      result.add(keyValue.substring(valueStart));
+      QueryThreadContext.checkTerminationAndSampleUsagePeriodically(result.size(),
+          "ImmutableJsonIndexReader.getMatchingDistinctValues");
+    }
+    return result;
+  }
+
+  /// Single-pass dictionary scan: evaluates the predicate on each value string directly, no posting list reads.
+  private Set<String> collectDistinctValuesByPredicate(Predicate predicate, String jsonPathKey) {
+    int[] dictIds = getDictIdRangeForKey(jsonPathKey);
+    if (dictIds[0] < 0) {
+      return new HashSet<>();
+    }
+    Set<String> result = new HashSet<>();
+    byte[] dictBuffer = _dictionary.getBuffer();
+    int valueStart = jsonPathKey.length() + 1;
+    java.util.function.Predicate<String> valueMatcher = buildValueMatcher(predicate, jsonPathKey);
+
+    for (int dictId = dictIds[0]; dictId < dictIds[1]; dictId++) {
+      String keyValue = _dictionary.getStringValue(dictId, dictBuffer);
+      String value = keyValue.substring(valueStart);
+      if (valueMatcher.test(value)) {
+        result.add(value);
+      }
+      QueryThreadContext.checkTerminationAndSampleUsagePeriodically(dictId - dictIds[0],
+          "ImmutableJsonIndexReader.getMatchingDistinctValues");
+    }
+    return result;
+  }
+
+  /// Builds a string predicate that evaluates the filter condition on a value string.
+  private static java.util.function.Predicate<String> buildValueMatcher(Predicate predicate, String key) {
+    switch (predicate.getType()) {
+      case EQ: {
+        String eqValue = ((EqPredicate) predicate).getValue();
+        return value -> value.equals(eqValue);
+      }
+      case NOT_EQ: {
+        String notEqValue = ((NotEqPredicate) predicate).getValue();
+        return value -> !value.equals(notEqValue);
+      }
+      case IN: {
+        java.util.Set<String> inValues = new HashSet<>(((InPredicate) predicate).getValues());
+        return inValues::contains;
+      }
+      case NOT_IN: {
+        java.util.Set<String> notInValues = new HashSet<>(((NotInPredicate) predicate).getValues());
+        return value -> !notInValues.contains(value);
+      }
+      case REGEXP_LIKE: {
+        Pattern pattern = ((RegexpLikePredicate) predicate).getPattern();
+        Matcher matcher = pattern.matcher("");
+        return value -> matcher.reset(value).matches();
+      }
+      case RANGE: {
+        RangePredicate rangePredicate = (RangePredicate) predicate;
+        FieldSpec.DataType rangeDataType = rangePredicate.getRangeDataType();
+        if (rangeDataType.isNumeric()) {
+          rangeDataType = FieldSpec.DataType.DOUBLE;
+        } else {
+          rangeDataType = FieldSpec.DataType.STRING;
+        }
+        boolean lowerUnbounded = rangePredicate.getLowerBound().equals(RangePredicate.UNBOUNDED);
+        boolean upperUnbounded = rangePredicate.getUpperBound().equals(RangePredicate.UNBOUNDED);
+        boolean lowerInclusive = lowerUnbounded || rangePredicate.isLowerInclusive();
+        boolean upperInclusive = upperUnbounded || rangePredicate.isUpperInclusive();
+        Object lowerBound = lowerUnbounded ? null : rangeDataType.convert(rangePredicate.getLowerBound());
+        Object upperBound = upperUnbounded ? null : rangeDataType.convert(rangePredicate.getUpperBound());
+        FieldSpec.DataType dt = rangeDataType;
+        return value -> {
+          Object valueObj = dt.convert(value);
+          boolean lowerOk = lowerUnbounded || (lowerInclusive ? dt.compare(valueObj, lowerBound) >= 0
+              : dt.compare(valueObj, lowerBound) > 0);
+          boolean upperOk = upperUnbounded || (upperInclusive ? dt.compare(valueObj, upperBound) <= 0
+              : dt.compare(valueObj, upperBound) < 0);
+          return lowerOk && upperOk;
+        };
+      }
+      case IS_NOT_NULL:
+        return value -> true;
+      default:
+        throw new IllegalStateException("Unsupported predicate type for distinct values: " + predicate.getType());
+    }
+  }
+
+  /// Normalizes the predicate's key path to match the internal dictionary format.
+  @Nullable
+  private String normalizePredicateKey(Predicate predicate) {
+    ExpressionContext lhs = predicate.getLhs();
+    if (lhs.getType() != ExpressionContext.Type.IDENTIFIER) {
+      return null;
+    }
+    String key = lhs.getIdentifier();
+    if (_version == BaseJsonIndexCreator.VERSION_2) {
+      if (key.startsWith("$")) {
+        key = key.substring(1);
+      } else {
+        key = JsonUtils.KEY_SEPARATOR + key;
+      }
+    } else {
+      if (key.startsWith("$.")) {
+        key = key.substring(2);
+      }
+    }
+    // Only handle simple paths without array indices
+    Pair<String, ImmutableRoaringBitmap> pair = getKeyAndFlattenedDocIds(key);
+    if (pair.getRight() != null) {
+      return null;
+    }
+    return pair.getLeft();
+  }
+
+  /// Falls back to the default approach: build full flattened docs map and return keys.
+  private Set<String> collectValuesFromFlattenedDocsMap(String normalizedKey, @Nullable String filterString) {
+    // Need to denormalize the key back to original format for getMatchingFlattenedDocsMap
+    // Instead, use the default interface method which handles normalization
+    return JsonIndexReader.super.getMatchingDistinctValues(
+        denormalizeKey(normalizedKey), filterString);
+  }
+
+  private String denormalizeKey(String normalizedKey) {
+    if (_version == BaseJsonIndexCreator.VERSION_2) {
+      return "$" + normalizedKey;
+    } else {
+      return "$." + normalizedKey;
+    }
+  }
+
+  @Override
+  public String[][] getValuesMV(int[] docIds, int length, Map<String, RoaringBitmap> valueToMatchingFlattenedDocs) {
     String[][] result = new String[length][];
     List<PriorityQueue<Pair<String, Integer>>> docIdToFlattenedDocIdsAndValues = new ArrayList<>();
     for (int i = 0; i < length; i++) {
@@ -661,9 +842,7 @@ public class ImmutableJsonIndexReader implements JsonIndexReader {
     return values;
   }
 
-  /**
-   * For a JSON key path, returns an int array of the range [min, max] spanning all values for the JSON key path
-   */
+  /// For a JSON key path, returns an int array of the range \[min, max\] spanning all values for the JSON key path
   private int[] getDictIdRangeForKey(String key) {
     // json_index uses \0 as the separator (or \u0000 in unicode)
     // therefore, use the unicode char \u0001 to get the range of dict entries that have this prefix
@@ -684,12 +863,10 @@ public class ImmutableJsonIndexReader implements JsonIndexReader {
     return new int[]{minDictId, maxDictId};
   }
 
-  /**
-   *  If key doesn't contain the array index, return <original key, null bitmap>
-   *  Elif the key, i.e. the json path provided by user doesn't match any data, return <null, empty bitmap>
-   *  Else, return the json path that is generated by replacing array index with . on the original key
-   *  and the associated flattenDocId bitmap
-   */
+  /// If key doesn't contain the array index, return <original key, null bitmap>
+  /// Elif the key, i.e. the json path provided by user doesn't match any data, return <null, empty bitmap>
+  /// Else, return the json path that is generated by replacing array index with . on the original key
+  /// and the associated flattenDocId bitmap
   private Pair<String, ImmutableRoaringBitmap> getKeyAndFlattenedDocIds(String key) {
     ImmutableRoaringBitmap matchingDocIds = null;
 
@@ -714,7 +891,7 @@ public class ImmutableJsonIndexReader implements JsonIndexReader {
           // "[0]"=1 -> ".$index"='0' && "."='1'
           // ".foo[1].bar"='abc' -> ".foo.$index"=1 && ".foo..bar"='abc'
           String searchKey =
-                  leftPart + JsonUtils.ARRAY_INDEX_KEY + BaseJsonIndexCreator.KEY_VALUE_SEPARATOR + arrayIndex;
+              leftPart + JsonUtils.ARRAY_INDEX_KEY + BaseJsonIndexCreator.KEY_VALUE_SEPARATOR + arrayIndex;
           int dictId = _dictionary.indexOf(searchKey);
           if (dictId >= 0) {
             ImmutableRoaringBitmap docIds = _invertedIndex.getDocIds(dictId);
@@ -746,7 +923,7 @@ public class ImmutableJsonIndexReader implements JsonIndexReader {
         if (!arrayIndex.equals(JsonUtils.WILDCARD)) {
           // "foo[1].bar"='abc' -> "foo.$index"=1 && "foo.bar"='abc'
           String searchKey =
-                  leftPart + JsonUtils.ARRAY_INDEX_KEY + BaseJsonIndexCreator.KEY_VALUE_SEPARATOR + arrayIndex;
+              leftPart + JsonUtils.ARRAY_INDEX_KEY + BaseJsonIndexCreator.KEY_VALUE_SEPARATOR + arrayIndex;
           int dictId = _dictionary.indexOf(searchKey);
           if (dictId >= 0) {
             ImmutableRoaringBitmap docIds = _invertedIndex.getDocIds(dictId);
@@ -764,11 +941,6 @@ public class ImmutableJsonIndexReader implements JsonIndexReader {
       }
     }
     return Pair.of(key, matchingDocIds);
-  }
-
-  private PeekableIntIterator intersect(MutableRoaringBitmap a, ImmutableRoaringBitmap b) {
-    a.and(b);
-    return a.getIntIterator();
   }
 
   @Override

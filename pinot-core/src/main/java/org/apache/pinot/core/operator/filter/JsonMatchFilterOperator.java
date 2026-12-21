@@ -19,8 +19,10 @@
 package org.apache.pinot.core.operator.filter;
 
 import com.google.common.base.CaseFormat;
-import java.util.Collections;
 import java.util.List;
+import java.util.stream.Collectors;
+import javax.annotation.Nullable;
+import org.apache.commons.lang3.tuple.Pair;
 import org.apache.pinot.common.request.context.FilterContext;
 import org.apache.pinot.common.request.context.predicate.JsonMatchPredicate;
 import org.apache.pinot.core.common.BlockDocIdSet;
@@ -34,9 +36,7 @@ import org.apache.pinot.spi.trace.Tracing;
 import org.roaringbitmap.buffer.ImmutableRoaringBitmap;
 
 
-/**
- * Filter operator for JSON_MATCH. E.g. SELECT ... WHERE JSON_MATCH(column_name, filter_string)
- */
+/// Filter operator for JSON_MATCH. E.g. SELECT ... WHERE JSON_MATCH(column_name, filter_string)
 public class JsonMatchFilterOperator extends BaseFilterOperator {
   private static final String EXPLAIN_NAME = "FILTER_JSON_INDEX";
 
@@ -44,9 +44,7 @@ public class JsonMatchFilterOperator extends BaseFilterOperator {
   private final JsonMatchPredicate _predicate;
   private final FilterContext _filterContext;
 
-  /**
-   * Constructor that takes a Json Predicate
-   */
+  /// Constructor that takes a Json Predicate
   public JsonMatchFilterOperator(JsonIndexReader jsonIndex, JsonMatchPredicate predicate, int numDocs) {
     super(numDocs, false);
     _jsonIndex = jsonIndex;
@@ -54,9 +52,7 @@ public class JsonMatchFilterOperator extends BaseFilterOperator {
     _filterContext = null;
   }
 
-  /**
-   * Constructor that takes a FilterContext
-   */
+  /// Constructor that takes a FilterContext
   public JsonMatchFilterOperator(JsonIndexReader jsonIndex, FilterContext filterContext, int numDocs) {
     super(numDocs, false);
     _jsonIndex = jsonIndex;
@@ -68,7 +64,7 @@ public class JsonMatchFilterOperator extends BaseFilterOperator {
   protected BlockDocIdSet getTrues() {
     ImmutableRoaringBitmap bitmap = getMatchingDocIdBitmap();
     record(bitmap);
-    return new BitmapDocIdSet(bitmap, _numDocs);
+    return BitmapDocIdSet.create(bitmap, _numDocs);
   }
 
   @Override
@@ -94,12 +90,16 @@ public class JsonMatchFilterOperator extends BaseFilterOperator {
 
   @Override
   public List<Operator> getChildOperators() {
-    return Collections.emptyList();
+    return List.of();
   }
 
   @Override
   public String toExplainString() {
     StringBuilder stringBuilder = new StringBuilder(EXPLAIN_NAME).append("(indexLookUp:json_index");
+    String subIndexes = getSubIndexes();
+    if (subIndexes != null) {
+      stringBuilder.append(",subIndexes:").append(subIndexes);
+    }
     stringBuilder.append(",operator:").append(_predicate.getType());
     stringBuilder.append(",predicate:").append(_predicate);
     return stringBuilder.append(')').toString();
@@ -114,8 +114,21 @@ public class JsonMatchFilterOperator extends BaseFilterOperator {
   protected void explainAttributes(ExplainAttributeBuilder attributeBuilder) {
     super.explainAttributes(attributeBuilder);
     attributeBuilder.putString("indexLookUp", "json_index");
+    String subIndexes = getSubIndexes();
+    if (subIndexes != null) {
+      attributeBuilder.putString("subIndexes", subIndexes);
+    }
     attributeBuilder.putString("operator", _predicate.getType().name());
     attributeBuilder.putString("predicate", _predicate.toString());
+  }
+
+  /// Formats the sub-indexes the JSON index reports as `[<path>:<subIndex>, ...]`, or returns null if it reports none.
+  @Nullable
+  private String getSubIndexes() {
+    List<Pair<String, String>> subIndexes = _jsonIndex.explainSubIndexes(_predicate.getValue());
+    return subIndexes != null ? subIndexes.stream()
+        .map(subIndex -> subIndex.getLeft() + ":" + subIndex.getRight())
+        .collect(Collectors.joining(", ", "[", "]")) : null;
   }
 
   private void record(ImmutableRoaringBitmap bitmap) {
@@ -128,6 +141,9 @@ public class JsonMatchFilterOperator extends BaseFilterOperator {
   }
 
   private ImmutableRoaringBitmap getMatchingDocIdBitmap() {
+    // getMatchingDocIds may return a read-only bitmap backed by the index's (possibly memory-mapped) storage. This
+    // operator only iterates it (BitmapDocIdSet / BitmapCollection / getCardinality) within the segment's acquired
+    // lifetime and never mutates it, so a borrowed posting list can be consumed directly without a copy.
     if (_predicate != null) {
       return _jsonIndex.getMatchingDocIds(_predicate.getValue(), _predicate.getCountPredicate());
     } else {

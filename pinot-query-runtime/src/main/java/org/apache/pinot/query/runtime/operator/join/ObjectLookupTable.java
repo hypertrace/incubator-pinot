@@ -24,15 +24,17 @@ import java.util.Set;
 import javax.annotation.Nullable;
 
 
-/**
- * The {@code DoubleLookupTable} is a lookup table for non-primitive keys.
- */
+/// The `DoubleLookupTable` is a lookup table for non-primitive keys.
 @SuppressWarnings("unchecked")
 public class ObjectLookupTable extends LookupTable {
   private final Map<Object, Object> _lookupTable = Maps.newHashMapWithExpectedSize(INITIAL_CAPACITY);
 
   @Override
   public void addRow(@Nullable Object key, Object[] row) {
+    if (key == null) {
+      // Ignore null keys for SQL semantics
+      return;
+    }
     _lookupTable.compute(key, (k, v) -> computeNewValue(row, v));
   }
 
@@ -47,12 +49,18 @@ public class ObjectLookupTable extends LookupTable {
 
   @Override
   public boolean containsKey(@Nullable Object key) {
+    if (key == null) {
+      return false;  // Null keys are not contained per SQL semantics
+    }
     return _lookupTable.containsKey(key);
   }
 
   @Nullable
   @Override
   public Object lookup(@Nullable Object key) {
+    if (key == null) {
+      return null;  // Null keys always return null
+    }
     return _lookupTable.get(key);
   }
 
@@ -60,5 +68,10 @@ public class ObjectLookupTable extends LookupTable {
   @Override
   public Set<Map.Entry<Object, Object>> entrySet() {
     return _lookupTable.entrySet();
+  }
+
+  @Override
+  public int size() {
+    return _lookupTable.size();
   }
 }

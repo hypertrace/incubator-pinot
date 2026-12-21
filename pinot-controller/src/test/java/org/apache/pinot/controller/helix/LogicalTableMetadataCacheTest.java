@@ -105,7 +105,7 @@ public class LogicalTableMetadataCacheTest {
 
   @Test
   public void testLogicalTableCacheWithUpdates()
-      throws IOException {
+      throws Exception {
     String logicalTableName = "testLogicalTable1";
     LogicalTableConfig logicalTableConfig = addLogicalTableAndValidateCache(
         logicalTableName, List.of(_offlineTableConfig.getTableName(), _realtimeTableConfig.getTableName()));
@@ -187,9 +187,8 @@ public class LogicalTableMetadataCacheTest {
     assertNotEquals(CACHE.getLogicalTableConfig(logicalTableName), logicalTableConfig);
 
     INSTANCE.updateLogicalTableConfig(logicalTableConfig);
-
     TestUtils.waitForCondition(
-        aVoid -> CACHE.getLogicalTableConfig(logicalTableName).equals(logicalTableConfig),
+        aVoid -> Objects.requireNonNull(CACHE.getLogicalTableConfig(logicalTableName)).equals(logicalTableConfig),
         10_000L, "Logical table config not updated in cache");
     assertNotNull(CACHE.getTableConfig(_extraOfflineTableConfig.getTableName()));
     assertNotNull(CACHE.getTableConfig(_extraRealtimeTableConfig.getTableName()));

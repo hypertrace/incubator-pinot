@@ -27,9 +27,14 @@ import org.apache.pinot.spi.utils.Pairs.IntPair;
 public final class SortedDocIdSet implements BlockDocIdSet {
   private final List<IntPair> _docIdRanges;
 
+  /// Returns a doc id set over the given document id ranges, or [EmptyDocIdSet] when there is none.
+  public static BlockDocIdSet create(List<IntPair> docIdRanges) {
+    return docIdRanges.isEmpty() ? EmptyDocIdSet.unscanned() : new SortedDocIdSet(docIdRanges);
+  }
+
   // NOTE: No need to track numDocs because sorted index can only apply to ImmutableSegment, so the document ids are
   //       always smaller than numDocs.
-  public SortedDocIdSet(List<IntPair> docIdRanges) {
+  private SortedDocIdSet(List<IntPair> docIdRanges) {
     _docIdRanges = docIdRanges;
   }
 

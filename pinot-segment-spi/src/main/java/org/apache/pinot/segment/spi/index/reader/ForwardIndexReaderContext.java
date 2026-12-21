@@ -18,14 +18,19 @@
  */
 package org.apache.pinot.segment.spi.index.reader;
 
-/**
- * Interface for the context of the forward index reader.
- * <p>The forward index reader itself is always stateless because it needs to be accessed by multiple threads. The
- * context can be passed when reading the values from the forward index reader so that reader can store some states
- * inside the context in order to accelerate the following reads.
- */
+
+/// Interface for the context of the forward index reader.
+///
+/// The forward index reader itself is always stateless because it needs to be accessed by multiple threads. The
+/// context can be passed when reading the values from the forward index reader so that reader can store some states
+/// inside the context in order to accelerate the following reads.
 public interface ForwardIndexReaderContext extends AutoCloseable {
 
+  /// Releases the resources of the context, for example a direct buffer.
+  ///
+  /// Implementations must be idempotent. The query engine registers the context with
+  /// `org.apache.pinot.spi.query.QueryThreadContext#registerResource`, so a context can be closed by its owner and
+  /// again when the query task ends.
   @Override
   void close();
 }

@@ -19,6 +19,8 @@
 package org.apache.pinot.queries;
 
 import com.clearspring.analytics.stream.cardinality.HyperLogLog;
+import com.clearspring.analytics.stream.cardinality.HyperLogLogPlus;
+import com.dynatrace.hash4j.distinctcount.UltraLogLog;
 import java.io.File;
 import java.io.IOException;
 import java.util.ArrayList;
@@ -48,8 +50,9 @@ import org.apache.pinot.core.query.aggregation.groupby.GroupKeyGenerator;
 import org.apache.pinot.core.query.request.context.QueryContext;
 import org.apache.pinot.core.query.request.context.utils.QueryContextConverterUtils;
 import org.apache.pinot.segment.local.indexsegment.immutable.ImmutableSegmentLoader;
-import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriverImpl;
+import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriver;
 import org.apache.pinot.segment.local.segment.readers.GenericRowRecordReader;
+import org.apache.pinot.segment.local.utils.ObjectSerDeUtils;
 import org.apache.pinot.segment.spi.ImmutableSegment;
 import org.apache.pinot.segment.spi.IndexSegment;
 import org.apache.pinot.segment.spi.creator.SegmentGeneratorConfig;
@@ -70,9 +73,7 @@ import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertTrue;
 
 
-/**
- * Queries test for DISTINCT_COUNT queries.
- */
+/// Queries test for DISTINCT_COUNT queries.
 @SuppressWarnings({"rawtypes", "unchecked"})
 public class DistinctCountQueriesTest extends BaseQueriesTest {
   private static final File INDEX_DIR = new File(FileUtils.getTempDirectory(), "DistinctCountQueriesTest");
@@ -180,8 +181,8 @@ public class DistinctCountQueriesTest extends BaseQueriesTest {
     segmentGeneratorConfig.setSegmentName(SEGMENT_NAME);
     segmentGeneratorConfig.setOutDir(INDEX_DIR.getPath());
 
-    SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
-    driver.init(segmentGeneratorConfig, new GenericRowRecordReader(records));
+    SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(segmentGeneratorConfig,
+        new GenericRowRecordReader(records));
     driver.build();
 
     ImmutableSegment immutableSegment = ImmutableSegmentLoader.load(new File(INDEX_DIR, SEGMENT_NAME), ReadMode.mmap);
@@ -385,6 +386,8 @@ public class DistinctCountQueriesTest extends BaseQueriesTest {
           interSegmentsExpectedResults);
     }
 
+    assertDictionaryBasedSketchesMatchScan(query, ObjectSerDeUtils.HYPER_LOG_LOG_SER_DE);
+
     // Regular aggregation
     query = query + " WHERE intColumn >= 500";
 
@@ -426,6 +429,53 @@ public class DistinctCountQueriesTest extends BaseQueriesTest {
     HyperLogLog hll = (HyperLogLog) aggregationResult.get(0);
     // Check log2m is 12
     assertEquals(hll.sizeof(), 2732);
+  }
+
+  @Test
+  public void testHLLPlus() {
+    // The last function keeps the sparse representation
+    String query = "SELECT DISTINCTCOUNTHLLPLUS(intColumn), DISTINCTCOUNTHLLPLUS(longColumn), "
+        + "DISTINCTCOUNTHLLPLUS(floatColumn), DISTINCTCOUNTHLLPLUS(doubleColumn), DISTINCTCOUNTHLLPLUS(stringColumn), "
+        + "DISTINCTCOUNTHLLPLUS(longColumn, 12, 20) FROM testTable";
+    List<Object> dictionaryBasedResult =
+        assertDictionaryBasedSketchesMatchScan(query, ObjectSerDeUtils.HYPER_LOG_LOG_PLUS_SER_DE);
+    for (Object result : dictionaryBasedResult) {
+      long actualResult = ((HyperLogLogPlus) result).cardinality();
+      int expectedResult = _values.size();
+      // The standard deviation of the error for p 12 is 1.625%, allow 5% error
+      assertEquals(actualResult, expectedResult, expectedResult * 0.05);
+    }
+  }
+
+  @Test
+  public void testULL() {
+    String query = "SELECT DISTINCTCOUNTULL(intColumn), DISTINCTCOUNTULL(longColumn), DISTINCTCOUNTULL(floatColumn), "
+        + "DISTINCTCOUNTULL(doubleColumn), DISTINCTCOUNTULL(stringColumn) FROM testTable";
+    List<Object> dictionaryBasedResult =
+        assertDictionaryBasedSketchesMatchScan(query, ObjectSerDeUtils.ULTRA_LOG_LOG_SER_DE);
+    for (Object result : dictionaryBasedResult) {
+      long actualResult = Math.round(((UltraLogLog) result).getDistinctCountEstimate());
+      int expectedResult = _values.size();
+      // The standard deviation of the error for p 12 is about 1.2%, allow 5% error
+      assertEquals(actualResult, expectedResult, expectedResult * 0.05);
+    }
+  }
+
+  /// Checks that the dictionary based plan of the given query builds the same sketches as a scan of every row, and
+  /// returns the dictionary based sketches. They must match, because the sketches of segments that took different
+  /// paths get merged. The added filter selects every row, but not in a way the planner can tell.
+  private <T> List<Object> assertDictionaryBasedSketchesMatchScan(String query, ObjectSerDeUtils.ObjectSerDe<T> serDe) {
+    NonScanBasedAggregationOperator dictionaryBasedOperator = getOperator(query);
+    List<Object> dictionaryBasedResult = dictionaryBasedOperator.nextBlock().getResults();
+    AggregationOperator scanOperator = getOperator(query + " WHERE intColumn < 500 OR intColumn >= 500");
+    List<Object> scanBasedResult = scanOperator.nextBlock().getResults();
+    assertEquals(scanOperator.getExecutionStatistics().getNumDocsScanned(), NUM_RECORDS);
+    assertEquals(dictionaryBasedResult.size(), scanBasedResult.size());
+    for (int i = 0; i < dictionaryBasedResult.size(); i++) {
+      assertEquals(serDe.serialize((T) dictionaryBasedResult.get(i)), serDe.serialize((T) scanBasedResult.get(i)),
+          "Sketch: " + i);
+    }
+    return dictionaryBasedResult;
   }
 
   @Test
@@ -519,6 +569,136 @@ public class DistinctCountQueriesTest extends BaseQueriesTest {
         (DistinctCountSmartHLLAggregationFunction) queryContext.getAggregationFunctions()[0];
     assertEquals(function.getThreshold(), 10);
     assertEquals(function.getLog2m(), 8);
+  }
+
+  @Test
+  public void testSmartHLLPlus() {
+    // Dictionary based
+    String query = "SELECT DISTINCTCOUNTSMARTHLLPLUS(intColumn, 'threshold=10'), "
+            + "DISTINCTCOUNTSMARTHLLPLUS(longColumn, 'threshold=10'), "
+            + "DISTINCTCOUNTSMARTHLLPLUS(floatColumn, 'threshold=10'), "
+            + "DISTINCTCOUNTSMARTHLLPLUS(doubleColumn, 'threshold=10'), "
+            + "DISTINCTCOUNTSMARTHLLPLUS(stringColumn, 'threshold=10'), "
+            + "DISTINCTCOUNTSMARTHLLPLUS(bytesColumn, 'threshold=10') FROM testTable";
+
+    // Inner segment
+    Object[] interSegmentsExpectedResults = new Object[6];
+    for (Object operator : Arrays.asList(getOperator(query), getOperatorWithFilter(query))) {
+      assertTrue(operator instanceof NonScanBasedAggregationOperator);
+      AggregationResultsBlock resultsBlock = ((NonScanBasedAggregationOperator) operator).nextBlock();
+      QueriesTestUtils.testInnerSegmentExecutionStatistics(((Operator) operator).getExecutionStatistics(), NUM_RECORDS,
+              0, 0, NUM_RECORDS);
+      List<Object> aggregationResult = resultsBlock.getResults();
+      assertNotNull(aggregationResult);
+      assertEquals(aggregationResult.size(), 6);
+      for (int i = 0; i < 6; i++) {
+        assertTrue(aggregationResult.get(i) instanceof HyperLogLogPlus);
+        HyperLogLogPlus hll = (HyperLogLogPlus) aggregationResult.get(i);
+
+        // Check precision is 14
+        assertEquals(hll.sizeof(), 10924);
+
+        int actualResult = (int) hll.cardinality();
+        int expectedResult = _values.size();
+        // The standard deviation of the error for p 14 is 0.81%, allow 2% error
+        assertEquals(actualResult, expectedResult, expectedResult * 0.02);
+
+        interSegmentsExpectedResults[i] = actualResult;
+      }
+    }
+
+    // Inter segments
+    for (BrokerResponseNative brokerResponse : Arrays.asList(getBrokerResponse(query),
+            getBrokerResponseWithFilter(query))) {
+      QueriesTestUtils.testInterSegmentsResult(brokerResponse, 4 * NUM_RECORDS, 0, 0, 4 * NUM_RECORDS,
+              interSegmentsExpectedResults);
+    }
+
+    // Regular aggregation
+    query = query + " WHERE intColumn >= 500";
+
+    // Inner segment
+    int expectedResult = 0;
+    for (Integer value : _values) {
+      if (value >= 500) {
+        expectedResult++;
+      }
+    }
+    AggregationOperator aggregationOperator = getOperator(query);
+    List<Object> aggregationResult = aggregationOperator.nextBlock().getResults();
+    assertNotNull(aggregationResult);
+    assertEquals(aggregationResult.size(), 6);
+    for (int i = 0; i < 6; i++) {
+      assertTrue(aggregationResult.get(i) instanceof HyperLogLogPlus);
+      HyperLogLogPlus hll = (HyperLogLogPlus) aggregationResult.get(i);
+
+      // Check precision is 14
+      assertEquals(hll.sizeof(), 10924);
+
+      int actualResult = (int) hll.cardinality();
+      // The standard deviation of the error for p 14 is 0.81%, allow 2% error
+      assertEquals(actualResult, expectedResult, expectedResult * 0.02);
+
+      interSegmentsExpectedResults[i] = actualResult;
+    }
+
+    // Inter segments
+    QueriesTestUtils.testInterSegmentsResult(getBrokerResponse(query), interSegmentsExpectedResults);
+
+    // Change precision
+    query = "SELECT DISTINCTCOUNTSMARTHLLPLUS(intColumn, 'threshold=10;p=12') FROM testTable";
+    NonScanBasedAggregationOperator nonScanOperator = getOperator(query);
+    aggregationResult = nonScanOperator.nextBlock().getResults();
+    assertNotNull(aggregationResult);
+    assertEquals(aggregationResult.size(), 1);
+    assertTrue(aggregationResult.get(0) instanceof HyperLogLogPlus);
+    HyperLogLogPlus hll = (HyperLogLogPlus) aggregationResult.get(0);
+    // Check precision is 12
+    assertEquals(hll.sizeof(), 2732);
+  }
+
+  @Test
+  public void testSmartULL() {
+    String query = "SELECT DISTINCTCOUNTSMARTULL(intColumn, 'threshold=10'), "
+        + "DISTINCTCOUNTSMARTULL(longColumn, 'threshold=10'), DISTINCTCOUNTSMARTULL(floatColumn, 'threshold=10'), "
+        + "DISTINCTCOUNTSMARTULL(doubleColumn, 'threshold=10'), DISTINCTCOUNTSMARTULL(stringColumn, 'threshold=10') "
+        + "FROM testTable";
+
+    Object[] interSegmentsExpectedResults = new Object[5];
+    for (Object operator : Arrays.asList(getOperator(query), getOperatorWithFilter(query))) {
+      assertTrue(operator instanceof NonScanBasedAggregationOperator);
+      AggregationResultsBlock resultsBlock = ((NonScanBasedAggregationOperator) operator).nextBlock();
+      QueriesTestUtils.testInnerSegmentExecutionStatistics(((Operator) operator).getExecutionStatistics(), NUM_RECORDS,
+          0, 0, NUM_RECORDS);
+      List<Object> aggregationResult = resultsBlock.getResults();
+      assertNotNull(aggregationResult);
+      assertEquals(aggregationResult.size(), 5);
+      for (int i = 0; i < 5; i++) {
+        // After threshold promotion, result should be ULL object
+        assertTrue(aggregationResult.get(i) instanceof com.dynatrace.hash4j.distinctcount.UltraLogLog);
+        com.dynatrace.hash4j.distinctcount.UltraLogLog ull =
+            (com.dynatrace.hash4j.distinctcount.UltraLogLog) aggregationResult.get(i);
+        int actual = (int) Math.round(ull.getDistinctCountEstimate());
+        int expected = _values.size();
+        // ULL with default p provides high accuracy; allow 5% error similar to HLL(log2m=12)
+        assertEquals(actual, expected, expected * 0.05);
+        interSegmentsExpectedResults[i] = actual;
+      }
+    }
+
+    for (BrokerResponseNative brokerResponse : Arrays.asList(getBrokerResponse(query),
+        getBrokerResponseWithFilter(query))) {
+      QueriesTestUtils.testInterSegmentsResult(brokerResponse, 4 * NUM_RECORDS, 0, 0, 4 * NUM_RECORDS,
+          interSegmentsExpectedResults);
+    }
+
+    // Change p via parameters
+    query = "SELECT DISTINCTCOUNTSMARTULL(intColumn, 'threshold=10;p=16') FROM testTable";
+    NonScanBasedAggregationOperator nonScanOperator = getOperator(query);
+    List<Object> aggregationResult = nonScanOperator.nextBlock().getResults();
+    assertNotNull(aggregationResult);
+    assertEquals(aggregationResult.size(), 1);
+    assertTrue(aggregationResult.get(0) instanceof com.dynatrace.hash4j.distinctcount.UltraLogLog);
   }
 
   @AfterClass

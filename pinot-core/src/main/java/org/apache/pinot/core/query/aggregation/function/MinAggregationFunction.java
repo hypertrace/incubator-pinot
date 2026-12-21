@@ -21,6 +21,7 @@ package org.apache.pinot.core.query.aggregation.function;
 import java.math.BigDecimal;
 import java.util.List;
 import java.util.Map;
+import javax.annotation.Nullable;
 import org.apache.pinot.common.request.context.ExpressionContext;
 import org.apache.pinot.common.utils.DataSchema.ColumnDataType;
 import org.apache.pinot.core.common.BlockValSet;
@@ -34,8 +35,11 @@ import org.apache.pinot.segment.spi.AggregationFunctionType;
 import org.apache.pinot.spi.exception.BadQueryRequestException;
 
 
-public class MinAggregationFunction extends NullableSingleInputAggregationFunction<Double, Double> {
+public class MinAggregationFunction extends BaseSingleInputAggregationFunction<Double, Double> {
   protected static final double DEFAULT_VALUE = Double.POSITIVE_INFINITY;
+  private static final String NON_NUMERIC_TYPE_MESSAGE_SUFFIX = ". MIN only supports numeric columns; use MINSTRING "
+      + "for string columns, or set the query option 'autoRewriteAggregationType=true' to automatically rewrite "
+      + "MIN to MINSTRING on string columns.";
 
   public MinAggregationFunction(List<ExpressionContext> arguments, boolean nullHandlingEnabled) {
     this(verifySingleArgument(arguments, "MIN"), nullHandlingEnabled);
@@ -70,7 +74,26 @@ public class MinAggregationFunction extends NullableSingleInputAggregationFuncti
   public void aggregate(int length, AggregationResultHolder aggregationResultHolder,
       Map<ExpressionContext, BlockValSet> blockValSetMap) {
     BlockValSet blockValSet = blockValSetMap.get(_expression);
+    try {
+      if (blockValSet.isSingleValue()) {
+        aggregateSV(blockValSet, length, aggregationResultHolder);
+      } else {
+        aggregateMV(blockValSet, length, aggregationResultHolder);
+      }
+    } catch (NumberFormatException e) {
+      throw nonNumericValueException(blockValSet, e);
+    }
+  }
 
+  /// Wraps a failure to convert a non-numeric (e.g. STRING) value to a `double` into a descriptive
+  /// [BadQueryRequestException]. Numeric strings still convert successfully and are not affected.
+  private static BadQueryRequestException nonNumericValueException(BlockValSet blockValSet, NumberFormatException e) {
+    return new BadQueryRequestException(
+        "Cannot compute min for non-numeric value in column of type: " + blockValSet.getValueType()
+            + NON_NUMERIC_TYPE_MESSAGE_SUFFIX + " Cause: " + e.getMessage(), e);
+  }
+
+  protected void aggregateSV(BlockValSet blockValSet, int length, AggregationResultHolder aggregationResultHolder) {
     switch (blockValSet.getValueType().getStoredType()) {
       case INT: {
         int[] values = blockValSet.getIntValuesSV();
@@ -144,8 +167,27 @@ public class MinAggregationFunction extends NullableSingleInputAggregationFuncti
         break;
       }
       default:
-        throw new BadQueryRequestException("Cannot compute min for non-numeric type: " + blockValSet.getValueType());
+        throw new BadQueryRequestException(
+            "Cannot compute min for non-numeric type: " + blockValSet.getValueType() + NON_NUMERIC_TYPE_MESSAGE_SUFFIX);
     }
+  }
+
+  protected void aggregateMV(BlockValSet blockValSet, int length, AggregationResultHolder aggregationResultHolder) {
+    double[][] valuesArray = blockValSet.getDoubleValuesMV();
+    Double min = foldNotNull(length, blockValSet, null, (acum, from, to) -> {
+      double innerMin = DEFAULT_VALUE;
+      for (int i = from; i < to; i++) {
+        double[] values = valuesArray[i];
+        for (double value : values) {
+          if (value < innerMin) {
+            innerMin = value;
+          }
+        }
+      }
+      return acum == null ? innerMin : Math.min(acum, innerMin);
+    });
+
+    updateAggregationResultHolder(aggregationResultHolder, min);
   }
 
   protected void updateAggregationResultHolder(AggregationResultHolder aggregationResultHolder, Number min) {
@@ -164,6 +206,19 @@ public class MinAggregationFunction extends NullableSingleInputAggregationFuncti
   public void aggregateGroupBySV(int length, int[] groupKeyArray, GroupByResultHolder groupByResultHolder,
       Map<ExpressionContext, BlockValSet> blockValSetMap) {
     BlockValSet blockValSet = blockValSetMap.get(_expression);
+    try {
+      if (blockValSet.isSingleValue()) {
+        aggregateSVGroupBySV(blockValSet, length, groupKeyArray, groupByResultHolder);
+      } else {
+        aggregateMVGroupBySV(blockValSet, length, groupKeyArray, groupByResultHolder);
+      }
+    } catch (NumberFormatException e) {
+      throw nonNumericValueException(blockValSet, e);
+    }
+  }
+
+  protected void aggregateSVGroupBySV(BlockValSet blockValSet, int length, int[] groupKeyArray,
+      GroupByResultHolder groupByResultHolder) {
     double[] valueArray = blockValSet.getDoubleValuesSV();
 
     if (_nullHandlingEnabled) {
@@ -188,10 +243,54 @@ public class MinAggregationFunction extends NullableSingleInputAggregationFuncti
     }
   }
 
+  protected void aggregateMVGroupBySV(BlockValSet blockValSet, int length, int[] groupKeyArray,
+      GroupByResultHolder groupByResultHolder) {
+    double[][] valuesArray = blockValSet.getDoubleValuesMV();
+
+    if (_nullHandlingEnabled) {
+      forEachNotNull(length, blockValSet, (from, to) -> {
+        for (int i = from; i < to; i++) {
+          int groupKey = groupKeyArray[i];
+          Double min = groupByResultHolder.getResult(groupKey);
+          for (double value : valuesArray[i]) {
+            if (min == null || value < min) {
+              min = value;
+            }
+          }
+          groupByResultHolder.setValueForKey(groupKey, min);
+        }
+      });
+    } else {
+      for (int i = 0; i < length; i++) {
+        int groupKey = groupKeyArray[i];
+        double min = groupByResultHolder.getDoubleResult(groupKey);
+        for (double value : valuesArray[i]) {
+          if (value < min) {
+            min = value;
+          }
+        }
+        groupByResultHolder.setValueForKey(groupKey, min);
+      }
+    }
+  }
+
   @Override
   public void aggregateGroupByMV(int length, int[][] groupKeysArray, GroupByResultHolder groupByResultHolder,
       Map<ExpressionContext, BlockValSet> blockValSetMap) {
     BlockValSet blockValSet = blockValSetMap.get(_expression);
+    try {
+      if (blockValSet.isSingleValue()) {
+        aggregateSVGroupByMV(blockValSet, length, groupKeysArray, groupByResultHolder);
+      } else {
+        aggregateMVGroupByMV(blockValSet, length, groupKeysArray, groupByResultHolder);
+      }
+    } catch (NumberFormatException e) {
+      throw nonNumericValueException(blockValSet, e);
+    }
+  }
+
+  protected void aggregateSVGroupByMV(BlockValSet blockValSet, int length, int[][] groupKeysArray,
+      GroupByResultHolder groupByResultHolder) {
     double[] valueArray = blockValSet.getDoubleValuesSV();
 
     if (_nullHandlingEnabled) {
@@ -218,6 +317,45 @@ public class MinAggregationFunction extends NullableSingleInputAggregationFuncti
     }
   }
 
+  protected void aggregateMVGroupByMV(BlockValSet blockValSet, int length, int[][] groupKeysArray,
+      GroupByResultHolder groupByResultHolder) {
+    double[][] valuesArray = blockValSet.getDoubleValuesMV();
+
+    if (_nullHandlingEnabled) {
+      forEachNotNull(length, blockValSet, (from, to) -> {
+        for (int i = from; i < to; i++) {
+          Double min = null;
+          for (double value : valuesArray[i]) {
+            if (min == null || value < min) {
+              min = value;
+            }
+          }
+
+          for (int groupKey : groupKeysArray[i]) {
+            Double currentMin = groupByResultHolder.getResult(groupKey);
+            if (currentMin == null || (min != null && min < currentMin)) {
+              groupByResultHolder.setValueForKey(groupKey, min);
+            }
+          }
+        }
+      });
+    } else {
+      for (int i = 0; i < length; i++) {
+        double[] values = valuesArray[i];
+        for (int groupKey : groupKeysArray[i]) {
+          double min = groupByResultHolder.getDoubleResult(groupKey);
+          for (double value : values) {
+            if (value < min) {
+              min = value;
+            }
+          }
+          groupByResultHolder.setValueForKey(groupKey, min);
+        }
+      }
+    }
+  }
+
+  @Nullable
   @Override
   public Double extractAggregationResult(AggregationResultHolder aggregationResultHolder) {
     if (_nullHandlingEnabled) {
@@ -226,6 +364,7 @@ public class MinAggregationFunction extends NullableSingleInputAggregationFuncti
     return aggregationResultHolder.getDoubleResult();
   }
 
+  @Nullable
   @Override
   public Double extractGroupByResult(GroupByResultHolder groupByResultHolder, int groupKey) {
     if (_nullHandlingEnabled) {
@@ -236,15 +375,6 @@ public class MinAggregationFunction extends NullableSingleInputAggregationFuncti
 
   @Override
   public Double merge(Double intermediateMinResult1, Double intermediateMinResult2) {
-    if (_nullHandlingEnabled) {
-      if (intermediateMinResult1 == null) {
-        return intermediateMinResult2;
-      }
-      if (intermediateMinResult2 == null) {
-        return intermediateMinResult1;
-      }
-    }
-
     if (intermediateMinResult1 < intermediateMinResult2) {
       return intermediateMinResult1;
     }
@@ -261,8 +391,9 @@ public class MinAggregationFunction extends NullableSingleInputAggregationFuncti
     return ColumnDataType.DOUBLE;
   }
 
+  @Nullable
   @Override
-  public Double extractFinalResult(Double intermediateResult) {
+  public Double extractFinalResult(@Nullable Double intermediateResult) {
     return intermediateResult;
   }
 

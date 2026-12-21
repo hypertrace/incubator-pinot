@@ -20,6 +20,8 @@ package org.apache.pinot.spi.trace;
 
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import javax.annotation.Nullable;
 import org.apache.pinot.spi.exception.QueryErrorCode;
 
 
@@ -68,6 +70,8 @@ public interface RequestContext {
 
   void setQuery(String pql);
 
+  void setQueryFingerprint(QueryFingerprint queryFingerprint);
+
   void setTableName(String tableName);
 
   void setTableNames(List<String> tableNames);
@@ -98,9 +102,41 @@ public interface RequestContext {
 
   String getQuery();
 
+  QueryFingerprint getQueryFingerprint();
+
   String getTableName();
 
   List<String> getTableNames();
+
+  /// Records ordinary tables read by a completed broker subquery.
+  default void addCursorSubqueryTables(Set<String> tables) {
+    CursorDependencyTracker tracker = CursorDependencyTracker.get(this);
+    if (tracker != null) {
+      tracker.queryTables().addAll(tables);
+    }
+  }
+
+  /// Returns ordinary subquery dependencies, or null when this context does not track them.
+  @Nullable
+  default Set<String> getCursorSubqueryTables() {
+    CursorDependencyTracker tracker = CursorDependencyTracker.get(this);
+    return tracker != null ? Set.copyOf(tracker.queryTables()) : null;
+  }
+
+  /// Records dimension tables verified by the broker for this request.
+  default void addAuthorizedLookupTables(Set<String> tableNames) {
+    CursorDependencyTracker tracker = CursorDependencyTracker.get(this);
+    if (tracker != null) {
+      tracker.lookupTables().addAll(tableNames);
+    }
+  }
+
+  /// Returns the dimension tables to reauthorize when serving a stored result, or null if they were not tracked.
+  @Nullable
+  default Set<String> getAuthorizedLookupTables() {
+    CursorDependencyTracker tracker = CursorDependencyTracker.get(this);
+    return tracker != null ? Set.copyOf(tracker.lookupTables()) : null;
+  }
 
   long getProcessingTimeMillis();
 
@@ -144,6 +180,8 @@ public interface RequestContext {
   long getRealtimeTotalMemAllocatedBytes();
   void setRealtimeTotalMemAllocatedBytes(long realtimeTotalMemAllocatedBytes);
 
+  boolean isGroupsTrimmed();
+
   boolean isNumGroupsLimitReached();
 
   int getNumExceptions();
@@ -176,7 +214,11 @@ public interface RequestContext {
 
   void setNumServersResponded(int numServersResponded);
 
+  void setGroupsTrimmed(boolean groupsTrimmed);
+
   void setNumGroupsLimitReached(boolean numGroupsLimitReached);
+
+  void setMseLiteLeafStageLimitReached(boolean mseLiteLeafStageLimitReached);
 
   void setNumExceptions(int numExceptions);
 
@@ -236,16 +278,12 @@ public interface RequestContext {
 
   void setProcessingExceptions(List<String> processingExceptions);
 
-  /**
-   * @return Map of allowlisted request header keys (in lowercase) to list of header values
-   */
+  /// @return Map of allowlisted request header keys (in lowercase) to list of header values
   Map<String, List<String>> getRequestHttpHeaders();
 
-  /**
-   * While setting the http request headers here, we send the keys in lower-case to be in parity with the
-   * case-insensitive nature of Http.
-   * @param requestHttpHeaders Map of request header keys (in lowercase) to list of header values
-   */
+  /// While setting the http request headers here, we send the keys in lower-case to be in parity with the
+  /// case-insensitive nature of Http.
+  /// @param requestHttpHeaders Map of request header keys (in lowercase) to list of header values
   void setRequestHttpHeaders(Map<String, List<String>> requestHttpHeaders);
 
   enum FanoutType {

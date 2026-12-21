@@ -21,6 +21,7 @@ package org.apache.pinot.broker.grpc;
 import com.google.common.collect.ArrayListMultimap;
 import com.google.common.collect.Multimap;
 import java.util.Map;
+import javax.annotation.Nullable;
 import org.apache.pinot.common.proto.Broker;
 import org.apache.pinot.common.proto.Server;
 import org.apache.pinot.spi.auth.broker.RequesterIdentity;
@@ -29,6 +30,7 @@ import org.apache.pinot.spi.utils.CommonConstants;
 
 public class GrpcRequesterIdentity extends RequesterIdentity {
   private Multimap<String, String> _metadata;
+  private boolean _materializedViewRefreshValidated;
 
   public static GrpcRequesterIdentity fromRequest(Server.ServerRequest request) {
     Multimap<String, String> metadata = ArrayListMultimap.create();
@@ -58,15 +60,39 @@ public class GrpcRequesterIdentity extends RequesterIdentity {
     _metadata = metadata;
   }
 
-  /**
-   * Following the same logic of
-   * {@link org.apache.pinot.broker.api.HttpRequesterIdentity} to get client IP
-   * If reverse proxy is used X-Forwarded-For will be populated
-   * If X-Forwarded-For is not present, check if x-real-ip is present
-   * Since X-Forwarded-For can contain comma separated list of values,
-   * we convert it to ";" delimiter to avoid
-   * downstream parsing errors for other fields where "," is being used
-   */
+  /// The refresh marker only adds execution restrictions to the request.
+  public static boolean isMaterializedViewRefresh(@Nullable RequesterIdentity requesterIdentity) {
+    return requesterIdentity instanceof GrpcRequesterIdentity identity && identity._metadata != null
+        && identity._metadata.containsEntry(CommonConstants.Broker.Grpc.MATERIALIZED_VIEW_REFRESH, "true");
+  }
+
+  @Nullable
+  public static String getMaterializedViewRefreshTableName(@Nullable RequesterIdentity requesterIdentity) {
+    if (requesterIdentity instanceof GrpcRequesterIdentity identity && isMaterializedViewRefresh(identity)) {
+      return identity._metadata.get(CommonConstants.Broker.Grpc.MATERIALIZED_VIEW_NAME).stream()
+          .findFirst().orElse(null);
+    }
+    return null;
+  }
+
+  /// Records validation in broker-owned state so a request cannot supply its own acknowledgment.
+  public static void markMaterializedViewRefreshValidated(@Nullable RequesterIdentity requesterIdentity) {
+    if (requesterIdentity instanceof GrpcRequesterIdentity identity && isMaterializedViewRefresh(identity)) {
+      identity._materializedViewRefreshValidated = true;
+    }
+  }
+
+  boolean hasValidatedMaterializedViewRefresh() {
+    return _materializedViewRefreshValidated;
+  }
+
+  /// Following the same logic of
+  /// [org.apache.pinot.broker.api.HttpRequesterIdentity] to get client IP
+  /// If reverse proxy is used X-Forwarded-For will be populated
+  /// If X-Forwarded-For is not present, check if x-real-ip is present
+  /// Since X-Forwarded-For can contain comma separated list of values,
+  /// we convert it to ";" delimiter to avoid
+  /// downstream parsing errors for other fields where "," is being used
   @Override
   public String getClientIp() {
     if (_metadata != null) {

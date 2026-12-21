@@ -19,12 +19,14 @@
 package org.apache.pinot.integration.tests;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import com.google.common.base.Preconditions;
 import com.google.common.math.DoubleMath;
 import com.google.common.primitives.Longs;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.IOException;
 import java.math.BigDecimal;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
@@ -44,6 +46,8 @@ import java.util.Map;
 import java.util.Properties;
 import java.util.Random;
 import java.util.Set;
+import java.util.TreeMap;
+import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -61,6 +65,7 @@ import org.apache.commons.csv.CSVParser;
 import org.apache.commons.csv.CSVRecord;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.kafka.clients.producer.KafkaProducer;
+import org.apache.kafka.clients.producer.ProducerConfig;
 import org.apache.kafka.clients.producer.ProducerRecord;
 import org.apache.pinot.client.ResultSetGroup;
 import org.apache.pinot.common.request.PinotQuery;
@@ -70,9 +75,8 @@ import org.apache.pinot.core.query.request.context.QueryContext;
 import org.apache.pinot.core.query.request.context.utils.QueryContextConverterUtils;
 import org.apache.pinot.core.query.request.context.utils.QueryContextUtils;
 import org.apache.pinot.plugin.inputformat.avro.AvroUtils;
-import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriverImpl;
+import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriver;
 import org.apache.pinot.segment.spi.creator.SegmentGeneratorConfig;
-import org.apache.pinot.segment.spi.creator.SegmentIndexCreationDriver;
 import org.apache.pinot.spi.config.table.TableConfig;
 import org.apache.pinot.spi.data.FieldSpec;
 import org.apache.pinot.spi.data.readers.FileFormat;
@@ -97,14 +101,92 @@ public class ClusterIntegrationTestUtils {
 
   private static final Random RANDOM = new Random();
 
-  /**
-   * Set up an H2 table with records from the given Avro files inserted.
-   *
-   * @param avroFiles Avro files that contains the records to be inserted
-   * @param tableName Name of the table to be created
-   * @param h2Connection H2 connection
-   * @throws Exception
-   */
+  /// Computes the rows a full-upsert table keyed on `primaryKeyColumn` serves after ingesting the given Avro files:
+  /// for each key, the record with the largest `comparisonColumn` value. Returns the selected `columns` of each
+  /// winner, ordered by key, ready for [BaseClusterIntegrationTest#assertRows].
+  ///
+  /// Values are compared as the Avro values render, so each Avro field type must match the Pinot stored type of the
+  /// column (e.g. an Avro float in a DOUBLE column fails with a confusing diff).
+  ///
+  /// This is a test oracle and deliberately does not use the upsert code under test. It covers full upsert, and
+  /// partial upsert when every selected column uses OVERWRITE (out-of-order records are not merged, and the latest
+  /// record per key carries every value): no delete column, no null or bytes values. Two records of a key with the same
+  /// largest comparison value fail it, since which one wins depends on the order of stream partitions and uploaded
+  /// segments.
+  @SuppressWarnings({"rawtypes", "unchecked"})
+  public static List<List<Object>> latestRowPerKey(List<File> avroFiles, String primaryKeyColumn,
+      String comparisonColumn, List<String> columns)
+      throws IOException {
+    Map<Comparable, GenericRecord> winners = new TreeMap<>();
+    // Keys whose current winner ties with another record on the comparison value
+    Set<Comparable> tiedKeys = new HashSet<>();
+    for (File avroFile : avroFiles) {
+      try (DataFileStream<GenericRecord> reader = AvroUtils.getAvroReader(avroFile)) {
+        for (GenericRecord record : reader) {
+          Comparable key = toComparable(primaryKeyColumn, record.get(primaryKeyColumn));
+          Comparable comparisonValue = toComparable(comparisonColumn, record.get(comparisonColumn));
+          GenericRecord current = winners.get(key);
+          if (current != null) {
+            int comparison =
+                comparisonValue.compareTo(toJavaValue(comparisonColumn, current.get(comparisonColumn)));
+            if (comparison < 0) {
+              continue;
+            }
+            if (comparison == 0) {
+              tiedKeys.add(key);
+              continue;
+            }
+          }
+          tiedKeys.remove(key);
+          winners.put(key, record);
+        }
+      }
+    }
+    Preconditions.checkState(tiedKeys.isEmpty(), "Records of keys %s tie on the largest %s", tiedKeys,
+        comparisonColumn);
+    List<List<Object>> rows = new ArrayList<>(winners.size());
+    for (GenericRecord winner : winners.values()) {
+      List<Object> row = new ArrayList<>(columns.size());
+      for (String column : columns) {
+        row.add(toJavaValue(column, winner.get(column)));
+      }
+      rows.add(row);
+    }
+    return rows;
+  }
+
+  @SuppressWarnings("rawtypes")
+  private static Comparable toComparable(String column, @Nullable Object avroValue) {
+    Object value = toJavaValue(column, avroValue);
+    Preconditions.checkState(value instanceof Comparable, "Column %s is not single-value comparable: %s", column,
+        value);
+    return (Comparable) value;
+  }
+
+  /// Converts an Avro value to the value the broker returns for it. Strings and multi-value columns are converted;
+  /// null and bytes values fail, since the broker renders them differently (default value, hex string).
+  private static Object toJavaValue(String column, @Nullable Object avroValue) {
+    Preconditions.checkState(avroValue != null, "Null value in column: %s", column);
+    Preconditions.checkState(!(avroValue instanceof ByteBuffer), "Bytes column is not supported: %s", column);
+    if (avroValue instanceof Utf8) {
+      return avroValue.toString();
+    }
+    if (avroValue instanceof Collection) {
+      List<Object> values = new ArrayList<>();
+      for (Object value : (Collection<?>) avroValue) {
+        values.add(toJavaValue(column, value));
+      }
+      return values;
+    }
+    return avroValue;
+  }
+
+  /// Set up an H2 table with records from the given Avro files inserted.
+  ///
+  /// @param avroFiles Avro files that contains the records to be inserted
+  /// @param tableName Name of the table to be created
+  /// @param h2Connection H2 connection
+  /// @throws Exception
   @SuppressWarnings("SqlNoDataSourceInspection")
   public static void setUpH2TableWithAvro(List<File> avroFiles, String tableName, Connection h2Connection)
       throws Exception {
@@ -171,19 +253,25 @@ public class ClusterIntegrationTestUtils {
           int h2Index = 1;
           for (int avroIndex = 0; avroIndex < numFields; avroIndex++) {
             Object value = record.get(avroIndex);
-            if (value instanceof GenericData.Array) {
-              GenericData.Array array = (GenericData.Array) value;
+            if (value instanceof Collection) {
+              Collection<?> collection = (Collection<?>) value;
               Object[] arrayValue = new Object[MAX_NUM_ELEMENTS_IN_MULTI_VALUE_TO_COMPARE];
-              for (int i = 0; i < MAX_NUM_ELEMENTS_IN_MULTI_VALUE_TO_COMPARE; i++) {
-                if (i < array.size()) {
-                  arrayValue[i] = array.get(i);
-                  if (arrayValue[i] instanceof Utf8) {
-                    arrayValue[i] =
-                        StringUtil.sanitizeStringValue(arrayValue[i].toString(), FieldSpec.DEFAULT_MAX_LENGTH);
+              int index = 0;
+              for (Object element : collection) {
+                if (index < MAX_NUM_ELEMENTS_IN_MULTI_VALUE_TO_COMPARE) {
+                  arrayValue[index] = element;
+                  if (arrayValue[index] instanceof Utf8) {
+                    arrayValue[index] =
+                        StringUtil.sanitizeStringValue(arrayValue[index].toString(), FieldSpec.DEFAULT_MAX_LENGTH);
                   }
+                  index++;
                 } else {
-                  arrayValue[i] = null;
+                  break;
                 }
+              }
+              // Fill remaining slots with null
+              for (int i = index; i < MAX_NUM_ELEMENTS_IN_MULTI_VALUE_TO_COMPARE; i++) {
+                arrayValue[i] = null;
               }
               h2Statement.setObject(h2Index++, arrayValue);
             } else {
@@ -199,13 +287,12 @@ public class ClusterIntegrationTestUtils {
     }
   }
 
-  /**
-   * Helper method to extract the single value Avro field type from a two sized UNION Avro field type if the UNION
-   * contains one single-value type and one NULL type; otherwise, fail the test.
-   * @param type1 the first type in the UNION
-   * @param type2 the second type in the UNION
-   * @return the single value Avro field type in the UNION if the UNION contains one single-value type and one NULL type
-   */
+  /// Helper method to extract the single value Avro field type from a two sized UNION Avro field type if the UNION
+  /// contains one single-value type and one NULL type; otherwise, fail the test.
+  /// @param type1 the first type in the UNION
+  /// @param type2 the second type in the UNION
+  /// @return the single value Avro field type in the UNION if the UNION contains one single-value type and one NULL
+  ///         type
   private static Schema.Type extractSingleValueAvroFieldTypeFromTwoSizedUnion(Schema.Type type1, Schema.Type type2) {
     if (type1 == Schema.Type.NULL) {
       Assert.assertTrue(isSingleValueAvroFieldType(type2));
@@ -219,39 +306,33 @@ public class ClusterIntegrationTestUtils {
     return null;
   }
 
-  /**
-   * Helper method to check whether the given Avro field type is a single value type (non-NULL).
-   *
-   * @param avroFieldType Avro field type
-   * @return Whether the given Avro field type is a single value type (non-NULL)
-   */
+  /// Helper method to check whether the given Avro field type is a single value type (non-NULL).
+  ///
+  /// @param avroFieldType Avro field type
+  /// @return Whether the given Avro field type is a single value type (non-NULL)
   private static boolean isSingleValueAvroFieldType(Schema.Type avroFieldType) {
     return (avroFieldType == Schema.Type.BOOLEAN) || (avroFieldType == Schema.Type.INT) || (avroFieldType
         == Schema.Type.LONG) || (avroFieldType == Schema.Type.FLOAT) || (avroFieldType == Schema.Type.DOUBLE) || (
         avroFieldType == Schema.Type.STRING);
   }
 
-  /**
-   * Helper method to build H2 field name and type.
-   *
-   * @param fieldName Field name
-   * @param avroFieldType Avro field type
-   * @param nullable Whether the column is nullable
-   * @return H2 field name and type
-   */
+  /// Helper method to build H2 field name and type.
+  ///
+  /// @param fieldName Field name
+  /// @param avroFieldType Avro field type
+  /// @param nullable Whether the column is nullable
+  /// @return H2 field name and type
   private static String buildH2FieldNameAndType(String fieldName, Schema.Type avroFieldType, boolean nullable) {
     return buildH2FieldNameAndType(fieldName, avroFieldType, nullable, false);
   }
 
-  /**
-   * Helper method to build H2 field name and type.
-   *
-   * @param fieldName Field name
-   * @param avroFieldType Avro field type
-   * @param nullable Whether the column is nullable
-   * @param arrayType Whether the column is array data type or not
-   * @return H2 field name and type
-   */
+  /// Helper method to build H2 field name and type.
+  ///
+  /// @param fieldName Field name
+  /// @param avroFieldType Avro field type
+  /// @param nullable Whether the column is nullable
+  /// @param arrayType Whether the column is array data type or not
+  /// @return H2 field name and type
   private static String buildH2FieldNameAndType(String fieldName, Schema.Type avroFieldType, boolean nullable,
       boolean arrayType) {
     String avroFieldTypeName = avroFieldType.getName();
@@ -278,16 +359,14 @@ public class ClusterIntegrationTestUtils {
     }
   }
 
-  /**
-   * Builds Pinot segments from the given Avro files. Each segment will be built using a separate thread.
-   *
-   * @param avroFiles List of Avro files
-   * @param tableConfig Pinot table config
-   * @param schema Pinot schema
-   * @param baseSegmentIndex Base segment index number
-   * @param segmentDir Output directory for the un-tarred segments
-   * @param tarDir Output directory for the tarred segments
-   */
+  /// Builds Pinot segments from the given Avro files. Each segment will be built using a separate thread.
+  ///
+  /// @param avroFiles List of Avro files
+  /// @param tableConfig Pinot table config
+  /// @param schema Pinot schema
+  /// @param baseSegmentIndex Base segment index number
+  /// @param segmentDir Output directory for the un-tarred segments
+  /// @param tarDir Output directory for the tarred segments
   public static void buildSegmentsFromAvro(List<File> avroFiles, TableConfig tableConfig,
       org.apache.pinot.spi.data.Schema schema, int baseSegmentIndex, File segmentDir, File tarDir)
       throws Exception {
@@ -295,7 +374,8 @@ public class ClusterIntegrationTestUtils {
     if (numAvroFiles == 1) {
       buildSegmentFromAvro(avroFiles.get(0), tableConfig, schema, baseSegmentIndex, segmentDir, tarDir);
     } else {
-      ExecutorService executorService = Executors.newFixedThreadPool(numAvroFiles);
+      ExecutorService executorService =
+          Executors.newFixedThreadPool(Math.min(numAvroFiles, Runtime.getRuntime().availableProcessors()));
       List<Future<Void>> futures = new ArrayList<>(numAvroFiles);
       for (int i = 0; i < numAvroFiles; i++) {
         File avroFile = avroFiles.get(i);
@@ -312,16 +392,14 @@ public class ClusterIntegrationTestUtils {
     }
   }
 
-  /**
-   * Builds one Pinot segment from the given Avro file.
-   *
-   * @param avroFile Avro file
-   * @param tableConfig Pinot table config
-   * @param schema Pinot schema
-   * @param segmentIndex Segment index number
-   * @param segmentDir Output directory for the un-tarred segments
-   * @param tarDir Output directory for the tarred segments
-   */
+  /// Builds one Pinot segment from the given Avro file.
+  ///
+  /// @param avroFile Avro file
+  /// @param tableConfig Pinot table config
+  /// @param schema Pinot schema
+  /// @param segmentIndex Segment index number
+  /// @param segmentDir Output directory for the un-tarred segments
+  /// @param tarDir Output directory for the tarred segments
   public static void buildSegmentFromAvro(File avroFile, TableConfig tableConfig,
       org.apache.pinot.spi.data.Schema schema, int segmentIndex, File segmentDir, File tarDir)
       throws Exception {
@@ -329,16 +407,14 @@ public class ClusterIntegrationTestUtils {
     buildSegmentFromAvro(avroFile, tableConfig, schema, segmentIndex + " %", segmentDir, tarDir);
   }
 
-  /**
-   * Builds one Pinot segment from the given Avro file.
-   *
-   * @param avroFile Avro file
-   * @param tableConfig Pinot table config
-   * @param schema Pinot schema
-   * @param segmentNamePostfix Segment name postfix
-   * @param segmentDir Output directory for the un-tarred segments
-   * @param tarDir Output directory for the tarred segments
-   */
+  /// Builds one Pinot segment from the given Avro file.
+  ///
+  /// @param avroFile Avro file
+  /// @param tableConfig Pinot table config
+  /// @param schema Pinot schema
+  /// @param segmentNamePostfix Segment name postfix
+  /// @param segmentDir Output directory for the un-tarred segments
+  /// @param tarDir Output directory for the tarred segments
   public static void buildSegmentFromAvro(File avroFile, TableConfig tableConfig,
       org.apache.pinot.spi.data.Schema schema, String segmentNamePostfix, File segmentDir, File tarDir)
       throws Exception {
@@ -356,8 +432,7 @@ public class ClusterIntegrationTestUtils {
     segmentGeneratorConfig.setSegmentNamePostfix(segmentNamePostfix);
 
     // Build the segment
-    SegmentIndexCreationDriver driver = new SegmentIndexCreationDriverImpl();
-    driver.init(segmentGeneratorConfig);
+    SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(segmentGeneratorConfig);
     driver.build();
 
     // Tar the segment
@@ -377,9 +452,7 @@ public class ClusterIntegrationTestUtils {
     return StreamDataProvider.getStreamDataProducer(KafkaStarterUtils.KAFKA_PRODUCER_CLASS_NAME, properties);
   }
 
-  /**
-   * Push the records from the given CSV file into a Kafka stream.
-   */
+  /// Push the records from the given CSV file into a Kafka stream.
   public static void pushCsvIntoKafka(File csvFile, String kafkaBroker, String kafkaTopic,
       @Nullable Integer partitionColumnIndex, boolean injectTombstones)
       throws Exception {
@@ -388,9 +461,7 @@ public class ClusterIntegrationTestUtils {
     }
   }
 
-  /**
-   * Push the records from the given CSV file into a Kafka stream.
-   */
+  /// Push the records from the given CSV file into a Kafka stream.
   public static void pushCsvIntoKafka(File csvFile, String kafkaTopic, @Nullable Integer partitionColumnIndex,
       boolean injectTombstones, StreamDataProducer producer)
       throws Exception {
@@ -417,9 +488,7 @@ public class ClusterIntegrationTestUtils {
     }
   }
 
-  /**
-   * Push the records from the given CSV file into a Kafka stream.
-   */
+  /// Push the records from the given CSV file into a Kafka stream.
   public static void pushCsvIntoKafka(List<String> csvRecords, String kafkaBroker, String kafkaTopic,
       @Nullable Integer partitionColumnIndex, boolean injectTombstones)
       throws Exception {
@@ -428,9 +497,7 @@ public class ClusterIntegrationTestUtils {
     }
   }
 
-  /**
-   * Push the CSV records into a Kafka stream.
-   */
+  /// Push the CSV records into a Kafka stream.
   public static void pushCsvIntoKafka(List<String> csvRecords, String kafkaTopic,
       @Nullable Integer partitionColumnIndex, boolean injectTombstones, StreamDataProducer producer)
       throws Exception {
@@ -459,9 +526,7 @@ public class ClusterIntegrationTestUtils {
     }
   }
 
-  /**
-   * Push the records from the given Avro files into a Kafka stream.
-   */
+  /// Push the records from the given Avro files into a Kafka stream.
   public static void pushAvroIntoKafka(List<File> avroFiles, String kafkaBroker, String kafkaTopic,
       int maxNumKafkaMessagesPerBatch, @Nullable byte[] header, @Nullable String partitionColumn,
       boolean injectTombstones)
@@ -472,9 +537,7 @@ public class ClusterIntegrationTestUtils {
     }
   }
 
-  /**
-   * Push the records from the given Avro files into a Kafka stream.
-   */
+  /// Push the records from the given Avro files into a Kafka stream.
   public static void pushAvroIntoKafka(List<File> avroFiles, String kafkaTopic, int maxNumKafkaMessagesPerBatch,
       @Nullable byte[] header, @Nullable String partitionColumn, boolean injectTombstones, StreamDataProducer producer)
       throws Exception {
@@ -509,9 +572,7 @@ public class ClusterIntegrationTestUtils {
     }
   }
 
-  /**
-   * Push the records from the given Avro files into a Kafka stream with transaction.
-   */
+  /// Push the records from the given Avro files into a Kafka stream with transaction.
   public static void pushAvroIntoKafkaWithTransaction(List<File> avroFiles, String kafkaBroker, String kafkaTopic,
       int maxNumKafkaMessagesPerBatch, @Nullable byte[] header, @Nullable String partitionColumn, boolean commit)
       throws Exception {
@@ -519,31 +580,40 @@ public class ClusterIntegrationTestUtils {
     properties.put("bootstrap.servers", kafkaBroker);
     properties.put("key.serializer", "org.apache.kafka.common.serialization.ByteArraySerializer");
     properties.put("value.serializer", "org.apache.kafka.common.serialization.ByteArraySerializer");
-    properties.put("request.required.acks", "1");
-    properties.put("transactional.id", "test-transaction");
-    properties.put("transaction.state.log.replication.factor", "2");
+    properties.put(ProducerConfig.ACKS_CONFIG, "all");
+    properties.put(ProducerConfig.ENABLE_IDEMPOTENCE_CONFIG, "true");
+    properties.put(ProducerConfig.RETRIES_CONFIG, Integer.toString(Integer.MAX_VALUE));
+    properties.put(ProducerConfig.MAX_IN_FLIGHT_REQUESTS_PER_CONNECTION, "5");
+    properties.put(ProducerConfig.TRANSACTION_TIMEOUT_CONFIG, "600000");
+    properties.put(ProducerConfig.TRANSACTIONAL_ID_CONFIG, "test-transaction-" + UUID.randomUUID());
     try (KafkaProducer<byte[], byte[]> producer = new KafkaProducer<>(properties)) {
       pushAvroIntoKafkaWithTransaction(avroFiles, kafkaTopic, maxNumKafkaMessagesPerBatch, header, partitionColumn,
           commit, producer);
     }
   }
 
-  /**
-   * Push the records from the given Avro files into a Kafka stream with transaction.
-   */
+  /// Push the records from the given Avro files into a Kafka stream with transaction.
   public static void pushAvroIntoKafkaWithTransaction(List<File> avroFiles, String kafkaTopic,
       int maxNumKafkaMessagesPerBatch, @Nullable byte[] header, @Nullable String partitionColumn, boolean commit,
       KafkaProducer<byte[], byte[]> producer)
       throws Exception {
+    int maxMessagesPerTransaction = maxNumKafkaMessagesPerBatch > 0 ? maxNumKafkaMessagesPerBatch : Integer.MAX_VALUE;
     producer.initTransactions();
-    producer.beginTransaction();
     long counter = 0;
+    int recordsInTransaction = 0;
+    boolean hasOpenTransaction = false;
     try (ByteArrayOutputStream outputStream = new ByteArrayOutputStream(65536)) {
       for (File avroFile : avroFiles) {
         try (DataFileStream<GenericRecord> reader = AvroUtils.getAvroReader(avroFile)) {
           BinaryEncoder binaryEncoder = new EncoderFactory().directBinaryEncoder(outputStream, null);
           GenericDatumWriter<GenericRecord> datumWriter = new GenericDatumWriter<>(reader.getSchema());
           for (GenericRecord genericRecord : reader) {
+            if (!hasOpenTransaction) {
+              producer.beginTransaction();
+              hasOpenTransaction = true;
+              recordsInTransaction = 0;
+            }
+
             outputStream.reset();
             if (header != null && 0 < header.length) {
               outputStream.write(header);
@@ -556,20 +626,30 @@ public class ClusterIntegrationTestUtils {
             byte[] bytes = outputStream.toByteArray();
             ProducerRecord<byte[], byte[]> record = new ProducerRecord(kafkaTopic, keyBytes, bytes);
             producer.send(record);
+
+            recordsInTransaction++;
+            if (recordsInTransaction >= maxMessagesPerTransaction) {
+              if (commit) {
+                producer.commitTransaction();
+              } else {
+                producer.abortTransaction();
+              }
+              hasOpenTransaction = false;
+            }
           }
         }
       }
     }
-    if (commit) {
-      producer.commitTransaction();
-    } else {
-      producer.abortTransaction();
+    if (hasOpenTransaction) {
+      if (commit) {
+        producer.commitTransaction();
+      } else {
+        producer.abortTransaction();
+      }
     }
   }
 
-  /**
-   * Push random generated records with the given Avro file schema into a Kafka stream.
-   */
+  /// Push random generated records with the given Avro file schema into a Kafka stream.
   public static void pushRandomAvroIntoKafka(File avroFile, String kafkaBroker, String kafkaTopic,
       int numKafkaMessagesToPush, int maxNumKafkaMessagesPerBatch, @Nullable byte[] header,
       @Nullable String partitionColumn)
@@ -580,9 +660,7 @@ public class ClusterIntegrationTestUtils {
     }
   }
 
-  /**
-   * Push random generated records with the given Avro file schema into a Kafka stream.
-   */
+  /// Push random generated records with the given Avro file schema into a Kafka stream.
   public static void pushRandomAvroIntoKafka(File avroFile, String kafkaTopic, int numKafkaMessagesToPush,
       int maxNumKafkaMessagesPerBatch, @Nullable byte[] header, @Nullable String partitionColumn,
       StreamDataProducer producer)
@@ -616,12 +694,10 @@ public class ClusterIntegrationTestUtils {
     }
   }
 
-  /**
-   * Helper method to generate random record.
-   *
-   * @param genericRecord Reusable generic record
-   * @param avroSchema Avro schema
-   */
+  /// Helper method to generate random record.
+  ///
+  /// @param genericRecord Reusable generic record
+  /// @param avroSchema Avro schema
   private static void generateRandomRecord(GenericRecord genericRecord, Schema avroSchema) {
     for (Schema.Field field : avroSchema.getFields()) {
       String fieldName = field.name();
@@ -650,12 +726,10 @@ public class ClusterIntegrationTestUtils {
     }
   }
 
-  /**
-   * Helper method to generate random value for the given field type.
-   *
-   * @param fieldType Field type
-   * @return Random value for the given field type
-   */
+  /// Helper method to generate random value for the given field type.
+  ///
+  /// @param fieldType Field type
+  /// @return Random value for the given field type
   private static Object generateRandomValue(Schema.Type fieldType) {
     switch (fieldType) {
       case BOOLEAN:
@@ -675,18 +749,14 @@ public class ClusterIntegrationTestUtils {
     }
   }
 
-  /**
-   * Run equivalent Pinot and H2 query and compare the results.
-   */
+  /// Run equivalent Pinot and H2 query and compare the results.
   static void testQuery(@Language("sql") String pinotQuery, String queryResourceUrl,
       org.apache.pinot.client.Connection pinotConnection, @Language("sql") String h2Query, Connection h2Connection)
       throws Exception {
     testQuery(pinotQuery, queryResourceUrl, pinotConnection, h2Query, h2Connection, null);
   }
 
-  /**
-   * Run equivalent Pinot and H2 query and compare the results.
-   */
+  /// Run equivalent Pinot and H2 query and compare the results.
   static void testQuery(@Language("sql") String pinotQuery, String queryResourceUrl,
       org.apache.pinot.client.Connection pinotConnection, @Language("sql") String h2Query, Connection h2Connection,
       @Nullable Map<String, String> headers)
@@ -694,10 +764,8 @@ public class ClusterIntegrationTestUtils {
     testQuery(pinotQuery, queryResourceUrl, pinotConnection, h2Query, h2Connection, headers, null, false);
   }
 
-  /**
-   * Compare # of rows in pinot and H2 only. Succeed if # of rows matches. Note this only applies to non-aggregation
-   * query.
-   */
+  /// Compare # of rows in pinot and H2 only. Succeed if # of rows matches. Note this only applies to non-aggregation
+  /// query.
   static void testQueryWithMatchingRowCount(@Language("sql") String pinotQuery, String queryResourceUrl,
       org.apache.pinot.client.Connection pinotConnection, @Language("sql") String h2Query, Connection h2Connection,
       @Nullable Map<String, String> headers, @Nullable Map<String, String> extraJsonProperties,
@@ -1091,14 +1159,12 @@ public class ClusterIntegrationTestUtils {
     failure(pinotQuery, h2Query, failureMessage, e);
   }
 
-  /**
-   * Helper method to report failures.
-   *
-   * @param pinotQuery Pinot query
-   * @param h2Query H2 query
-   * @param failureMessage Failure message
-   * @param e Exception
-   */
+  /// Helper method to report failures.
+  ///
+  /// @param pinotQuery Pinot query
+  /// @param h2Query H2 query
+  /// @param failureMessage Failure message
+  /// @param e Exception
   private static void failure(@Language("sql") String pinotQuery, @Language("sql") String h2Query,
       String failureMessage, @Nullable Exception e) {
     failureMessage += "\nPinot query: " + pinotQuery + "\nH2 query: " + h2Query;
@@ -1109,15 +1175,15 @@ public class ClusterIntegrationTestUtils {
     }
   }
 
-  /**
-   * Helper method to convert boolean value to lower case.
-   * <p>The reason for this method is that boolean values in H2 results are all uppercase characters, while in Pinot
-   * they are all lowercase characters.
-   * <p>If value is neither <code>TRUE</code> or <code>FALSE</code>, return itself.
-   *
-   * @param value raw value.
-   * @return converted value.
-   */
+  /// Helper method to convert boolean value to lower case.
+  ///
+  /// The reason for this method is that boolean values in H2 results are all uppercase characters, while in Pinot
+  /// they are all lowercase characters.
+  ///
+  /// If value is neither `TRUE` or `FALSE`, return itself.
+  ///
+  /// @param value raw value.
+  /// @return converted value.
   private static String convertBooleanToLowerCase(String value) {
     if (value.equals("TRUE")) {
       return "true";

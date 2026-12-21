@@ -18,105 +18,79 @@
  */
 package org.apache.pinot.broker.routing.instanceselector;
 
-import java.time.Clock;
-import java.util.HashMap;
-import java.util.List;
+import java.util.Collection;
 import java.util.Map;
-import javax.annotation.Nullable;
-import org.apache.commons.lang3.tuple.Pair;
-import org.apache.helix.store.zk.ZkHelixPropertyStore;
-import org.apache.helix.zookeeper.datamodel.ZNRecord;
-import org.apache.pinot.broker.routing.adaptiveserverselector.AdaptiveServerSelector;
+import org.apache.pinot.broker.routing.adaptiveserverselector.PriorityPoolInstanceSelector;
 import org.apache.pinot.broker.routing.adaptiveserverselector.ServerSelectionContext;
-import org.apache.pinot.common.metrics.BrokerMeter;
-import org.apache.pinot.common.metrics.BrokerMetrics;
-import org.apache.pinot.common.utils.HashUtil;
 
-/**
- * Instance selector to balance the number of segments served by each selected server instance.
- * <p>If AdaptiveServerSelection is enabled, the request is routed to the best available server for a segment
- * when it is processed below. This is a best effort approach in distributing the query to all available servers.
- * If some servers are performing poorly, they might not end up being picked for any of the segments. For example,
- * there's a query for Segments 1 (Seg1), 2 (Seg2) and Seg3). The servers are S1, S2, S3. The algorithm works as
- * follows:
- *    Step1: Process seg1. Fetch server rankings. Pick the best server.
- *    Step2: Process seg2. Fetch server rankings (could have changed or not since Step 1). Pick the best server.
- *    Step3: Process seg3. Fetch server rankings (could have changed or not since Step 2). Pick the best server.
- *
- * <p>If AdaptiveServerSelection is disabled, the selection algorithm will always evenly distribute the traffic to all
- * replicas of each segment, and will try to select different replica id for each segment. The algorithm is very
- * light-weight and will do best effort to balance the number of segments served by each selected server instance.
- */
+
+/// Instance selector to balance the number of segments served by each selected server instance.
+///
+/// If AdaptiveServerSelection is enabled, the request is routed to the best available server for a segment
+/// when it is processed below. This is a best effort approach in distributing the query to all available servers.
+/// If some servers are performing poorly, they might not end up being picked for any of the segments. For example,
+/// there's a query for Segments 1 (Seg1), 2 (Seg2) and 3 (Seg3). The servers are S1, S2, S3. The algorithm works as
+/// follows:
+/// - Step1: Process seg1. Fetch server rankings. Pick the best server.
+/// - Step2: Process seg2. Fetch server rankings (could have changed or not since Step 1). Pick the best server.
+/// - Step3: Process seg3. Fetch server rankings (could have changed or not since Step 2). Pick the best server.
+///
+/// If AdaptiveServerSelection is disabled, the selection algorithm will always evenly distribute the traffic to all
+/// replicas of each segment, and will try to select different replica id for each segment. The algorithm is very
+/// light-weight and will do best effort to balance the number of segments served by each selected server instance.
 public class BalancedInstanceSelector extends BaseInstanceSelector {
 
-  public BalancedInstanceSelector(String tableNameWithType, ZkHelixPropertyStore<ZNRecord> propertyStore,
-      BrokerMetrics brokerMetrics, @Nullable AdaptiveServerSelector adaptiveServerSelector, Clock clock,
-      boolean useFixedReplica, long newSegmentExpirationTimeInSeconds) {
-    super(tableNameWithType, propertyStore, brokerMetrics, adaptiveServerSelector, clock, useFixedReplica,
-        newSegmentExpirationTimeInSeconds);
+  @Override
+  public SelectionResult select(Collection<String> segments, int requestId, SegmentStates segmentStates,
+      Map<String, String> queryOptions) {
+    ServerSelectionContext ctx = new ServerSelectionContext(queryOptions, _config);
+    SelectionCollector collector;
+    if (_priorityPoolInstanceSelector != null) {
+      collector = selectAdaptive(segments, segmentStates, ctx);
+    } else if (ctx.isUseFixedReplica()) {
+      collector = selectSameCandidateIndex(segments, segmentStates, _tableNameHashForFixedReplicaRouting);
+    } else {
+      collector = selectRoundRobin(segments, requestId, segmentStates);
+    }
+    collector.emitPoolSegQueries(_brokerMetrics, queryOptions);
+    return collector.build();
   }
 
-  @Override
-  Pair<Map<String, String>, Map<String, String>> select(List<String> segments, int requestId,
-      SegmentStates segmentStates, Map<String, String> queryOptions) {
-    Map<String, String> segmentToSelectedInstanceMap = new HashMap<>(HashUtil.getHashMapCapacity(segments.size()));
-    // No need to adjust this map per total segment numbers, as optional segments should be empty most of the time.
-    Map<String, String> optionalSegmentToInstanceMap = new HashMap<>();
-    ServerSelectionContext ctx = new ServerSelectionContext(queryOptions);
-    // TODO: refactor to dedup the code and use a single for loop
-    Map<Integer, Integer> replicaGroupToSegmentCount = new HashMap<>();
-    if (_priorityGroupInstanceSelector != null) {
-      for (String segment : segments) {
-        List<SegmentInstanceCandidate> candidates = segmentStates.getCandidates(segment);
-        // NOTE: candidates can be null when there is no enabled instances for the segment, or the instance selector has
-        // not been updated (we update all components for routing in sequence)
-        if (candidates == null) {
-          continue;
-        }
-        SegmentInstanceCandidate candidate = _priorityGroupInstanceSelector.select(ctx, candidates);
-        // If candidates is not null, candidates is always non-empty because segments with no enabled online servers
-        // are placed in segmentStates.getUnavailableSegments()
-        assert candidate != null;
-        replicaGroupToSegmentCount.merge(candidate.getReplicaGroup(), 1, Integer::sum);
-        // This can only be offline when it is a new segment. And such segment is marked as optional segment so that
-        // broker or server can skip it upon any issue to process it.
-        if (candidate.isOnline()) {
-          segmentToSelectedInstanceMap.put(segment, candidate.getInstance());
-        } else {
-          optionalSegmentToInstanceMap.put(segment, candidate.getInstance());
-        }
+  /// Selects the best server for each segment, from the server stats at the time the segment is processed.
+  private SelectionCollector selectAdaptive(Collection<String> segments, SegmentStates segmentStates,
+      ServerSelectionContext ctx) {
+    PriorityPoolInstanceSelector.QuerySelector querySelector = _priorityPoolInstanceSelector.forQuery(ctx);
+    // Not spread: most segments of a group are selected on the same candidate, the best one when they are processed
+    SelectionCollector collector = new SelectionCollector(segmentStates, segments.size(), false);
+    for (String segment : segments) {
+      GroupRouting routing = collector.resolveRouting(segment);
+      if (routing != null) {
+        collector.add(routing, querySelector.select(routing.getCandidates()), segment);
       }
-    } else {
-      boolean useFixedReplica = isUseFixedReplica(queryOptions);
-      for (String segment : segments) {
-        List<SegmentInstanceCandidate> candidates = segmentStates.getCandidates(segment);
-        // NOTE: candidates can be null when there is no enabled instances for the segment, or the instance selector has
-        // not been updated (we update all components for routing in sequence)
-        if (candidates == null) {
-          continue;
+    }
+    return collector;
+  }
+
+  /// Selects, for the i-th routable segment, the candidate at index `(requestId + i) % numCandidates`, so that
+  /// consecutive segments are selected on different candidates.
+  private SelectionCollector selectRoundRobin(Collection<String> segments, int requestId, SegmentStates segmentStates) {
+    SelectionCollector collector = new SelectionCollector(segmentStates, segments.size(), true);
+    int numCandidates = 0;
+    int candidateIndex = 0;
+    for (String segment : segments) {
+      GroupRouting routing = collector.resolveRouting(segment);
+      if (routing != null) {
+        if (routing.getNumCandidates() != numCandidates) {
+          numCandidates = routing.getNumCandidates();
+          candidateIndex = requestId % numCandidates;
         }
-        int selectedIdx;
-        if (useFixedReplica) {
-          // candidates array is always sorted
-          selectedIdx = _tableNameHashForFixedReplicaRouting % candidates.size();
-        } else {
-          selectedIdx = requestId++ % candidates.size();
-        }
-        SegmentInstanceCandidate selectedCandidate = candidates.get(selectedIdx);
-        replicaGroupToSegmentCount.merge(selectedCandidate.getReplicaGroup(), 1, Integer::sum);
-        // This can only be offline when it is a new segment. And such segment is marked as optional segment so that
-        // broker or server can skip it upon any issue to process it.
-        if (selectedCandidate.isOnline()) {
-          segmentToSelectedInstanceMap.put(segment, selectedCandidate.getInstance());
-        } else {
-          optionalSegmentToInstanceMap.put(segment, selectedCandidate.getInstance());
+        collector.add(routing, candidateIndex, segment);
+        requestId++;
+        if (++candidateIndex == numCandidates) {
+          candidateIndex = 0;
         }
       }
     }
-    for (Map.Entry<Integer, Integer> entry : replicaGroupToSegmentCount.entrySet()) {
-      _brokerMetrics.addMeteredValue(BrokerMeter.REPLICA_SEG_QUERIES, entry.getValue(),
-        BrokerMetrics.getTagForPreferredGroup(queryOptions), String.valueOf(entry.getKey()));
-    }
-    return Pair.of(segmentToSelectedInstanceMap, optionalSegmentToInstanceMap);
+    return collector;
   }
 }

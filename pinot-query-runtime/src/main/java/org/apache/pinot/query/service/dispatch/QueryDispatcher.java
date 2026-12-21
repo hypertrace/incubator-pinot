@@ -20,16 +20,16 @@ package org.apache.pinot.query.service.dispatch;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
+import com.google.common.collect.HashMultimap;
 import com.google.common.collect.Maps;
+import com.google.common.collect.SetMultimap;
 import com.google.protobuf.ByteString;
 import com.google.protobuf.InvalidProtocolBufferException;
 import io.grpc.ConnectivityState;
 import io.grpc.Deadline;
-import java.io.DataInputStream;
-import java.io.InputStream;
+import io.netty.handler.ssl.SslContext;
 import java.time.Duration;
 import java.util.ArrayList;
-import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -52,18 +52,22 @@ import org.apache.calcite.runtime.PairList;
 import org.apache.commons.lang3.tuple.Pair;
 import org.apache.pinot.common.config.TlsConfig;
 import org.apache.pinot.common.datablock.DataBlock;
-import org.apache.pinot.common.datatable.StatMap;
 import org.apache.pinot.common.failuredetector.FailureDetector;
 import org.apache.pinot.common.proto.Plan;
 import org.apache.pinot.common.proto.Worker;
-import org.apache.pinot.common.response.PinotBrokerTimeSeriesResponse;
 import org.apache.pinot.common.response.broker.QueryProcessingException;
 import org.apache.pinot.common.response.broker.ResultTable;
 import org.apache.pinot.common.utils.DataSchema;
 import org.apache.pinot.common.utils.DataSchema.ColumnDataType;
+import org.apache.pinot.common.utils.config.QueryOptionsUtils;
+import org.apache.pinot.common.utils.grpc.ServerGrpcQueryClient;
+import org.apache.pinot.core.instance.context.BrokerContext;
 import org.apache.pinot.core.transport.ServerInstance;
+import org.apache.pinot.core.transport.server.routing.stats.ServerRoutingStatsManager;
 import org.apache.pinot.core.util.DataBlockExtractUtils;
 import org.apache.pinot.core.util.trace.TracedThreadFactory;
+import org.apache.pinot.query.grpc.GrpcKeepAliveConfig;
+import org.apache.pinot.query.grpc.ReceiverIdentity;
 import org.apache.pinot.query.mailbox.MailboxService;
 import org.apache.pinot.query.planner.PlanFragment;
 import org.apache.pinot.query.planner.physical.DispatchablePlanFragment;
@@ -77,78 +81,153 @@ import org.apache.pinot.query.routing.StageMetadata;
 import org.apache.pinot.query.routing.WorkerMetadata;
 import org.apache.pinot.query.runtime.blocks.ErrorMseBlock;
 import org.apache.pinot.query.runtime.blocks.MseBlock;
-import org.apache.pinot.query.runtime.operator.BaseMailboxReceiveOperator;
+import org.apache.pinot.query.runtime.blocks.RowHeapDataBlock;
+import org.apache.pinot.query.runtime.blocks.SerializedDataBlock;
 import org.apache.pinot.query.runtime.operator.MultiStageOperator;
 import org.apache.pinot.query.runtime.operator.OpChain;
 import org.apache.pinot.query.runtime.plan.MultiStageQueryStats;
+import org.apache.pinot.query.runtime.plan.OpChainConverterDispatcher;
 import org.apache.pinot.query.runtime.plan.OpChainExecutionContext;
-import org.apache.pinot.query.runtime.plan.PlanNodeToOpChain;
-import org.apache.pinot.query.runtime.timeseries.PhysicalTimeSeriesBrokerPlanVisitor;
-import org.apache.pinot.query.runtime.timeseries.TimeSeriesExecutionContext;
-import org.apache.pinot.query.service.dispatch.timeseries.TimeSeriesDispatchClient;
-import org.apache.pinot.query.service.dispatch.timeseries.TimeSeriesDispatchObserver;
-import org.apache.pinot.spi.accounting.ThreadExecutionContext;
+import org.apache.pinot.query.runtime.plan.StageStatsTreeNode;
+import org.apache.pinot.query.service.dispatch.streaming.StreamingQuerySession;
+import org.apache.pinot.spi.config.provider.PinotClusterConfigChangeListener;
 import org.apache.pinot.spi.exception.QueryErrorCode;
 import org.apache.pinot.spi.exception.QueryException;
+import org.apache.pinot.spi.query.QueryExecutionContext;
 import org.apache.pinot.spi.query.QueryThreadContext;
 import org.apache.pinot.spi.trace.RequestContext;
-import org.apache.pinot.spi.trace.Tracing;
 import org.apache.pinot.spi.utils.CommonConstants;
-import org.apache.pinot.tsdb.planner.TimeSeriesExchangeNode;
-import org.apache.pinot.tsdb.planner.TimeSeriesPlanConstants.WorkerRequestMetadataKeys;
-import org.apache.pinot.tsdb.planner.physical.TimeSeriesDispatchablePlan;
-import org.apache.pinot.tsdb.planner.physical.TimeSeriesQueryServerInstance;
-import org.apache.pinot.tsdb.spi.TimeBuckets;
-import org.apache.pinot.tsdb.spi.operator.BaseTimeSeriesOperator;
-import org.apache.pinot.tsdb.spi.plan.BaseTimeSeriesPlanNode;
-import org.apache.pinot.tsdb.spi.series.TimeSeriesBlock;
+import org.apache.pinot.spi.utils.CommonConstants.Broker.Request.QueryOptionKey;
+import org.apache.pinot.spi.utils.CommonConstants.MultiStageQueryRunner.PlanVersions;
+import org.apache.pinot.spi.utils.CommonConstants.Query.Request.MetadataKeys;
+import org.apache.pinot.spi.utils.CommonConstants.Query.Response.ServerResponseStatus;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 
-/**
- * {@code QueryDispatcher} dispatch a query to different workers.
- */
-public class QueryDispatcher {
+/// `QueryDispatcher` dispatch a query to different workers.
+public class QueryDispatcher implements PinotClusterConfigChangeListener {
+  private static final String ENABLE_PROTO_SEGMENT_LIST_KEY =
+      CommonConstants.Broker.CONFIG_OF_MSE_ENABLE_PROTO_SEGMENT_LIST;
   private static final Logger LOGGER = LoggerFactory.getLogger(QueryDispatcher.class);
   private static final String PINOT_BROKER_QUERY_DISPATCHER_FORMAT = "multistage-query-dispatch-%d";
+  /// Maximum time (ms) to wait for outstanding `OpChainComplete` stats messages on both the success and error
+  /// paths of a stream-mode query:
+  ///
+  /// - **Success path:** after the broker receiving mailbox has finished (data is already in hand), the broker
+  ///      waits up to this long for remaining stats before returning the result to the client.
+  /// - **Error path:** after a fan-out cancel has been issued, the broker waits up to this long for partial
+  ///      stats before building the error result.
+  ///
+  /// In both cases stats collection is best-effort — a single slow opchain must not hold the client response until
+  /// the full query deadline. The wait window is configurable via
+  /// [CommonConstants.Broker#CONFIG_OF_STREAM_STATS_DRAIN_MS].
+  private final long _statsDrainMs;
 
   private final MailboxService _mailboxService;
   private final ExecutorService _executorService;
   private final Map<String, DispatchClient> _dispatchClientMap = new ConcurrentHashMap<>();
-  private final Map<String, TimeSeriesDispatchClient> _timeSeriesDispatchClientMap = new ConcurrentHashMap<>();
+  /// Last known dispatch address of each instance, by instance id. [#onServerEnabled] sets it for the servers of the
+  /// routing manager, and uses it to retire the dispatch client of an address a server has left. Each dispatch sets it
+  /// too, so that [#checkConnectivityToInstance(String)] can check instances that no routing manager knows.
+  ///
+  /// Entries are never removed. There is one for each instance id that a query was dispatched to, or that
+  /// [#onServerEnabled] saw, so the number of instances bounds the size as long as instance ids are stable, as Helix
+  /// instance ids are. [#onServerEnabled] scans the values, but it runs only when a server is enabled.
+  private final Map<String, String> _dispatchAddressByInstanceId = new ConcurrentHashMap<>();
   @Nullable
   private final TlsConfig _tlsConfig;
+  @Nullable
+  private final SslContext _clientGrpcSslContext;
+  private final GrpcKeepAliveConfig _keepAliveConfig;
+  private final int _dispatchMaxInboundMessageSizeBytes;
   // maps broker-generated query id to the set of servers that the query was dispatched to
   private final Map<Long, Set<QueryServerInstance>> _serversByQuery;
-  private final PhysicalTimeSeriesBrokerPlanVisitor _timeSeriesBrokerPlanVisitor
-      = new PhysicalTimeSeriesBrokerPlanVisitor();
+  /// Maps broker-generated query id to the session of a stream-mode query, so that [#cancel(long)] can mark it. Set
+  /// together with [#_serversByQuery].
+  private final Map<Long, StreamingQuerySession> _streamSessionsByQuery;
   private final FailureDetector _failureDetector;
   private final Duration _cancelTimeout;
-
-  public QueryDispatcher(MailboxService mailboxService, FailureDetector failureDetector) {
-    this(mailboxService, failureDetector, null, false);
-  }
-
-  public QueryDispatcher(MailboxService mailboxService, FailureDetector failureDetector, @Nullable TlsConfig tlsConfig,
-      boolean enableCancellation) {
-    this(mailboxService, failureDetector, tlsConfig, enableCancellation, Duration.ofSeconds(1));
-  }
+  /// Cluster-level default for stream-stats mode. Used as the fallback in [#submitAndReduce] when the query
+  /// does not carry an explicit [QueryOptionKey#STREAM_STATS] override.
+  private final boolean _streamStatsDefault;
+  /// Whether leaf-stage segment lists are shipped as native protobuf fields of the worker metadata instead of the
+  /// legacy JSON custom property. Seeded from the static broker config and then followed live from cluster config on
+  /// [#ENABLE_PROTO_SEGMENT_LIST_KEY], so an operator can turn it on once every server of the cluster has been
+  /// upgraded, and off again, without restarting the brokers. `volatile` because the cluster-config callback and the
+  /// request path race; read once per query so that all servers of one query agree.
+  private volatile boolean _enableProtoSegmentList;
 
   public QueryDispatcher(MailboxService mailboxService, FailureDetector failureDetector, @Nullable TlsConfig tlsConfig,
       boolean enableCancellation, Duration cancelTimeout) {
+    this(mailboxService, failureDetector, tlsConfig, enableCancellation, cancelTimeout,
+        GrpcKeepAliveConfig.DISABLED, false, CommonConstants.Broker.DEFAULT_STREAM_STATS_DRAIN_MS,
+        CommonConstants.Broker.DEFAULT_MSE_ENABLE_PROTO_SEGMENT_LIST,
+        CommonConstants.MultiStageQueryRunner.DEFAULT_OF_DISPATCH_CHANNEL_MAX_INBOUND_MESSAGE_SIZE_BYTES);
+  }
+
+  /// Overload that accepts gRPC keep-alive settings for broker dispatch channels. A non-positive `keepAliveTimeMs`
+  /// disables keep-alive. Kept for callers that predate the proto segment list encoding, which they leave disabled.
+  public QueryDispatcher(MailboxService mailboxService, FailureDetector failureDetector, @Nullable TlsConfig tlsConfig,
+      boolean enableCancellation, Duration cancelTimeout, int keepAliveTimeMs, int keepAliveTimeoutMs,
+      boolean keepAliveWithoutCalls, boolean streamStatsDefault, long statsDrainMs) {
+    this(mailboxService, failureDetector, tlsConfig, enableCancellation, cancelTimeout, keepAliveTimeMs,
+        keepAliveTimeoutMs, keepAliveWithoutCalls, streamStatsDefault, statsDrainMs,
+        CommonConstants.Broker.DEFAULT_MSE_ENABLE_PROTO_SEGMENT_LIST);
+  }
+
+  /// Overload that also takes the static broker config seed for the proto segment list encoding.
+  public QueryDispatcher(MailboxService mailboxService, FailureDetector failureDetector, @Nullable TlsConfig tlsConfig,
+      boolean enableCancellation, Duration cancelTimeout, int keepAliveTimeMs, int keepAliveTimeoutMs,
+      boolean keepAliveWithoutCalls, boolean streamStatsDefault, long statsDrainMs,
+      boolean enableProtoSegmentList) {
+    this(mailboxService, failureDetector, tlsConfig, enableCancellation, cancelTimeout, keepAliveTimeMs,
+        keepAliveTimeoutMs, keepAliveWithoutCalls, streamStatsDefault, statsDrainMs, enableProtoSegmentList,
+        CommonConstants.MultiStageQueryRunner.DEFAULT_OF_DISPATCH_CHANNEL_MAX_INBOUND_MESSAGE_SIZE_BYTES);
+  }
+
+  /// Overload that also takes the max size of a message the dispatch channels accept from the servers.
+  public QueryDispatcher(MailboxService mailboxService, FailureDetector failureDetector, @Nullable TlsConfig tlsConfig,
+      boolean enableCancellation, Duration cancelTimeout, int keepAliveTimeMs, int keepAliveTimeoutMs,
+      boolean keepAliveWithoutCalls, boolean streamStatsDefault, long statsDrainMs,
+      boolean enableProtoSegmentList, int dispatchMaxInboundMessageSizeBytes) {
+    this(mailboxService, failureDetector, tlsConfig, enableCancellation, cancelTimeout,
+        new GrpcKeepAliveConfig(keepAliveTimeMs, keepAliveTimeoutMs, keepAliveWithoutCalls),
+        streamStatsDefault, statsDrainMs, enableProtoSegmentList, dispatchMaxInboundMessageSizeBytes);
+  }
+
+  private QueryDispatcher(MailboxService mailboxService, FailureDetector failureDetector, @Nullable TlsConfig tlsConfig,
+      boolean enableCancellation, Duration cancelTimeout, GrpcKeepAliveConfig keepAliveConfig,
+      boolean streamStatsDefault, long statsDrainMs, boolean enableProtoSegmentList,
+      int dispatchMaxInboundMessageSizeBytes) {
+    // Checked here, because the dispatch channels are created only when queries are dispatched
+    Preconditions.checkArgument(dispatchMaxInboundMessageSizeBytes > 0, "%s must be positive, got: %s",
+        CommonConstants.MultiStageQueryRunner.KEY_OF_DISPATCH_CHANNEL_MAX_INBOUND_MESSAGE_SIZE_BYTES,
+        dispatchMaxInboundMessageSizeBytes);
     _cancelTimeout = cancelTimeout;
+    _statsDrainMs = statsDrainMs;
     _mailboxService = mailboxService;
     _executorService = Executors.newFixedThreadPool(2 * Runtime.getRuntime().availableProcessors(),
         new TracedThreadFactory(Thread.NORM_PRIORITY, false, PINOT_BROKER_QUERY_DISPATCHER_FORMAT));
     _tlsConfig = tlsConfig;
+    _clientGrpcSslContext = initClientSslContext(tlsConfig);
+    _keepAliveConfig = keepAliveConfig;
+    _dispatchMaxInboundMessageSizeBytes = dispatchMaxInboundMessageSizeBytes;
     _failureDetector = failureDetector;
+    _streamStatsDefault = streamStatsDefault;
+    _enableProtoSegmentList = enableProtoSegmentList;
 
     if (enableCancellation) {
       _serversByQuery = new ConcurrentHashMap<>();
+      _streamSessionsByQuery = new ConcurrentHashMap<>();
     } else {
       _serversByQuery = null;
+      _streamSessionsByQuery = null;
     }
+  }
+
+  public MailboxService getMailboxService() {
+    return _mailboxService;
   }
 
   public void start() {
@@ -162,11 +241,57 @@ public class QueryDispatcher {
   public QueryResult submitAndReduce(RequestContext context, DispatchableSubPlan dispatchableSubPlan, long timeoutMs,
       Map<String, String> queryOptions)
       throws Exception {
+    return submitAndReduce(context, dispatchableSubPlan, timeoutMs, queryOptions, null);
+  }
+
+  /// Same as [#submitAndReduce(RequestContext, DispatchableSubPlan, long, Map)] but records per-server
+  /// in-flight request statistics into `statsManager` for use by the adaptive query router.
+  /// When `statsManager` is non-null:
+  ///
+  /// - Each leaf server is registered as having one more in-flight request via
+  ///      [ServerRoutingStatsManager#recordStatsForQuerySubmission] after the fan-out begins.
+  /// - After the full fan-out completes (or fails), each server is decremented via
+  ///      [ServerRoutingStatsManager#recordStatsUponResponseArrival] with `latency = -1`
+  ///      (no latency is recorded at this stage).
+  ///
+  /// TODO: Replace the coarse end-of-fanout decrement with per-sender arrival once per-sender EOS
+  ///       interception is in place, and record real leaf-stage latency at that point.
+  public QueryResult submitAndReduce(RequestContext context, DispatchableSubPlan dispatchableSubPlan, long timeoutMs,
+      Map<String, String> queryOptions, @Nullable ServerRoutingStatsManager statsManager)
+      throws Exception {
+    return submitAndReduce(context, dispatchableSubPlan, timeoutMs, queryOptions, statsManager, false);
+  }
+
+  /// With `requireCompleteStats`, use streaming dispatch and verify the stats payload for each assigned worker.
+  /// The caller must check the returned per-stage coverage before accepting the result for materialization.
+  public QueryResult submitAndReduce(RequestContext context, DispatchableSubPlan dispatchableSubPlan, long timeoutMs,
+      Map<String, String> queryOptions, @Nullable ServerRoutingStatsManager statsManager, boolean requireCompleteStats)
+      throws Exception {
+    if (requireCompleteStats || QueryOptionsUtils.isStreamStats(queryOptions, _streamStatsDefault)) {
+      return submitAndReduceWithStream(context, dispatchableSubPlan, timeoutMs, queryOptions, statsManager,
+          requireCompleteStats);
+    }
     long requestId = context.getRequestId();
     Set<QueryServerInstance> servers = new HashSet<>();
+    // Tracks servers where recordStatsForQuerySubmission was actually called, so the finally block only
+    // decrements servers that were incremented — guarding against a partial failure in submit().
+    Set<QueryServerInstance> incrementedServers = new HashSet<>();
     try {
       submit(requestId, dispatchableSubPlan, timeoutMs, servers, queryOptions);
-      return runReducer(requestId, dispatchableSubPlan, timeoutMs, queryOptions, _mailboxService);
+      // The SSE engine increments before `submit`, but here we increment after because `submit` populates
+      // the list of servers. Getting the list of servers before calling `submit` would expose
+      // implementation details of `submit`.
+      if (statsManager != null) {
+        for (QueryServerInstance server : servers) {
+          statsManager.recordStatsForQuerySubmission(requestId, server.getInstanceId());
+          incrementedServers.add(server);
+        }
+      }
+      QueryResult result = runReducer(dispatchableSubPlan, queryOptions, _mailboxService);
+      if (result.getProcessingException() != null) {
+        cancel(requestId);
+      }
+      return result;
     } catch (Exception ex) {
       return tryRecover(context.getRequestId(), servers, ex);
     } catch (Throwable e) {
@@ -174,16 +299,281 @@ public class QueryDispatcher {
       cancel(requestId);
       throw e;
     } finally {
+      if (statsManager != null) {
+        for (QueryServerInstance server : incrementedServers) {
+          statsManager.recordStatsUponResponseArrival(requestId, server.getInstanceId(), -1);
+        }
+      }
       if (isQueryCancellationEnabled()) {
         _serversByQuery.remove(requestId);
       }
     }
   }
 
-  /// Tries to recover from an exception thrown during query dispatching.
+  /// Streaming variant of [#submitAndReduce]: opens one `SubmitWithStream` bidi RPC per server, runs the
+  /// broker's stage 0 reducer, and once the receiving mailbox finishes awaits the per-stage stats with early
+  /// completion (returns as soon as every expected opchain has reported, or when the wait window fires — whichever
+  /// happens first). Stats from the session accumulator are then merged into the broker's local stage 0 stats to
+  /// build the final [QueryResult].
   ///
-  /// [QueryException] and [TimeoutException] are handled by returning a [QueryResult] with the error code and stats,
-  /// while other exceptions are not known, so they are directly rethrown.
+  /// The wait window is bounded by the query's remaining timeout: if `submitWithStream + runReducer` consumed
+  /// most of the budget, the per-stage stats may end up partial (visible via the per-stage `mergeFailed` /
+  /// `missing` counts the session exposes).
+  ///
+  /// Cancel is handled via [StreamingQuerySession#fanOutCancel()] — no unary Cancel RPCs are issued for this
+  /// query path. On any error, fan-out cancel is broadcast over the open streams, then the broker waits for remaining
+  /// stats before building the final result.
+  ///
+  /// **Mixed-version policy.** No automatic fallback to the unary [#submit] path. Enabling
+  /// [CommonConstants.Broker.Request.QueryOptionKey#STREAM_STATS] requires every server in the
+  /// cluster to implement `SubmitWithStream`; if any server returns `UNIMPLEMENTED` or any other
+  /// transport error during dispatch, [#submitWithStream] surfaces the throwable through the ack queue,
+  /// [#processResults] throws, and this method fans out cancel via the session before propagating the failure.
+  private QueryResult submitAndReduceWithStream(RequestContext context, DispatchableSubPlan dispatchableSubPlan,
+      long timeoutMs, Map<String, String> queryOptions, @Nullable ServerRoutingStatsManager statsManager,
+      boolean requireCompleteStats)
+      throws Exception {
+    long requestId = context.getRequestId();
+    long deadlineMs = System.currentTimeMillis() + timeoutMs;
+    Set<QueryServerInstance> servers = new HashSet<>();
+    // Tracks servers where recordStatsForQuerySubmission was actually called, so the finally block only decrements
+    // servers that were incremented — same contract as the legacy submitAndReduce path, see its Javadoc.
+    Set<QueryServerInstance> incrementedServers = new HashSet<>();
+
+    // The session's expected-opchain count must equal the total number of opchains across every (server, non-root
+    // stage) pair — that's how many OpChainComplete messages we expect to receive.
+    Set<DispatchablePlanFragment> stagePlansWithoutRoot = dispatchableSubPlan.getQueryStagesWithoutRoot();
+    int totalExpected = 0;
+    Map<Integer, Integer> expectedByStage = new HashMap<>();
+    SetMultimap<Integer, Integer> expectedWorkers = requireCompleteStats ? HashMultimap.create() : null;
+    for (DispatchablePlanFragment stagePlan : stagePlansWithoutRoot) {
+      int stageId = stagePlan.getPlanFragment().getFragmentId();
+      int stageCount = 0;
+      for (List<Integer> workerIds : stagePlan.getServerInstanceToWorkerIdMap().values()) {
+        stageCount += workerIds.size();
+        if (expectedWorkers != null) {
+          expectedWorkers.putAll(stageId, workerIds);
+        }
+      }
+      totalExpected += stageCount;
+      expectedByStage.put(stageId, stageCount);
+    }
+    StreamingQuerySession session = new StreamingQuerySession(requestId, totalExpected, expectedWorkers);
+
+    try {
+      submitWithStream(requestId, dispatchableSubPlan, timeoutMs, servers, queryOptions, session);
+      // Increment after submitWithStream populates the server list, mirroring the legacy path (which increments
+      // after submit for the same reason).
+      if (statsManager != null) {
+        for (QueryServerInstance server : servers) {
+          statsManager.recordStatsForQuerySubmission(requestId, server.getInstanceId());
+          incrementedServers.add(server);
+        }
+      }
+      QueryResult brokerResult = runReducer(dispatchableSubPlan, queryOptions, _mailboxService);
+
+      // If the reducer surfaced an error, cancel the still-running opchains BEFORE waiting for stats: they won't
+      // complete (and report) until cancelled, so waiting first would burn the drain window on reports that cannot
+      // arrive and delay the cancel by up to that window. Mirrors the tryRecoverWithStream ordering.
+      if (brokerResult.getProcessingException() != null) {
+        session.fanOutCancel();
+      }
+
+      // A successful refresh needs every worker's stats and can use the remaining query budget.
+      // Other queries (and refreshes that already failed) collect stats on a best-effort basis.
+      long statsWaitMs = statsWaitMs(deadlineMs - System.currentTimeMillis(), _statsDrainMs,
+          requireCompleteStats && brokerResult.getProcessingException() == null);
+      boolean fullCoverage = session.awaitCompletion(statsWaitMs, TimeUnit.MILLISECONDS);
+      if (!fullCoverage) {
+        LOGGER.warn("Stream-mode request {} timed out waiting for stats after mailbox EOS; coverage may be partial",
+            requestId);
+      }
+      return mergeSessionStatsIntoResult(brokerResult, session, expectedByStage);
+    } catch (Exception ex) {
+      return tryRecoverWithStream(session, expectedByStage, deadlineMs, ex);
+    } catch (Throwable e) {
+      session.fanOutCancel();
+      throw e;
+    } finally {
+      if (statsManager != null) {
+        for (QueryServerInstance server : incrementedServers) {
+          statsManager.recordStatsUponResponseArrival(requestId, server.getInstanceId(), -1);
+        }
+      }
+      if (isQueryCancellationEnabled()) {
+        _serversByQuery.remove(requestId);
+        _streamSessionsByQuery.remove(requestId);
+      }
+    }
+  }
+
+  @VisibleForTesting
+  static long statsWaitMs(long remainingQueryMs, long statsDrainMs, boolean requireCompleteStats) {
+    return Math.max(0, requireCompleteStats ? remainingQueryMs : Math.min(remainingQueryMs, statsDrainMs));
+  }
+
+  /// Streaming variant of [#submit]: opens one `SubmitWithStream` bidi RPC per server, registers each
+  /// open stream with `session` (so cancel fan-out and `OpChainComplete` accumulation work), and waits
+  /// for every server's submit-ack before returning. Errors during ack-await trigger [#cancel] on all peers.
+  @VisibleForTesting
+  void submitWithStream(long requestId, DispatchableSubPlan dispatchableSubPlan, long timeoutMs,
+      Set<QueryServerInstance> serversOut, Map<String, String> queryOptions, StreamingQuerySession session)
+      throws Exception {
+    Deadline deadline = Deadline.after(timeoutMs, TimeUnit.MILLISECONDS);
+
+    Set<DispatchablePlanFragment> plansWithoutRoot = dispatchableSubPlan.getQueryStagesWithoutRoot();
+    Map<DispatchablePlanFragment, StageInfo> stageInfos = serializePlanFragments(plansWithoutRoot, serversOut);
+    if (serversOut.isEmpty()) {
+      return;
+    }
+
+    Map<String, String> requestMetadata =
+        prepareRequestMetadata(QueryThreadContext.get().getExecutionContext(), queryOptions, deadline);
+    ByteString protoRequestMetadata = QueryPlanSerDeUtils.toProtoProperties(requestMetadata);
+
+    // Per-server expected opchain count = sum across the server's non-root stages of (workers on this server in
+    // that stage). The streaming observer uses this to drain the session latch correctly when its stream errors
+    // before all opchains have responded.
+    BlockingQueue<AsyncResponse<Worker.QueryResponse>> ackQueue = new ArrayBlockingQueue<>(serversOut.size());
+    boolean enableProtoSegmentList = _enableProtoSegmentList;
+    for (QueryServerInstance server : serversOut) {
+      Worker.QueryRequest request = createRequest(server, stageInfos, protoRequestMetadata, enableProtoSegmentList);
+      int expectedForServer = 0;
+      for (DispatchablePlanFragment stagePlan : plansWithoutRoot) {
+        List<Integer> workerIds = stagePlan.getServerInstanceToWorkerIdMap().get(server);
+        if (workerIds != null) {
+          expectedForServer += workerIds.size();
+        }
+      }
+      recordDispatchAddress(server);
+      DispatchClient client = getOrCreateDispatchClient(server);
+      try {
+        client.submitWithStream(request, server, deadline, session, expectedForServer,
+            (resp, err) -> ackQueue.offer(new AsyncResponse<>(server, resp, err)));
+      } catch (Throwable t) {
+        // The error ack was already delivered through the observer's onError inside submitWithStream (CAS-deduped
+        // against a later gRPC-initiated onError). Offering another one here could double-fill the ack queue —
+        // it is sized exactly serversOut.size() and offer() drops silently — losing a healthy server's ack and
+        // stalling processResults until the deadline. Only log and mark the server unhealthy.
+        LOGGER.warn("Caught exception while opening stream to server: {}", server, t);
+        _failureDetector.markServerUnhealthy(server.getInstanceId(), server.getHostname());
+      }
+    }
+
+    processResults(requestId, serversOut.size(), (response, server) -> {
+      if (response.containsMetadata(ServerResponseStatus.STATUS_ERROR)) {
+        session.fanOutCancel();
+        throw new RuntimeException(
+            String.format("Unable to execute query plan for request: %d on server: %s, ERROR: %s", requestId, server,
+                response.getMetadataOrDefault(ServerResponseStatus.STATUS_ERROR, "null")));
+      }
+    }, deadline, ackQueue);
+
+    if (isQueryCancellationEnabled()) {
+      // Session first: a cancel that finds the servers must also find the session
+      _streamSessionsByQuery.put(requestId, session);
+      _serversByQuery.put(requestId, serversOut);
+    }
+  }
+
+  /// Builds the final [QueryResult] for a stream-mode query: takes the broker's local stage-0 stats from
+  /// `brokerResult` and overlays the per-stage trees from the session accumulator (flattened to
+  /// [MultiStageQueryStats.StageStats.Closed] via inorder traversal so the resulting list shape matches the
+  /// legacy [QueryResult#_queryStats] contract).
+  ///
+  /// In stream mode the broker's local mailbox path is suppressed for stages 1..N, so brokerResult's _queryStats
+  /// list typically only contains stage 0 plus any pipeline-breaker stages. The session's accumulator carries
+  /// stages 1..N. Where both have an entry for the same stage id, the session wins (avoids double-counting
+  /// pipeline-breaker stats that the upstream server also reported).
+  ///
+  /// @param expectedByStage map from stage id to the number of opchain reports expected for that stage (used to
+  ///                        compute the [QueryResult.StageCoverage#getMissing()] count per stage)
+  private QueryResult mergeSessionStatsIntoResult(QueryResult brokerResult, StreamingQuerySession session,
+      Map<Integer, Integer> expectedByStage) {
+    StreamingQuerySession.Coverage coverage = session.snapshotCoverage();
+    Map<Integer, StageStatsTreeNode> accumulator = coverage.getStageAccumulator();
+
+    // Bound the result-array size by the broker's own stage count and the stages the broker actually dispatched
+    // (expectedByStage) only — never by the server-supplied accumulator keys. Otherwise a buggy/mismatched server
+    // reporting a huge currentStageId would force a giant ArrayList allocation here. Accumulator entries beyond this
+    // bound are skipped by the loop below (it only iterates 0..maxStageId).
+    int maxStageId = brokerResult.getQueryStats().size() - 1;
+    for (Integer stageId : expectedByStage.keySet()) {
+      if (stageId > maxStageId) {
+        maxStageId = stageId;
+      }
+    }
+    int maxStageIdBound = maxStageId;
+    long unexpectedStages = accumulator.keySet().stream().filter(id -> id > maxStageIdBound).count();
+    if (unexpectedStages > 0) {
+      LOGGER.warn("Ignoring stream stats for {} unexpected stage id(s) on request {} (max expected stage {})",
+          unexpectedStages, session.getRequestId(), maxStageIdBound);
+    }
+
+    List<MultiStageQueryStats.StageStats.Closed> merged = new ArrayList<>(maxStageId + 1);
+    List<QueryResult.StageCoverage> stageCoverage = new ArrayList<>(maxStageId + 1);
+    for (int i = 0; i <= maxStageId; i++) {
+      StageStatsTreeNode sessionTree = accumulator.get(i);
+      if (sessionTree != null) {
+        merged.add(sessionTree.flattenInorder());
+      } else if (i < brokerResult.getQueryStats().size()) {
+        merged.add(brokerResult.getQueryStats().get(i));
+      } else {
+        merged.add(null);
+      }
+      int responded = coverage.getRespondedByStage().getOrDefault(i, 0);
+      int mergeFailed = coverage.getMergeFailedByStage().getOrDefault(i, 0);
+      int expected = expectedByStage.getOrDefault(i, 0);
+      int missing = Math.max(0, expected - responded - mergeFailed);
+      // Stage 0 is broker-local and not tracked by the session; leave its entry null.
+      stageCoverage.add(expected == 0 ? null : new QueryResult.StageCoverage(responded, mergeFailed, missing));
+    }
+    QueryProcessingException processingException =
+        resolveStreamModeError(brokerResult.getProcessingException(), session.getFanOutCause());
+    return new QueryResult(brokerResult.getResultTable(), processingException, merged,
+        brokerResult.getBrokerReduceTimeMs(), stageCoverage, accumulator);
+  }
+
+  /// Returns the error to report for a stream-mode query that failed with `error`.
+  ///
+  /// In stream mode the broker cancels every opchain as soon as one of them fails (see
+  /// [StreamingQuerySession#recordOpChainComplete]). The servers then end their opchains with `QUERY_CANCELLATION`
+  /// ("Cancelled on: <server>"), and these errors race the real error through the mailboxes. When the real error waits
+  /// behind a blocking operator, for example a hash join that still builds from its other input, a cancellation error
+  /// can reach stage 0 first. That cancellation only hides the failure that caused it, so this method returns that
+  /// failure instead, with the message of the server, which names where it occurred. It keeps `error` when the cause
+  /// is itself a cancellation, or when the server did not send an error code (servers older than
+  /// `OpChainComplete.error_code`).
+  @VisibleForTesting
+  @Nullable
+  static QueryProcessingException resolveStreamModeError(@Nullable QueryProcessingException error,
+      @Nullable StreamingQuerySession.OpChainFailure fanOutCause) {
+    int cancellation = QueryErrorCode.QUERY_CANCELLATION.getId();
+    if (error == null || error.getErrorCode() != cancellation || fanOutCause == null || fanOutCause.errorCode() <= 0
+        || fanOutCause.errorCode() == cancellation) {
+      return error;
+    }
+    return new QueryProcessingException(fanOutCause.errorCode(), fanOutCause.errorMessage());
+  }
+
+  /// Tries to recover from an exception thrown during legacy (non-streaming) query dispatching.
+  ///
+  /// [QueryException] and [TimeoutException] are handled by returning a [QueryResult] with the error code and empty
+  /// stats, while other exceptions are directly rethrown. Stats are not collected on the legacy cancel path.
+  ///
+  /// **Why `cancelWithStats` was removed:** a previous revision of this method called a synchronous
+  /// `cancelWithStats` RPC on every participating server (fan-out) to collect partial per-stage stats on the
+  /// error path. That approach was reverted for two reasons:
+  ///
+  /// 1. **Cascade risk.** At high QPS, every query failure triggered an extra fan-out RPC to every server that
+  ///       already handled the failed query. Servers under stress would receive a second wave of requests just as they
+  ///       were trying to recover, risking a cascading overload.
+  /// 2. **No consumer.** The call site that used the returned `Map<Integer, StageStats.Closed>` was also
+  ///       reverted as part of the same change, leaving the RPC overhead with no benefit.
+  ///
+  /// Stats on the error path are now available only in stream mode (`SubmitWithStream`), where servers push
+  /// `OpChainComplete` messages independently and the broker collects whatever arrives before the drain
+  /// timeout (see [#tryRecoverWithStream]).
   private QueryResult tryRecover(long requestId, Set<QueryServerInstance> servers, Exception ex)
       throws Exception {
     if (servers.isEmpty()) {
@@ -198,18 +588,52 @@ public class QueryDispatcher {
     } else if (ex instanceof QueryException) {
       errorCode = ((QueryException) ex).getErrorCode();
     } else {
-      // in case of unknown exceptions, the exception will be rethrown, so we don't need stats
       cancel(requestId, servers);
       throw ex;
     }
-    // in case of known exceptions (timeout or query exception), we need can build here the erroneous QueryResult
-    // that include the stats.
-    MultiStageQueryStats stats = cancelWithStats(requestId, servers);
-    if (stats == null) {
+    LOGGER.warn("Query failed with a known exception. Cancelling remaining opchains.");
+    cancel(requestId, servers);
+    QueryProcessingException processingException = new QueryProcessingException(errorCode, ex.getMessage());
+    return new QueryResult(processingException, MultiStageQueryStats.emptyStats(0), 0L);
+  }
+
+  /// Tries to recover from an exception thrown during stream-mode (`SubmitWithStream`) query dispatching.
+  ///
+  /// Fans out cancel over the open streams, waits briefly for any remaining `OpChainComplete` messages (up to
+  /// the query deadline), and builds a [QueryResult] that includes whatever stats arrived before the deadline.
+  /// Stats from before the error are available because servers push `OpChainComplete` even on failure.
+  ///
+  /// Unknown exceptions (not [TimeoutException] or [QueryException]) are re-thrown after cancel fan-out.
+  private QueryResult tryRecoverWithStream(StreamingQuerySession session, Map<Integer, Integer> expectedByStage,
+      long deadlineMs, Exception ex)
+      throws Exception {
+    if (ex instanceof ExecutionException && ex.getCause() instanceof Exception) {
+      ex = (Exception) ex.getCause();
+    }
+    QueryErrorCode errorCode;
+    if (ex instanceof TimeoutException) {
+      errorCode = QueryErrorCode.EXECUTION_TIMEOUT;
+    } else if (ex instanceof QueryException) {
+      errorCode = ((QueryException) ex).getErrorCode();
+    } else {
+      session.fanOutCancel();
       throw ex;
     }
+    LOGGER.warn("Stream-mode query failed with a known exception. Fanning out cancel and waiting for stats.");
+    session.fanOutCancel();
+    // Cap the wait: the query result is already determined, so we collect stats on a best-effort basis only.
+    // Using the full remaining timeout here would regress error-path latency to the query deadline.
+    long statsWaitMs = statsWaitMs(deadlineMs - System.currentTimeMillis(), _statsDrainMs, false);
+    try {
+      session.awaitCompletion(statsWaitMs, TimeUnit.MILLISECONDS);
+    } catch (InterruptedException ie) {
+      // Restore the interrupt flag but continue: mergeSessionStatsIntoResult does not block, so the flag will be
+      // observed by the caller rather than firing an unexpected InterruptedException inside this method.
+      Thread.currentThread().interrupt();
+    }
     QueryProcessingException processingException = new QueryProcessingException(errorCode, ex.getMessage());
-    return new QueryResult(processingException, stats, 0L);
+    QueryResult errorResult = new QueryResult(processingException, MultiStageQueryStats.emptyStats(0), 0L);
+    return mergeSessionStatsIntoResult(errorResult, session, expectedByStage);
   }
 
   public List<PlanNode> explain(RequestContext context, DispatchablePlanFragment fragment, long timeoutMs,
@@ -218,19 +642,17 @@ public class QueryDispatcher {
     long requestId = context.getRequestId();
     List<PlanNode> planNodes = new ArrayList<>();
 
-    Set<DispatchablePlanFragment> plans = Collections.singleton(fragment);
+    Set<DispatchablePlanFragment> plans = Set.of(fragment);
     Set<QueryServerInstance> servers = new HashSet<>();
     try {
       SendRequest<Worker.QueryRequest, List<Worker.ExplainResponse>> requestSender = DispatchClient::explain;
       execute(requestId, plans, timeoutMs, queryOptions, requestSender, servers, (responses, serverInstance) -> {
         for (Worker.ExplainResponse response : responses) {
-          if (response.containsMetadata(CommonConstants.Query.Response.ServerResponseStatus.STATUS_ERROR)) {
+          if (response.containsMetadata(ServerResponseStatus.STATUS_ERROR)) {
             cancel(requestId, servers);
             throw new RuntimeException(
                 String.format("Unable to explain query plan for request: %d on server: %s, ERROR: %s", requestId,
-                    serverInstance,
-                    response.getMetadataOrDefault(CommonConstants.Query.Response.ServerResponseStatus.STATUS_ERROR,
-                        "null")));
+                    serverInstance, response.getMetadataOrDefault(ServerResponseStatus.STATUS_ERROR, "null")));
           }
           for (Worker.StagePlan stagePlan : response.getStagePlanList()) {
             try {
@@ -239,8 +661,8 @@ public class QueryDispatcher {
               planNodes.add(PlanNodeDeserializer.process(planNode));
             } catch (InvalidProtocolBufferException e) {
               cancel(requestId, servers);
-              throw new RuntimeException("Failed to parse explain plan node for request " + requestId + " from server "
-                  + serverInstance, e);
+              throw new RuntimeException(
+                  "Failed to parse explain plan node for request " + requestId + " from server " + serverInstance, e);
             }
           }
         }
@@ -254,47 +676,61 @@ public class QueryDispatcher {
   }
 
   @VisibleForTesting
-  void submit(
-      long requestId, DispatchableSubPlan dispatchableSubPlan, long timeoutMs, Set<QueryServerInstance> serversOut,
-      Map<String, String> queryOptions)
+  void submit(long requestId, DispatchableSubPlan dispatchableSubPlan, long timeoutMs,
+      Set<QueryServerInstance> serversOut, Map<String, String> queryOptions)
       throws Exception {
     SendRequest<Worker.QueryRequest, Worker.QueryResponse> requestSender = DispatchClient::submit;
     Set<DispatchablePlanFragment> plansWithoutRoot = dispatchableSubPlan.getQueryStagesWithoutRoot();
     execute(requestId, plansWithoutRoot, timeoutMs, queryOptions, requestSender, serversOut,
         (response, serverInstance) -> {
-      if (response.containsMetadata(CommonConstants.Query.Response.ServerResponseStatus.STATUS_ERROR)) {
-        cancel(requestId, serversOut);
-        throw new RuntimeException(
-            String.format("Unable to execute query plan for request: %d on server: %s, ERROR: %s", requestId,
-                serverInstance,
-                response.getMetadataOrDefault(CommonConstants.Query.Response.ServerResponseStatus.STATUS_ERROR,
-                    "null")));
-      }
-    });
+          if (response.containsMetadata(ServerResponseStatus.STATUS_ERROR)) {
+            cancel(requestId, serversOut);
+            throw new RuntimeException(
+                String.format("Unable to execute query plan for request: %d on server: %s, ERROR: %s", requestId,
+                    serverInstance, response.getMetadataOrDefault(ServerResponseStatus.STATUS_ERROR, "null")));
+          }
+        });
     if (isQueryCancellationEnabled()) {
       _serversByQuery.put(requestId, serversOut);
     }
   }
 
+  /// Checks the dispatch channel to a server, at its current address in a routing manager.
   public FailureDetector.ServerState checkConnectivityToInstance(ServerInstance serverInstance) {
-    String hostname = serverInstance.getHostname();
-    int port = serverInstance.getQueryServicePort();
-    String hostnamePort = String.format("%s_%d", hostname, port);
+    return checkConnectivity(serverInstance.getInstanceId(),
+        toHostnamePortKey(serverInstance.getHostname(), serverInstance.getQueryServicePort()));
+  }
 
-    DispatchClient client = _dispatchClientMap.get(hostnamePort);
+  /// Checks the dispatch channel to an instance, at the address where a query was last dispatched to it, or where
+  /// [#onServerEnabled] last found it. The failure detector uses this for instances that no routing manager knows, for
+  /// example workers that a custom worker manager picks. Returns [FailureDetector.ServerState#UNKNOWN] if there is no
+  /// dispatch channel to that address, for example because no query was dispatched to the instance.
+  ///
+  /// Use [#checkConnectivityToInstance(ServerInstance)] when the current address of the instance is known. This address
+  /// goes stale when the instance moves to another port, until the next dispatch or [#onServerEnabled] call for it.
+  public FailureDetector.ServerState checkConnectivityToInstance(String instanceId) {
+    String hostnamePortKey = _dispatchAddressByInstanceId.get(instanceId);
+    if (hostnamePortKey == null) {
+      LOGGER.debug("No dispatch address found for instance: {}", instanceId);
+      return FailureDetector.ServerState.UNKNOWN;
+    }
+    return checkConnectivity(instanceId, hostnamePortKey);
+  }
+
+  private FailureDetector.ServerState checkConnectivity(String instanceId, String hostnamePortKey) {
+    DispatchClient client = _dispatchClientMap.get(hostnamePortKey);
     // Could occur if the cluster is only serving single-stage queries
     if (client == null) {
-      LOGGER.debug("No DispatchClient found for server with instanceId: {}", serverInstance.getInstanceId());
+      LOGGER.debug("No DispatchClient found for server with instanceId: {}", instanceId);
       return FailureDetector.ServerState.UNKNOWN;
     }
 
     ConnectivityState connectivityState = client.getChannel().getState(true);
     if (connectivityState == ConnectivityState.READY) {
-      LOGGER.info("Successfully connected to server: {}", serverInstance.getInstanceId());
+      LOGGER.info("Successfully connected to server: {}", instanceId);
       return FailureDetector.ServerState.HEALTHY;
     } else {
-      LOGGER.info("Still can't connect to server: {}, current state: {}", serverInstance.getInstanceId(),
-          connectivityState);
+      LOGGER.info("Still can't connect to server: {}, current state: {}", instanceId, connectivityState);
       return FailureDetector.ServerState.UNHEALTHY;
     }
   }
@@ -303,28 +739,25 @@ public class QueryDispatcher {
     return _serversByQuery != null;
   }
 
-  private <E> void execute(long requestId, Set<DispatchablePlanFragment> stagePlans,
-      long timeoutMs, Map<String, String> queryOptions,
-      SendRequest<Worker.QueryRequest, E> sendRequest, Set<QueryServerInstance> serverInstancesOut,
-      BiConsumer<E, QueryServerInstance> resultConsumer)
+  private <E> void execute(long requestId, Set<DispatchablePlanFragment> stagePlans, long timeoutMs,
+      Map<String, String> queryOptions, SendRequest<Worker.QueryRequest, E> sendRequest,
+      Set<QueryServerInstance> serverInstancesOut, BiConsumer<E, QueryServerInstance> resultConsumer)
       throws ExecutionException, InterruptedException, TimeoutException {
-
     Deadline deadline = Deadline.after(timeoutMs, TimeUnit.MILLISECONDS);
 
-    Map<DispatchablePlanFragment, StageInfo> stageInfos =
-        serializePlanFragments(stagePlans, serverInstancesOut, deadline);
-
+    Map<DispatchablePlanFragment, StageInfo> stageInfos = serializePlanFragments(stagePlans, serverInstancesOut);
     if (serverInstancesOut.isEmpty()) {
-      throw new RuntimeException("No server instances to dispatch query to");
+      return;
     }
 
     Map<String, String> requestMetadata =
-        prepareRequestMetadata(requestId, QueryThreadContext.getCid(), queryOptions, deadline);
+        prepareRequestMetadata(QueryThreadContext.get().getExecutionContext(), queryOptions, deadline);
     ByteString protoRequestMetadata = QueryPlanSerDeUtils.toProtoProperties(requestMetadata);
 
     // Submit the query plan to all servers in parallel
+    boolean enableProtoSegmentList = _enableProtoSegmentList;
     BlockingQueue<AsyncResponse<E>> dispatchCallbacks = dispatch(sendRequest, serverInstancesOut, deadline,
-        serverInstance -> createRequest(serverInstance, stageInfos, protoRequestMetadata));
+        serverInstance -> createRequest(serverInstance, stageInfos, protoRequestMetadata, enableProtoSegmentList));
 
     processResults(requestId, serverInstancesOut.size(), resultConsumer, deadline, dispatchCallbacks);
   }
@@ -340,6 +773,7 @@ public class QueryDispatcher {
         }
       };
       R request = requestBuilder.apply(serverInstance);
+      recordDispatchAddress(serverInstance);
       DispatchClient dispatchClient = getOrCreateDispatchClient(serverInstance);
 
       try {
@@ -347,27 +781,39 @@ public class QueryDispatcher {
       } catch (Throwable t) {
         LOGGER.warn("Caught exception while dispatching query to server: {}", serverInstance, t);
         callbackConsumer.accept(new AsyncResponse<>(serverInstance, null, t));
-        _failureDetector.markServerUnhealthy(serverInstance.getInstanceId());
+        _failureDetector.markServerUnhealthy(serverInstance.getInstanceId(), serverInstance.getHostname());
       }
     }
     return dispatchCallbacks;
   }
 
-  private <E> void processResults(long requestId, int numServers, BiConsumer<E, QueryServerInstance> resultConsumer,
+  @VisibleForTesting
+  <E> void processResults(long requestId, int numServers, BiConsumer<E, QueryServerInstance> resultConsumer,
       Deadline deadline, BlockingQueue<AsyncResponse<E>> dispatchCallbacks)
       throws InterruptedException, TimeoutException {
     int numSuccessCalls = 0;
     // TODO: Cancel all dispatched requests if one of the dispatch errors out or deadline is breached.
     while (!deadline.isExpired() && numSuccessCalls < numServers) {
       AsyncResponse<E> resp =
-          dispatchCallbacks.poll(deadline.timeRemaining(TimeUnit.MILLISECONDS), TimeUnit.MILLISECONDS);
+          dispatchCallbacks.poll(Math.max(1, deadline.timeRemaining(TimeUnit.MILLISECONDS)), TimeUnit.MILLISECONDS);
       if (resp != null) {
         if (resp.getThrowable() != null) {
+          String misroutedTo = ReceiverIdentity.getMisroutedTo(resp.getThrowable());
+          if (misroutedTo != null) {
+            // The server is fine, but the connection of the broker to it leads to another instance. The dispatch
+            // client has already reset the connection, so the next query reaches the server. Do not mark the server
+            // unhealthy.
+            throw new QueryException(QueryErrorCode.SERVER_NOT_RESPONDING, String.format(
+                "Query: %d was sent to server: %s but reached %s, because the connection of the broker to that "
+                    + "server is stale. The broker reset the connection. Retry the query.", requestId,
+                resp.getServerInstance().getInstanceId(), misroutedTo));
+          }
           // If it's a connectivity issue between the broker and the server, mark the server as unhealthy to prevent
           // subsequent query failures
           if (getOrCreateDispatchClient(resp.getServerInstance()).getChannel().getState(false)
               != ConnectivityState.READY) {
-            _failureDetector.markServerUnhealthy(resp.getServerInstance().getInstanceId());
+            _failureDetector.markServerUnhealthy(resp.getServerInstance().getInstanceId(),
+                resp.getServerInstance().getHostname());
           }
           throw new RuntimeException(
               String.format("Error dispatching query: %d to server: %s", requestId, resp.getServerInstance()),
@@ -387,28 +833,46 @@ public class QueryDispatcher {
     }
   }
 
-  Map<String, String> initializeTimeSeriesMetadataMap(TimeSeriesDispatchablePlan dispatchablePlan, long deadlineMs,
-      RequestContext requestContext, String instanceId) {
-    Map<String, String> result = new HashMap<>();
-    TimeBuckets timeBuckets = dispatchablePlan.getTimeBuckets();
-    result.put(WorkerRequestMetadataKeys.LANGUAGE, dispatchablePlan.getLanguage());
-    result.put(WorkerRequestMetadataKeys.START_TIME_SECONDS, Long.toString(timeBuckets.getTimeBuckets()[0]));
-    result.put(WorkerRequestMetadataKeys.WINDOW_SECONDS, Long.toString(timeBuckets.getBucketSize().getSeconds()));
-    result.put(WorkerRequestMetadataKeys.NUM_ELEMENTS, Long.toString(timeBuckets.getTimeBuckets().length));
-    result.put(WorkerRequestMetadataKeys.DEADLINE_MS, Long.toString(deadlineMs));
-    Map<String, List<String>> leafIdToSegments = dispatchablePlan.getLeafIdToSegmentsByInstanceId().get(instanceId);
-    for (Map.Entry<String, List<String>> entry : leafIdToSegments.entrySet()) {
-      result.put(WorkerRequestMetadataKeys.encodeSegmentListKey(entry.getKey()), String.join(",", entry.getValue()));
+  /// Applies the proto segment list encoding set in cluster config, which takes effect on the next query. Anything
+  /// other than `true` — the key cleared, or a value that is not a boolean — reads as disabled, which is the legacy
+  /// encoding every server understands.
+  @Override
+  public void onChange(Set<String> changedConfigs, Map<String, String> clusterConfigs) {
+    if (!changedConfigs.contains(ENABLE_PROTO_SEGMENT_LIST_KEY)) {
+      return;
     }
-    result.put(CommonConstants.Query.Request.MetadataKeys.REQUEST_ID, Long.toString(requestContext.getRequestId()));
-    result.put(CommonConstants.Query.Request.MetadataKeys.BROKER_ID, requestContext.getBrokerId());
-    return result;
+    String value = clusterConfigs.get(ENABLE_PROTO_SEGMENT_LIST_KEY);
+    boolean enableProtoSegmentList = value != null && Boolean.parseBoolean(value.trim());
+    if (enableProtoSegmentList == _enableProtoSegmentList) {
+      return;
+    }
+    _enableProtoSegmentList = enableProtoSegmentList;
+    LOGGER.info("Updated {} from: {} to: {}", ENABLE_PROTO_SEGMENT_LIST_KEY, !enableProtoSegmentList,
+        enableProtoSegmentList);
+    if (enableProtoSegmentList) {
+      LOGGER.warn("The proto segment list encoding is now enabled. Every server this broker dispatches to, including "
+          + "the servers of remote clusters when multi-cluster routing is used, must already run a version that "
+          + "understands it; leaf stages routed to an older server will fail. Set it back to false to revert.");
+    }
   }
 
+  @VisibleForTesting
+  public boolean isEnableProtoSegmentList() {
+    return _enableProtoSegmentList;
+  }
+
+  @VisibleForTesting
+  public int getDispatchMaxInboundMessageSizeBytes() {
+    return _dispatchMaxInboundMessageSizeBytes;
+  }
+
+  /// Builds the request for one server: the plans of the stages it takes part in, with only its own workers'
+  /// metadata. The leaf-stage segment lists are encoded here, once per worker, rather than at plan time.
   private static Worker.QueryRequest createRequest(QueryServerInstance serverInstance,
-      Map<DispatchablePlanFragment, StageInfo> stageInfos, ByteString protoRequestMetadata) {
+      Map<DispatchablePlanFragment, StageInfo> stageInfos, ByteString protoRequestMetadata,
+      boolean enableProtoSegmentList) {
     Worker.QueryRequest.Builder requestBuilder = Worker.QueryRequest.newBuilder();
-    requestBuilder.setVersion(CommonConstants.MultiStageQueryRunner.PlanVersions.V1);
+    requestBuilder.setVersion(PlanVersions.V1);
 
     for (Map.Entry<DispatchablePlanFragment, StageInfo> entry : stageInfos.entrySet()) {
       DispatchablePlanFragment stagePlan = entry.getKey();
@@ -420,18 +884,16 @@ public class QueryDispatcher {
           workerMetadataList.add(stageWorkerMetadataList.get(workerId));
         }
         List<Worker.WorkerMetadata> protoWorkerMetadataList =
-            QueryPlanSerDeUtils.toProtoWorkerMetadataList(workerMetadataList);
+            QueryPlanSerDeUtils.toProtoWorkerMetadataList(workerMetadataList, enableProtoSegmentList);
         StageInfo stageInfo = entry.getValue();
 
         Worker.StagePlan requestStagePlan = Worker.StagePlan.newBuilder()
             .setRootNode(stageInfo._rootNode)
-            .setStageMetadata(
-                Worker.StageMetadata.newBuilder()
-                    .setStageId(stagePlan.getPlanFragment().getFragmentId())
-                    .addAllWorkerMetadata(protoWorkerMetadataList)
-                    .setCustomProperty(stageInfo._customProperty)
-                    .build()
-            )
+            .setStageMetadata(Worker.StageMetadata.newBuilder()
+                .setStageId(stagePlan.getPlanFragment().getFragmentId())
+                .addAllWorkerMetadata(protoWorkerMetadataList)
+                .setCustomProperty(stageInfo._customProperty)
+                .build())
             .build();
         requestBuilder.addStagePlan(requestStagePlan);
       }
@@ -440,20 +902,19 @@ public class QueryDispatcher {
     return requestBuilder.build();
   }
 
-  private static Map<String, String> prepareRequestMetadata(long requestId, String cid,
+  private static Map<String, String> prepareRequestMetadata(QueryExecutionContext executionContext,
       Map<String, String> queryOptions, Deadline deadline) {
-    Map<String, String> requestMetadata = new HashMap<>();
-    requestMetadata.put(CommonConstants.Query.Request.MetadataKeys.REQUEST_ID, Long.toString(requestId));
-    requestMetadata.put(CommonConstants.Query.Request.MetadataKeys.CORRELATION_ID, cid);
-    requestMetadata.put(CommonConstants.Broker.Request.QueryOptionKey.TIMEOUT_MS,
-        Long.toString(deadline.timeRemaining(TimeUnit.MILLISECONDS)));
-    requestMetadata.putAll(queryOptions);
+    Map<String, String> requestMetadata = new HashMap<>(queryOptions);
+    requestMetadata.put(MetadataKeys.REQUEST_ID, Long.toString(executionContext.getRequestId()));
+    requestMetadata.put(MetadataKeys.CORRELATION_ID, executionContext.getCid());
+    requestMetadata.put(QueryOptionKey.TIMEOUT_MS, Long.toString(deadline.timeRemaining(TimeUnit.MILLISECONDS)));
+    requestMetadata.put(QueryOptionKey.EXTRA_PASSIVE_TIMEOUT_MS,
+        Long.toString(executionContext.getPassiveDeadlineMs() - executionContext.getActiveDeadlineMs()));
     return requestMetadata;
   }
 
-  private Map<DispatchablePlanFragment, StageInfo> serializePlanFragments(
-      Set<DispatchablePlanFragment> stagePlans,
-      Set<QueryServerInstance> serverInstances, Deadline deadline)
+  private Map<DispatchablePlanFragment, StageInfo> serializePlanFragments(Set<DispatchablePlanFragment> stagePlans,
+      Set<QueryServerInstance> serverInstances)
       throws InterruptedException, ExecutionException {
     List<CompletableFuture<Pair<DispatchablePlanFragment, StageInfo>>> stageInfoFutures =
         new ArrayList<>(stagePlans.size());
@@ -496,20 +957,26 @@ public class QueryDispatcher {
 
   public boolean cancel(long requestId) {
     if (isQueryCancellationEnabled()) {
+      // Mark a stream-mode query before its opchains see this cancel, so that a failure the cancel causes does not
+      // replace the cancellation in the response (see #resolveStreamModeError)
+      StreamingQuerySession session = _streamSessionsByQuery.remove(requestId);
+      if (session != null) {
+        session.markCancelStarted();
+      }
       return cancel(requestId, _serversByQuery.remove(requestId));
     } else {
       return false;
     }
   }
 
-  ///  Cancels a request without waiting for the stats in the response.
+  /// Cancels a request without waiting for the stats in the response.
   private boolean cancel(long requestId, @Nullable Set<QueryServerInstance> servers) {
     if (servers == null) {
       return false;
     }
     for (QueryServerInstance queryServerInstance : servers) {
       try {
-        getOrCreateDispatchClient(queryServerInstance).cancelAsync(requestId);
+        getOrCreateDispatchClient(queryServerInstance).cancelAsync(requestId, queryServerInstance);
       } catch (Throwable t) {
         LOGGER.warn("Caught exception while cancelling query: {} on server: {}", requestId, queryServerInstance, t);
       }
@@ -520,80 +987,93 @@ public class QueryDispatcher {
     return true;
   }
 
+  @VisibleForTesting
+  DispatchClient getOrCreateDispatchClient(QueryServerInstance queryServerInstance) {
+    String hostname = queryServerInstance.getHostname();
+    int port = queryServerInstance.getQueryServicePort();
+    return _dispatchClientMap.computeIfAbsent(toHostnamePortKey(hostname, port),
+        k -> new DispatchClient(hostname, port, _tlsConfig, _clientGrpcSslContext, _keepAliveConfig,
+            _dispatchMaxInboundMessageSizeBytes));
+  }
+
+  /// Records the address of an instance that a query is dispatched to, as its last known address, see
+  /// [#checkConnectivityToInstance(String)]. Only dispatches record it: a cancel can still go to an address that the
+  /// instance has left.
+  @VisibleForTesting
+  void recordDispatchAddress(QueryServerInstance queryServerInstance) {
+    String instanceId = queryServerInstance.getInstanceId();
+    String hostnamePortKey =
+        toHostnamePortKey(queryServerInstance.getHostname(), queryServerInstance.getQueryServicePort());
+    // Read first, so that a dispatch to an instance that did not move does not write the map
+    if (!hostnamePortKey.equals(_dispatchAddressByInstanceId.get(instanceId))) {
+      _dispatchAddressByInstanceId.put(instanceId, hostnamePortKey);
+    }
+  }
+
+  /// Called when a server becomes routable, which it does when it starts and when it is enabled again after it was
+  /// disabled or excluded. The server may have restarted at a new address, so:
+  ///
+  /// - the channel to its address resolves the hostname again before the next request, and connects without
+  ///   reconnect backoff. A channel resolves only when a connection fails or is lost, and the last time was likely
+  ///   when the server went away, while DNS could still have the old IP address. Reconnecting to that address could
+  ///   reach another server that took it over.
+  /// - the channel to its previous address, if the server moved to another port, is shut down, since nothing uses it
+  ///   again.
+  public void onServerEnabled(ServerInstance serverInstance) {
+    String hostnamePortKey = toHostnamePortKey(serverInstance.getHostname(), serverInstance.getQueryServicePort());
+    String previousKey = _dispatchAddressByInstanceId.put(serverInstance.getInstanceId(), hostnamePortKey);
+    if (previousKey != null && !previousKey.equals(hostnamePortKey)
+        && !_dispatchAddressByInstanceId.containsValue(previousKey)) {
+      DispatchClient previousClient = _dispatchClientMap.remove(previousKey);
+      if (previousClient != null) {
+        LOGGER.info("Server: {} moved from {} to {}, shutting down the dispatch channel to the old address",
+            serverInstance.getInstanceId(), previousKey, hostnamePortKey);
+        previousClient.getChannel().shutdown();
+      }
+    }
+    DispatchClient dispatchClient = _dispatchClientMap.get(hostnamePortKey);
+    if (dispatchClient != null) {
+      LOGGER.info("Server: {} is enabled, refreshing the dispatch channel to it", serverInstance.getInstanceId());
+      dispatchClient.refreshChannel();
+    }
+  }
+
+  private static String toHostnamePortKey(String hostname, int port) {
+    return String.format("%s_%d", hostname, port);
+  }
 
   @Nullable
-  private MultiStageQueryStats cancelWithStats(long requestId, @Nullable Set<QueryServerInstance> servers) {
-    if (servers == null) {
+  private static SslContext initClientSslContext(@Nullable TlsConfig tlsConfig) {
+    if (tlsConfig == null) {
       return null;
     }
-
-    Deadline deadline = Deadline.after(_cancelTimeout.toMillis(), TimeUnit.MILLISECONDS);
-    SendRequest<Long, Worker.CancelResponse> sendRequest = DispatchClient::cancel;
-    BlockingQueue<AsyncResponse<Worker.CancelResponse>> dispatchCallbacks = dispatch(sendRequest, servers, deadline,
-        serverInstance -> requestId);
-
-    MultiStageQueryStats stats = MultiStageQueryStats.emptyStats(0);
-    StatMap<BaseMailboxReceiveOperator.StatKey> rootStats = new StatMap<>(BaseMailboxReceiveOperator.StatKey.class);
-    stats.getCurrentStats().addLastOperator(MultiStageOperator.Type.MAILBOX_RECEIVE, rootStats);
-    try {
-      processResults(requestId, servers.size(), (response, server) -> {
-        Map<Integer, ByteString> statsByStage = response.getStatsByStageMap();
-        for (Map.Entry<Integer, ByteString> entry : statsByStage.entrySet()) {
-          try (InputStream is = entry.getValue().newInput();
-              DataInputStream dis = new DataInputStream(is)) {
-            MultiStageQueryStats.StageStats.Closed closed = MultiStageQueryStats.StageStats.Closed.deserialize(dis);
-            stats.mergeUpstream(entry.getKey(), closed);
-          } catch (Exception e) {
-            LOGGER.debug("Caught exception while deserializing stats on server: {}", server, e);
-          }
-        }
-      }, deadline, dispatchCallbacks);
-      return stats;
-    } catch (InterruptedException e) {
-      throw QueryErrorCode.INTERNAL.asException("Interrupted while waiting for cancel response", e);
-    } catch (TimeoutException e) {
-      LOGGER.debug("Timed out waiting for cancel response", e);
-      return stats;
+    BrokerContext brokerContext = BrokerContext.getInstance();
+    SslContext sslContext = brokerContext.getClientGrpcSslContext();
+    if (sslContext != null) {
+      return sslContext;
     }
+    SslContext built = ServerGrpcQueryClient.buildSslContext(tlsConfig);
+    brokerContext.setClientGrpcSslContext(built);
+    return built;
   }
-
-  private DispatchClient getOrCreateDispatchClient(QueryServerInstance queryServerInstance) {
-    String hostname = queryServerInstance.getHostname();
-    int port = queryServerInstance.getQueryServicePort();
-    String hostnamePort = String.format("%s_%d", hostname, port);
-    return _dispatchClientMap.computeIfAbsent(hostnamePort, k -> new DispatchClient(hostname, port, _tlsConfig));
-  }
-
-  private TimeSeriesDispatchClient getOrCreateTimeSeriesDispatchClient(
-      TimeSeriesQueryServerInstance queryServerInstance) {
-    String hostname = queryServerInstance.getHostname();
-    int port = queryServerInstance.getQueryServicePort();
-    String key = String.format("%s_%d", hostname, port);
-    return _timeSeriesDispatchClientMap.computeIfAbsent(key, k -> new TimeSeriesDispatchClient(hostname, port));
-  }
-
-  // There is no reduction happening here, results are simply concatenated.
+  /// Concatenates the results of the sub-plan and returns a [QueryResult] with the concatenated result.
+  /// [QueryThreadContext] must already be set up before calling this method.
   @VisibleForTesting
-  public static QueryResult runReducer(long requestId,
-      DispatchableSubPlan subPlan,
-      long timeoutMs,
-      Map<String, String> queryOptions,
+  public static QueryResult runReducer(DispatchableSubPlan subPlan, Map<String, String> queryOptions,
       MailboxService mailboxService) {
     long startTimeMs = System.currentTimeMillis();
-    long deadlineMs = startTimeMs + timeoutMs;
     // NOTE: Reduce stage is always stage 0
     DispatchablePlanFragment stagePlan = subPlan.getQueryStageMap().get(0);
     PlanFragment planFragment = stagePlan.getPlanFragment();
     PlanNode rootNode = planFragment.getFragmentRoot();
     List<WorkerMetadata> workerMetadata = stagePlan.getWorkerMetadataList();
-    Preconditions.checkState(workerMetadata.size() == 1,
-        "Expecting single worker for reduce stage, got: %s", workerMetadata.size());
+    Preconditions.checkState(workerMetadata.size() == 1, "Expecting single worker for reduce stage, got: %s",
+        workerMetadata.size());
 
     StageMetadata stageMetadata = new StageMetadata(0, workerMetadata, stagePlan.getCustomProperties());
-    ThreadExecutionContext parentContext = Tracing.getThreadAccountant().getThreadExecutionContext();
-    OpChainExecutionContext executionContext =
-        new OpChainExecutionContext(mailboxService, requestId, deadlineMs, queryOptions, stageMetadata,
-            workerMetadata.get(0), null, parentContext, true);
+    OpChainExecutionContext opChainExecutionContext =
+        OpChainExecutionContext.fromQueryContext(mailboxService, queryOptions, stageMetadata, workerMetadata.get(0),
+            null, true, true);
 
     PairList<Integer, String> resultFields = subPlan.getQueryResultFields();
     DataSchema sourceSchema = rootNode.getDataSchema();
@@ -610,26 +1090,16 @@ public class QueryDispatcher {
     ArrayList<Object[]> resultRows = new ArrayList<>();
     MseBlock block;
     MultiStageQueryStats queryStats;
-    try (OpChain opChain = PlanNodeToOpChain.convert(rootNode, executionContext, (a, b) -> { })) {
+    try (OpChain opChain = OpChainConverterDispatcher.convert(rootNode, opChainExecutionContext, (a, b) -> {
+    })) {
       MultiStageOperator rootOperator = opChain.getRoot();
       block = rootOperator.nextBlock();
       while (block.isData()) {
-        DataBlock dataBlock = ((MseBlock.Data) block).asSerialized().getDataBlock();
-        int numRows = dataBlock.getNumberOfRows();
-        if (numRows > 0) {
-          resultRows.ensureCapacity(resultRows.size() + numRows);
-          List<Object[]> rawRows = DataBlockExtractUtils.extractRows(dataBlock);
-          for (Object[] rawRow : rawRows) {
-            Object[] row = new Object[numColumns];
-            for (int i = 0; i < numColumns; i++) {
-              Object rawValue = rawRow[resultFields.get(i).getKey()];
-              if (rawValue != null) {
-                ColumnDataType dataType = columnTypes[i];
-                row[i] = dataType.format(dataType.toExternal(rawValue));
-              }
-            }
-            resultRows.add(row);
-          }
+        MseBlock.Data dataBlock = (MseBlock.Data) block;
+        if (dataBlock.isSerialized()) {
+          reduceSerialized(dataBlock.asSerialized(), resultRows, numColumns, resultFields, columnTypes);
+        } else {
+          reduceRowHeap(dataBlock.asRowHeap(), resultRows, numColumns, resultFields, columnTypes);
         }
         block = rootOperator.nextBlock();
       }
@@ -644,22 +1114,21 @@ public class QueryDispatcher {
       Map.Entry<QueryErrorCode, String> error;
       String from;
       if (errorBlock.getStageId() >= 0) {
-        from = "from stage " + errorBlock.getStageId();
+        from = " from stage " + errorBlock.getStageId();
         if (errorBlock.getServerId() != null) {
-          from += " on server " + errorBlock.getServerId();
+          from += " on " + errorBlock.getServerId();
         }
       } else {
-        from = "from servers";
+        from = "";
       }
       if (queryExceptions.size() == 1) {
         error = queryExceptions.entrySet().iterator().next();
-        errorMessage = "Received 1 error " + from + ": " + error.getValue();
+        errorMessage = "Received 1 error" + from + ": " + error.getValue();
       } else {
-        error = queryExceptions.entrySet().stream()
-            .max(QueryDispatcher::compareErrors)
-            .orElseThrow();
-        errorMessage = "Received " + queryExceptions.size() + " errors " + from + ". "
-                + "The one with highest priority is: " + error.getValue();
+        error = queryExceptions.entrySet().stream().max(QueryDispatcher::compareErrors).orElseThrow();
+        errorMessage =
+            "Received " + queryExceptions.size() + " errors" + from + ". " + "The one with highest priority is: "
+                + error.getValue();
       }
       QueryProcessingException processingEx = new QueryProcessingException(error.getKey().getId(), errorMessage);
       return new QueryResult(processingEx, queryStats, System.currentTimeMillis() - startTimeMs);
@@ -667,6 +1136,39 @@ public class QueryDispatcher {
     assert block.isSuccess();
     return new QueryResult(new ResultTable(resultSchema, resultRows), queryStats,
         System.currentTimeMillis() - startTimeMs);
+  }
+
+  private static void reduceSerialized(SerializedDataBlock block, ArrayList<Object[]> resultRows, int numColumns,
+      PairList<Integer, String> resultFields, ColumnDataType[] columnTypes) {
+    DataBlock dataBlock = block.getDataBlock();
+    if (dataBlock.getNumberOfRows() > 0) {
+      List<Object[]> rawRows = DataBlockExtractUtils.extractRows(dataBlock);
+      toExternalList(resultRows, numColumns, resultFields, columnTypes, rawRows);
+    }
+  }
+
+  private static void reduceRowHeap(RowHeapDataBlock block, ArrayList<Object[]> resultRows, int numColumns,
+      PairList<Integer, String> resultFields, ColumnDataType[] columnTypes) {
+    List<Object[]> rows = block.getRows();
+    if (!rows.isEmpty()) {
+      toExternalList(resultRows, numColumns, resultFields, columnTypes, rows);
+    }
+  }
+
+  private static void toExternalList(ArrayList<Object[]> resultRows, int numColumns,
+      PairList<Integer, String> resultFields, ColumnDataType[] columnTypes, List<Object[]> rows) {
+    resultRows.ensureCapacity(resultRows.size() + rows.size());
+    for (Object[] rawRow : rows) {
+      Object[] row = new Object[numColumns];
+      for (int i = 0; i < numColumns; i++) {
+        Object rawValue = rawRow[resultFields.get(i).getKey()];
+        if (rawValue != null) {
+          ColumnDataType dataType = columnTypes[i];
+          row[i] = dataType.format(dataType.toExternal(rawValue));
+        }
+      }
+      resultRows.add(row);
+    }
   }
 
   // TODO: Improve the way the errors are compared
@@ -691,58 +1193,6 @@ public class QueryDispatcher {
     _executorService.shutdown();
   }
 
-  public PinotBrokerTimeSeriesResponse submitAndGet(RequestContext context, TimeSeriesDispatchablePlan plan,
-      long timeoutMs, Map<String, String> queryOptions) {
-    long requestId = context.getRequestId();
-    try {
-      TimeSeriesBlock result = submitAndGet(requestId, plan, timeoutMs, queryOptions, context);
-      return PinotBrokerTimeSeriesResponse.fromTimeSeriesBlock(result);
-    } catch (Throwable t) {
-      return PinotBrokerTimeSeriesResponse.newErrorResponse(t.getClass().getSimpleName(), t.getMessage());
-    }
-  }
-
-  TimeSeriesBlock submitAndGet(long requestId, TimeSeriesDispatchablePlan plan, long timeoutMs,
-      Map<String, String> queryOptions, RequestContext requestContext)
-      throws Exception {
-    long deadlineMs = System.currentTimeMillis() + timeoutMs;
-    BaseTimeSeriesPlanNode brokerFragment = plan.getBrokerFragment();
-    // Get consumers for leafs
-    Map<String, BlockingQueue<Object>> receiversByPlanId = new HashMap<>();
-    populateConsumers(brokerFragment, receiversByPlanId);
-    // Compile brokerFragment to get operators
-    TimeSeriesExecutionContext brokerExecutionContext = new TimeSeriesExecutionContext(plan.getLanguage(),
-        plan.getTimeBuckets(), deadlineMs, Collections.emptyMap(), Collections.emptyMap(), receiversByPlanId);
-    BaseTimeSeriesOperator brokerOperator = _timeSeriesBrokerPlanVisitor.compile(brokerFragment,
-        brokerExecutionContext, plan.getNumInputServersForExchangePlanNode());
-    // Create dispatch observer for each query server
-    for (TimeSeriesQueryServerInstance serverInstance : plan.getQueryServerInstances()) {
-      String serverId = serverInstance.getInstanceId();
-      Deadline deadline = Deadline.after(deadlineMs - System.currentTimeMillis(), TimeUnit.MILLISECONDS);
-      Preconditions.checkState(!deadline.isExpired(), "Deadline expired before query could be sent to servers");
-      // Send server fragment to every server
-      Worker.TimeSeriesQueryRequest request = Worker.TimeSeriesQueryRequest.newBuilder()
-          .addAllDispatchPlan(plan.getSerializedServerFragments())
-          .putAllMetadata(initializeTimeSeriesMetadataMap(plan, deadlineMs, requestContext, serverId))
-          .putMetadata(CommonConstants.Query.Request.MetadataKeys.REQUEST_ID, Long.toString(requestId))
-          .build();
-      TimeSeriesDispatchObserver
-          dispatchObserver = new TimeSeriesDispatchObserver(receiversByPlanId);
-      getOrCreateTimeSeriesDispatchClient(serverInstance).submit(request, deadline, dispatchObserver);
-    }
-    // Execute broker fragment
-    return brokerOperator.nextBlock();
-  }
-
-  private void populateConsumers(BaseTimeSeriesPlanNode planNode, Map<String, BlockingQueue<Object>> receiverMap) {
-    if (planNode instanceof TimeSeriesExchangeNode) {
-      receiverMap.put(planNode.getId(), new ArrayBlockingQueue<>(TimeSeriesDispatchObserver.MAX_QUEUE_CAPACITY));
-    }
-    for (BaseTimeSeriesPlanNode childNode : planNode.getInputs()) {
-      populateConsumers(childNode, receiverMap);
-    }
-  }
-
   public static class QueryResult {
     @Nullable
     private final ResultTable _resultTable;
@@ -750,10 +1200,18 @@ public class QueryDispatcher {
     private final QueryProcessingException _processingException;
     private final List<MultiStageQueryStats.StageStats.Closed> _queryStats;
     private final long _brokerReduceTimeMs;
+    /// Non-null only in stream-mode queries. Indexed by stage id; entries may be null for stages with no coverage data
+    /// (e.g. stage 0 which runs broker-local and is not tracked by the session).
+    @Nullable
+    private final List<StageCoverage> _stageCoverage;
+    /// Non-null only in stream-mode queries: the explicit per-stage stats trees decoded from the
+    /// `SubmitWithStream` reports, keyed by stage id. Carries the exact tree shape (including plugin-defined
+    /// operator types), which the flat [#_queryStats] list cannot represent. Stage 0 (broker-local) and stages
+    /// that never reported are absent.
+    @Nullable
+    private final Map<Integer, StageStatsTreeNode> _stageStatsTrees;
 
-    /**
-     * Creates a successful query result.
-     */
+    /// Creates a successful query result.
     public QueryResult(ResultTable resultTable, MultiStageQueryStats queryStats, long brokerReduceTimeMs) {
       _resultTable = resultTable;
       Preconditions.checkArgument(queryStats.getCurrentStageId() == 0, "Expecting query stats for stage 0, got: %s",
@@ -766,13 +1224,13 @@ public class QueryDispatcher {
       }
       _brokerReduceTimeMs = brokerReduceTimeMs;
       _processingException = null;
+      _stageCoverage = null;
+      _stageStatsTrees = null;
     }
 
-    /**
-     * Creates a failed query result.
-     * @param processingException the exception that occurred during query processing
-     * @param queryStats the query stats, which may be empty
-     */
+    /// Creates a failed query result.
+    /// @param processingException the exception that occurred during query processing
+    /// @param queryStats the query stats, which may be empty
     public QueryResult(QueryProcessingException processingException, MultiStageQueryStats queryStats,
         long brokerReduceTimeMs) {
       _processingException = processingException;
@@ -786,6 +1244,22 @@ public class QueryDispatcher {
       for (int i = 1; i < numStages; i++) {
         _queryStats.add(queryStats.getUpstreamStageStats(i));
       }
+      _stageCoverage = null;
+      _stageStatsTrees = null;
+    }
+
+    /// Creates a query result from a pre-built per-stage stats list. Used by the `SubmitWithStream` path so
+    /// the caller can merge the broker's local stage-0 stats with the session accumulator's stages 1..N before
+    /// constructing the result.
+    public QueryResult(@Nullable ResultTable resultTable, @Nullable QueryProcessingException processingException,
+        List<MultiStageQueryStats.StageStats.Closed> queryStats, long brokerReduceTimeMs,
+        @Nullable List<StageCoverage> stageCoverage, @Nullable Map<Integer, StageStatsTreeNode> stageStatsTrees) {
+      _resultTable = resultTable;
+      _processingException = processingException;
+      _queryStats = queryStats;
+      _brokerReduceTimeMs = brokerReduceTimeMs;
+      _stageCoverage = stageCoverage;
+      _stageStatsTrees = stageStatsTrees;
     }
 
     @Nullable
@@ -805,10 +1279,53 @@ public class QueryDispatcher {
     public long getBrokerReduceTimeMs() {
       return _brokerReduceTimeMs;
     }
+
+    /// Returns per-stage coverage data from the stream-mode session, or `null` when the query ran in legacy mode.
+    /// The list is indexed by stage id; entries may be `null` for stages with no coverage info (e.g. stage 0).
+    @Nullable
+    public List<StageCoverage> getStageCoverage() {
+      return _stageCoverage;
+    }
+
+    /// Returns the explicit per-stage stats trees decoded from stream-mode reports, keyed by stage id, or `null`
+    /// when the query ran in legacy mode. Stages that never reported are absent from the map.
+    @Nullable
+    public Map<Integer, StageStatsTreeNode> getStageStatsTrees() {
+      return _stageStatsTrees;
+    }
+
+    /// Per-stage stats coverage for a stream-mode query. Captures how many opchain reports the broker received vs.
+    /// expected, and how many it couldn't merge (version-skew or shape mismatch).
+    public static final class StageCoverage {
+      private final int _responded;
+      private final int _mergeFailed;
+      private final int _missing;
+
+      public StageCoverage(int responded, int mergeFailed, int missing) {
+        _responded = responded;
+        _mergeFailed = mergeFailed;
+        _missing = missing;
+      }
+
+      /// Opchains that reported and whose stats were merged successfully.
+      public int getResponded() {
+        return _responded;
+      }
+
+      /// Opchains that reported but whose stats the broker could not merge (shape mismatch / decode error).
+      public int getMergeFailed() {
+        return _mergeFailed;
+      }
+
+      /// Opchains that were expected but never reported (timed out or stream error before reporting).
+      public int getMissing() {
+        return _missing;
+      }
+    }
   }
 
   private interface SendRequest<R, E> {
-    void send(DispatchClient dispatchClient, R request, QueryServerInstance serverInstance,
-        Deadline deadline, Consumer<AsyncResponse<E>> callbackConsumer);
+    void send(DispatchClient dispatchClient, R request, QueryServerInstance serverInstance, Deadline deadline,
+        Consumer<AsyncResponse<E>> callbackConsumer);
   }
 }

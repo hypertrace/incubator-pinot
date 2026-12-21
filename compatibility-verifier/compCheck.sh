@@ -43,7 +43,11 @@ RM="/bin/rm"
 logCount=1
 #Declare the number of mandatory args
 cmdName=`basename $0`
-source `dirname $0`/utils.inc
+source "$(dirname "${BASH_SOURCE[0]}")/utils.inc"
+source "$(dirname "${BASH_SOURCE[0]}")/server-readiness.inc"
+source "$(dirname "${BASH_SOURCE[0]}")/server-startup.inc"
+# Resolve this before changing directory to a distribution's bin directory.
+COMPAT_SERVER_LOG4J_CONFIG="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/server-log4j2.xml"
 
 function cleanupControllerDirs() {
   local dirName=$(grep -F controller.data.dir "${CONTROLLER_CONF}" | awk '{print $3}')
@@ -110,8 +114,8 @@ function waitForKafkaReady() {
   status=1
   while [ $status -ne 0 ]; do
     sleep 1
-    echo "Checking port 19092 for kafka ready"
-    echo x | nc localhost 19092 1>/dev/null 2>&1
+    echo "Checking port ${KAFKA_PORT} for kafka ready"
+    echo x | nc localhost ${KAFKA_PORT} 1>/dev/null 2>&1
     status=$?
   done
 }
@@ -126,33 +130,45 @@ function waitForBrokerReady() {
   done
 }
 
-function waitForServerReady() {
-  local status=1
-  while [ $status -ne 0 ]; do
-    sleep 1
-    echo "Checking port ${SERVER_ADMIN_PORT} for server ready"
-    curl localhost:${SERVER_ADMIN_PORT}/health 1>/dev/null 2>&1
-    status=$?
+# Collect diagnostics from every server we started before applying the suite's cleanup policy.
+function abortCompatibilityCheck() {
+  echo "$1"
+  local serviceName pid serverLogDir port
+  for serviceName in server server2; do
+    pid=$(cat "${PID_DIR}/${serviceName}.pid" 2>/dev/null) || continue
+    serverLogDir=$(cat "${PID_DIR}/${serviceName}.logdir" 2>/dev/null) || continue
+    port=$SERVER_ADMIN_PORT
+    if [ "$serviceName" = "server2" ]; then
+      port=$SERVER_2_ADMIN_PORT
+    fi
+    collectServerDiagnostics "$serviceName" "$pid" "$port" "$serverLogDir"
   done
+  if [ "$keepClusterOnFailure" = "false" ]; then
+    stopServices
+  fi
+  exit 1
 }
 
-function waitForServer2Ready() {
-  local status=1
-  while [ $status -ne 0 ]; do
-    sleep 1
-    echo "Checking port ${SERVER_2_ADMIN_PORT} for server ready"
-    curl localhost:${SERVER_2_ADMIN_PORT}/health 1>/dev/null 2>&1
-    status=$?
-  done
+# Readiness is mandatory at each startup/upgrade/rollback boundary; failure aborts the suite.
+function requireServerReady() {
+  local serviceName=$1
+  local port=$2
+  local pid serverLogDir
+  if ! pid=$(cat "${PID_DIR}/${serviceName}.pid") \
+      || ! serverLogDir=$(cat "${PID_DIR}/${serviceName}.logdir") \
+      || ! waitForServerReadiness "$serviceName" "$pid" "$port" "$serverLogDir" \
+          "${SERVER_READY_TIMEOUT_SECONDS:-600}"; then
+    abortCompatibilityCheck "$serviceName readiness check failed"
+  fi
 }
 
 function waitForClusterReady() {
   waitForBrokerReady
-  waitForServerReady
+  requireServerReady server "$SERVER_ADMIN_PORT"
 
   # Check second server if configured
   if [ -f "${SERVER_CONF_2}" ]; then
-      waitForServer2Ready
+      requireServerReady server2 "$SERVER_2_ADMIN_PORT"
   fi
 
   waitForKafkaReady
@@ -163,6 +179,31 @@ function setConfigFileArg() {
   if [[ -f $1 ]]; then
     echo "-configFileName ${1}"
   fi
+}
+
+# Each start records its PID and log directory for readiness, diagnostics, and cleanup.
+function startServerWithLogs() {
+  local serviceName=$1
+  local launcher=$2
+  local configFile=$3
+  local serverLogDir="${LOG_DIR}/${serviceName}.${logCount}"
+  mkdir -p "$serverLogDir" || abortCompatibilityCheck "Cannot create log directory $serverLogDir"
+  echo "$serverLogDir" > "${PID_DIR}/${serviceName}.logdir" \
+      || abortCompatibilityCheck "Cannot record log directory for $serviceName"
+  (
+    # Flush server and Helix logs before stopService kills the JVM. Use an environment variable
+    # so configuration paths with spaces work without changing the launcher's JAVA_OPTS.
+    export LOG4J_CONFIGURATION_FILE="$COMPAT_SERVER_LOG4J_CONFIG"
+    export LOG_ROOT="$serverLogDir"
+    export PINOT_COMPONENT="$serviceName"
+    export CLASSPATH_PREFIX="${COMPAT_SERVER_STARTUP_CLASSES}${CLASSPATH_PREFIX:+:$CLASSPATH_PREFIX}"
+    if [ -f "$configFile" ]; then
+      exec "$launcher" StartServer -configFileName "$configFile"
+    else
+      exec "$launcher" StartServer
+    fi
+  ) > "${LOG_DIR}/${serviceName}.${logCount}.log" 2>&1 &
+  echo $! > "${PID_DIR}/${serviceName}.pid"
 }
 
 # Given a component and directory, start that version of the specific component
@@ -189,15 +230,13 @@ function startService() {
   elif [ "$serviceName" = "broker" ]; then
     ./pinot-admin.sh StartBroker ${configFileArg} 1>${LOG_DIR}/broker.${logCount}.log 2>&1 &
     echo $! >${PID_DIR}/broker.pid
-  elif [ "$serviceName" = "server" ]; then
-    ./pinot-admin.sh StartServer ${configFileArg} 1>${LOG_DIR}/server.${logCount}.log 2>&1 &
-    echo $! >${PID_DIR}/server.pid
-  elif [ "$serviceName" = "server2" ]; then
-    ./pinot-admin.sh StartServer ${configFileArg} 1>${LOG_DIR}/server2.${logCount}.log 2>&1 &
-        echo $! >${PID_DIR}/server2.pid
+  elif [ "$serviceName" = "server" ] || [ "$serviceName" = "server2" ]; then
+    local serverLauncher
+    serverLauncher=$(prepareCompatibilityServerLauncher "$PWD/pinot-admin.sh") \
+        || abortCompatibilityCheck "Cannot prepare compatibility launcher for $serviceName"
+    startServerWithLogs "$serviceName" "$serverLauncher" "$3"
   elif [ "$serviceName" = "kafka" ]; then
-    ./pinot-admin.sh StartKafka -zkAddress localhost:${ZK_PORT}/kafka 1>${LOG_DIR}/kafka.${logCount}.log 2>&1 &
-    echo $! >${PID_DIR}/kafka.pid
+    startKafkaService
   fi
   # Keep log files distinct so we can debug
   logCount=$((logCount + 1))
@@ -206,12 +245,84 @@ function startService() {
   popd 1>/dev/null || exit 1
 }
 
+function setupKafkaBinary() {
+  if [ ! -x "${KAFKA_HOME}/bin/kafka-server-start.sh" ]; then
+    echo "Setting up Kafka from ${KAFKA_DOWNLOAD_URL}"
+    rm -rf "${KAFKA_HOME}"
+    rm -rf "${workingDir}/kafka_${KAFKA_SCALA_VERSION}-${KAFKA_VERSION}"
+    if [ ! -f "${KAFKA_ARCHIVE}" ]; then
+      echo "Downloading Kafka from ${KAFKA_DOWNLOAD_URL}"
+      # downloads.apache.org only hosts current releases (older ones rotate to archive.apache.org), so a
+      # 404 here is expected once ${KAFKA_VERSION} ages out; fall back to the archive mirror on failure
+      httpCode=$(curl -fSL --retry 3 --retry-delay 5 --connect-timeout 30 --max-time 300 -w "%{http_code}" \
+        "${KAFKA_DOWNLOAD_URL}" -o "${KAFKA_ARCHIVE}" 2>>${LOG_DIR}/kafka.download.${logCount}.log)
+      if [ $? -ne 0 ]; then
+        echo "Primary download failed (HTTP ${httpCode}), trying archive mirror: ${KAFKA_ARCHIVE_URL}"
+        rm -f "${KAFKA_ARCHIVE}"
+        # archive.apache.org is bandwidth-throttled: abort if throughput stays below 100KB/s for 60s (too
+        # slow to ever finish the ~130MB tarball) or after 30 min; a single retry keeps the worst case
+        # around 1h, within the compat job timeout
+        curl -fSL --retry 1 --retry-delay 5 --connect-timeout 30 --speed-limit 102400 --speed-time 60 --max-time 1800 \
+          "${KAFKA_ARCHIVE_URL}" -o "${KAFKA_ARCHIVE}" 1>>${LOG_DIR}/kafka.download.${logCount}.log 2>&1 || { rm -f "${KAFKA_ARCHIVE}"; exit 1; }
+      fi
+    fi
+    tar -xzf "${KAFKA_ARCHIVE}" -C "${workingDir}" 1>>${LOG_DIR}/kafka.download.${logCount}.log 2>&1 || { rm -f "${KAFKA_ARCHIVE}"; exit 1; }
+    mv "${workingDir}/kafka_${KAFKA_SCALA_VERSION}-${KAFKA_VERSION}" "${KAFKA_HOME}"
+  fi
+
+  rm -rf "${KAFKA_DATA_DIR}"
+  mkdir -p "${KAFKA_DATA_DIR}"
+  # Kafka 4.x is KRaft-only: run a single node acting as both broker and controller
+  cat <<EOF >"${KAFKA_CONFIG_FILE}"
+process.roles=broker,controller
+node.id=1
+controller.quorum.voters=1@127.0.0.1:${KAFKA_CONTROLLER_PORT}
+listeners=${KAFKA_LISTENER},CONTROLLER://127.0.0.1:${KAFKA_CONTROLLER_PORT}
+advertised.listeners=${KAFKA_LISTENER}
+inter.broker.listener.name=PLAINTEXT
+controller.listener.names=CONTROLLER
+listener.security.protocol.map=CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+num.io.threads=8
+num.network.threads=3
+socket.send.buffer.bytes=102400
+socket.receive.buffer.bytes=102400
+socket.request.max.bytes=104857600
+log.dirs=${KAFKA_DATA_DIR}
+num.partitions=1
+num.recovery.threads.per.data.dir=1
+offsets.topic.replication.factor=1
+transaction.state.log.replication.factor=1
+transaction.state.log.min.isr=1
+EOF
+  # The data dir is wiped above, so the KRaft storage must be re-formatted before every start
+  "${KAFKA_HOME}/bin/kafka-storage.sh" format -t "$("${KAFKA_HOME}/bin/kafka-storage.sh" random-uuid)" \
+    -c "${KAFKA_CONFIG_FILE}" 1>${LOG_DIR}/kafka.format.${logCount}.log 2>&1 || exit 1
+}
+
+function startKafkaService() {
+  setupKafkaBinary
+  "${KAFKA_HOME}/bin/kafka-server-start.sh" "${KAFKA_CONFIG_FILE}" 1>${LOG_DIR}/kafka.${logCount}.log 2>&1 &
+  echo $! >${PID_DIR}/kafka.pid
+}
+
+function stopKafkaService() {
+  if [ -x "${KAFKA_HOME}/bin/kafka-server-stop.sh" ]; then
+    "${KAFKA_HOME}/bin/kafka-server-stop.sh" --config "${KAFKA_CONFIG_FILE}" 1>${LOG_DIR}/kafka.stop.${logCount}.log 2>&1
+  else
+    kill -9 $1 1>/dev/null 2>&1
+  fi
+}
+
 # Given a component, check if it known to be running and stop that specific component
 function stopService() {
   serviceName=$1
   if [ -f "${PID_DIR}/${serviceName}".pid ]; then
     pid=$(cat "${PID_DIR}/${serviceName}".pid)
-    kill -9 $pid 1>/dev/null 2>&1
+    if [ "$serviceName" = "kafka" ]; then
+      stopKafkaService $pid
+    else
+      kill -9 $pid 1>/dev/null 2>&1
+    fi
     # TODO Kill without -9 and add a while loop waiting for process to die
     status=0
     while [ $status -ne 1 ]; do
@@ -348,6 +459,11 @@ function checkPortAvailable() {
 # Main
 #
 
+# Sourcing exposes the runner functions without starting a cluster.
+if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then
+  return 0
+fi
+
 # create subdirectories for given commits
 workingDir=
 testSuiteDir=
@@ -364,7 +480,7 @@ while [ "$1" != "" ]; do
     shift
     testSuiteDir=$(absPath $1)
     ;;
-  -k | keep-cluster-on-failure)
+  -k | --keep-cluster-on-failure)
     keepClusterOnFailure="true"
     ;;
   -h | --help)
@@ -404,6 +520,17 @@ SERVER_NETTY_PORT=8098
 SERVER_2_NETTY_PORT=9098
 SERVER_GRPC_PORT=8090
 SERVER_2_GRPC_PORT=9090
+KAFKA_VERSION="${KAFKA_VERSION:-4.2.1}"
+ KAFKA_SCALA_VERSION="${KAFKA_SCALA_VERSION:-2.13}"
+ KAFKA_DOWNLOAD_URL="${KAFKA_DOWNLOAD_URL:-https://downloads.apache.org/kafka/${KAFKA_VERSION}/kafka_${KAFKA_SCALA_VERSION}-${KAFKA_VERSION}.tgz}"
+ KAFKA_ARCHIVE_URL="https://archive.apache.org/dist/kafka/${KAFKA_VERSION}/kafka_${KAFKA_SCALA_VERSION}-${KAFKA_VERSION}.tgz"
+ KAFKA_PORT="${KAFKA_PORT:-19092}"
+ KAFKA_CONTROLLER_PORT="${KAFKA_CONTROLLER_PORT:-19093}"
+ KAFKA_LISTENER="PLAINTEXT://127.0.0.1:${KAFKA_PORT}"
+ KAFKA_HOME="${workingDir}/kafka"
+ KAFKA_ARCHIVE="${workingDir}/kafka_${KAFKA_SCALA_VERSION}-${KAFKA_VERSION}.tgz"
+ KAFKA_DATA_DIR="${workingDir}/kafka-data"
+ KAFKA_CONFIG_FILE="${workingDir}/kafka-server.properties"
 
 PID_DIR=${workingDir}/pids
 LOG_DIR=${workingDir}/logs
@@ -423,10 +550,12 @@ oldTargetDir="$workingDir"/oldTargetDir
 newTargetDir="$workingDir"/newTargetDir
 
 setupCompatTester
+setupCompatibilityServerStartup "$workingDir" || { echo "Cannot compile compatibility server bootstrap"; exit 1; }
 
 # check that the default ports are open
 if ! checkPortAvailable ${SERVER_ADMIN_PORT} || ! checkPortAvailable ${SERVER_NETTY_PORT} || ! checkPortAvailable ${SERVER_GRPC_PORT} ||
   ! checkPortAvailable ${BROKER_QUERY_PORT} || ! checkPortAvailable ${CONTROLLER_PORT} || ! checkPortAvailable ${ZK_PORT} ||
+  ! checkPortAvailable ${KAFKA_PORT} || ! checkPortAvailable ${KAFKA_CONTROLLER_PORT} ||
   { [ -f "${SERVER_CONF_2}" ] && { ! checkPortAvailable ${SERVER_2_ADMIN_PORT} || ! checkPortAvailable ${SERVER_2_NETTY_PORT} || ! checkPortAvailable ${SERVER_2_GRPC_PORT}; } ; }; then
   exit 1
 fi
@@ -441,11 +570,7 @@ if [ -f $testSuiteDir/pre-controller-upgrade.yaml ]; then
   genNum=$((genNum+1))
   $COMPAT_TESTER $testSuiteDir/pre-controller-upgrade.yaml $genNum
   if [ $? -ne 0 ]; then
-    if [ $keepClusterOnFailure == "false" ]; then
-      stopServices
-    fi
-    echo "Failed before controller upgrade"
-    exit 1
+    abortCompatibilityCheck "Failed before controller upgrade"
   fi
 fi
 
@@ -459,11 +584,7 @@ if [ -f $testSuiteDir/pre-broker-upgrade.yaml ]; then
   echo "Running tests after controller upgrade"
   $COMPAT_TESTER $testSuiteDir/pre-broker-upgrade.yaml $genNum
   if [ $? -ne 0 ]; then
-    if [ $keepClusterOnFailure == "false" ]; then
-      stopServices
-    fi
-    echo "Failed before broker upgrade"
-    exit 1
+    abortCompatibilityCheck "Failed before broker upgrade"
   fi
 fi
 
@@ -477,29 +598,21 @@ if [ -f $testSuiteDir/pre-server-upgrade.yaml ]; then
   genNum=$((genNum+1))
   $COMPAT_TESTER $testSuiteDir/pre-server-upgrade.yaml $genNum
   if [ $? -ne 0 ]; then
-    if [ $keepClusterOnFailure == "false" ]; then
-      stopServices
-    fi
-    echo "Failed before server upgrade"
-    exit 1
+    abortCompatibilityCheck "Failed before server upgrade"
   fi
 fi
 
 echo "Upgrading server"
 stopService server
 startService server "$newTargetDir" "$SERVER_CONF"
-waitForServerReady
+requireServerReady server "$SERVER_ADMIN_PORT"
 
 if [ -f $testSuiteDir/post-server-upgrade.yaml ]; then
   echo "Running tests after server upgrade"
   genNum=$((genNum+1))
   $COMPAT_TESTER $testSuiteDir/post-server-upgrade.yaml $genNum
   if [ $? -ne 0 ]; then
-    if [ $keepClusterOnFailure == "false" ]; then
-      stopServices
-    fi
-    echo "Failed after server upgrade"
-    exit 1
+    abortCompatibilityCheck "Failed after server upgrade"
   fi
 fi
 
@@ -507,18 +620,14 @@ if [ -f "${SERVER_CONF_2}" ]; then
   echo "Upgrading server 2"
   stopService server2
   startService server2 "$newTargetDir" "$SERVER_CONF_2"
-  waitForServer2Ready
+  requireServerReady server2 "$SERVER_2_ADMIN_PORT"
 
   if [ -f $testSuiteDir/post-server-2-upgrade.yaml ]; then
     echo "Running tests after server 2 upgrade"
     genNum=$((genNum+1))
     $COMPAT_TESTER $testSuiteDir/post-server-2-upgrade.yaml $genNum
     if [ $? -ne 0 ]; then
-      if [ $keepClusterOnFailure == "false" ]; then
-        stopServices
-      fi
-      echo "Failed after server 2 upgrade"
-      exit 1
+      abortCompatibilityCheck "Failed after server 2 upgrade"
     fi
   fi
 
@@ -526,18 +635,14 @@ if [ -f "${SERVER_CONF_2}" ]; then
   # Upgrade completed, now do a rollback
   stopService server2
   startService server2 "$oldTargetDir" "$SERVER_CONF_2"
-  waitForServer2Ready
+  requireServerReady server2 "$SERVER_2_ADMIN_PORT"
 
   if [ -f $testSuiteDir/post-server-2-rollback.yaml ]; then
     echo "Running tests after server 2 downgrade"
     genNum=$((genNum+1))
     $COMPAT_TESTER $testSuiteDir/post-server-2-rollback.yaml $genNum
     if [ $? -ne 0 ]; then
-      if [ $keepClusterOnFailure == "false" ]; then
-        stopServices
-      fi
-      echo "Failed after server 2 downgrade"
-      exit 1
+      abortCompatibilityCheck "Failed after server 2 downgrade"
     fi
   fi
 fi
@@ -546,18 +651,14 @@ echo "Downgrading server"
 # Upgrade completed, now do a rollback
 stopService server
 startService server "$oldTargetDir" "$SERVER_CONF"
-waitForServerReady
+requireServerReady server "$SERVER_ADMIN_PORT"
 
 if [ -f $testSuiteDir/post-server-rollback.yaml ]; then
   echo "Running tests after server downgrade"
   genNum=$((genNum+1))
   $COMPAT_TESTER $testSuiteDir/post-server-rollback.yaml $genNum
   if [ $? -ne 0 ]; then
-    if [ $keepClusterOnFailure == "false" ]; then
-      stopServices
-    fi
-    echo "Failed after server downgrade"
-    exit 1
+    abortCompatibilityCheck "Failed after server downgrade"
   fi
 fi
 
@@ -571,11 +672,7 @@ if [ -f $testSuiteDir/post-broker-rollback.yaml ]; then
   genNum=$((genNum+1))
   $COMPAT_TESTER $testSuiteDir/post-broker-rollback.yaml $genNum
   if [ $? -ne 0 ]; then
-    if [ $keepClusterOnFailure == "false" ]; then
-      stopServices
-    fi
-    echo "Failed after broker downgrade"
-    exit 1
+    abortCompatibilityCheck "Failed after broker downgrade"
   fi
 fi
 
@@ -590,11 +687,7 @@ if [ -f $testSuiteDir/post-controller-rollback.yaml ]; then
   genNum=$((genNum+1))
   $COMPAT_TESTER $testSuiteDir/post-controller-rollback.yaml $genNum
   if [ $? -ne 0 ]; then
-    if [ $keepClusterOnFailure == "false" ]; then
-      stopServices
-    fi
-    echo "Failed after controller downgrade"
-    exit 1
+    abortCompatibilityCheck "Failed after controller downgrade"
   fi
 fi
 

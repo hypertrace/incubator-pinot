@@ -28,7 +28,7 @@ import org.apache.commons.io.FileUtils;
 import org.apache.pinot.core.common.Operator;
 import org.apache.pinot.core.operator.query.FastFilteredCountOperator;
 import org.apache.pinot.segment.local.indexsegment.immutable.ImmutableSegmentLoader;
-import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriverImpl;
+import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriver;
 import org.apache.pinot.segment.local.segment.index.loader.IndexLoadingConfig;
 import org.apache.pinot.segment.local.segment.readers.GenericRowRecordReader;
 import org.apache.pinot.segment.spi.ImmutableSegment;
@@ -53,7 +53,7 @@ import static org.testng.Assert.assertTrue;
 
 public class FastFilteredCountTest extends BaseQueriesTest {
 
-  private static final File INDEX_DIR = new File(FileUtils.getTempDirectory(), "FastFilteredCountTest");
+  protected final File _indexDir = new File(FileUtils.getTempDirectory(), getClass().getSimpleName());
   protected static final String RAW_TABLE_NAME = "testTable";
   private static final String SEGMENT_NAME = "testSegment";
 
@@ -100,7 +100,7 @@ public class FastFilteredCountTest extends BaseQueriesTest {
   @BeforeClass
   public void setUp()
       throws Exception {
-    FileUtils.deleteQuietly(INDEX_DIR);
+    FileUtils.deleteQuietly(_indexDir);
 
     List<GenericRow> records = new ArrayList<>(NUM_RECORDS);
     for (int i = 0; i < NUM_RECORDS; i++) {
@@ -116,10 +116,10 @@ public class FastFilteredCountTest extends BaseQueriesTest {
     SegmentGeneratorConfig segmentGeneratorConfig = new SegmentGeneratorConfig(TABLE_CONFIG, SCHEMA);
     segmentGeneratorConfig.setTableName(RAW_TABLE_NAME);
     segmentGeneratorConfig.setSegmentName(SEGMENT_NAME);
-    segmentGeneratorConfig.setOutDir(INDEX_DIR.getPath());
+    segmentGeneratorConfig.setOutDir(_indexDir.getPath());
 
-    SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
-    driver.init(segmentGeneratorConfig, new GenericRowRecordReader(records));
+    SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(segmentGeneratorConfig,
+        new GenericRowRecordReader(records));
     driver.build();
 
     TableConfig tableConfig = getTableConfig();
@@ -127,7 +127,7 @@ public class FastFilteredCountTest extends BaseQueriesTest {
     IndexLoadingConfig indexLoadingConfig = new IndexLoadingConfig(tableConfig, SCHEMA);
 
     ImmutableSegment immutableSegment =
-        ImmutableSegmentLoader.load(new File(INDEX_DIR, SEGMENT_NAME), indexLoadingConfig);
+        ImmutableSegmentLoader.load(new File(_indexDir, SEGMENT_NAME), indexLoadingConfig);
     _indexSegment = immutableSegment;
     _indexSegments = List.of(immutableSegment, immutableSegment);
   }
@@ -135,7 +135,8 @@ public class FastFilteredCountTest extends BaseQueriesTest {
   // overridden in composite index test
   protected TableConfig getTableConfig() {
     List<FieldConfig> fieldConfigs = List.of(
-        new FieldConfig(TEXT_COLUMN, FieldConfig.EncodingType.DICTIONARY, FieldConfig.IndexType.TEXT, null, null));
+        new FieldConfig(TEXT_COLUMN, FieldConfig.EncodingType.DICTIONARY, List.of(FieldConfig.IndexType.TEXT), null,
+            null));
 
     TableConfig tableConfig = new TableConfigBuilder(TableType.OFFLINE)
         .setTableName(RAW_TABLE_NAME)
@@ -150,7 +151,7 @@ public class FastFilteredCountTest extends BaseQueriesTest {
   @AfterClass
   public void tearDown()
       throws IOException {
-    FileUtils.deleteDirectory(INDEX_DIR);
+    FileUtils.deleteDirectory(_indexDir);
   }
 
   @DataProvider
@@ -184,6 +185,9 @@ public class FastFilteredCountTest extends BaseQueriesTest {
         {"select count(*) from " + RAW_TABLE_NAME
             + " where " + SORTED_COLUMN + " in " + allBuckets
             + " and " + CLASSIFICATION_COLUMN + " in " + allBuckets, BUCKET_SIZE},
+        {"select count(*) from " + RAW_TABLE_NAME
+            + " where " + SORTED_COLUMN + " in " + twoBuckets
+            + " and " + CLASSIFICATION_COLUMN + " in " + twoBuckets, 2},
         {"select count(*) from " + RAW_TABLE_NAME
             + " where " + CLASSIFICATION_COLUMN + " <> 1", bucketCountComplement},
         {"select count(*) from " + RAW_TABLE_NAME

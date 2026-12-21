@@ -20,21 +20,26 @@ package org.apache.pinot.core.plan;
 
 import java.util.List;
 import org.apache.pinot.common.request.context.ExpressionContext;
+import org.apache.pinot.common.utils.config.QueryOptionsUtils;
 import org.apache.pinot.core.common.Operator;
 import org.apache.pinot.core.operator.BaseProjectOperator;
 import org.apache.pinot.core.operator.blocks.results.DistinctResultsBlock;
+import org.apache.pinot.core.operator.filter.BaseFilterOperator;
 import org.apache.pinot.core.operator.query.DictionaryBasedDistinctOperator;
 import org.apache.pinot.core.operator.query.DistinctOperator;
+import org.apache.pinot.core.operator.query.InvertedIndexDistinctOperator;
+import org.apache.pinot.core.operator.query.JsonIndexDistinctOperator;
 import org.apache.pinot.core.query.request.context.QueryContext;
 import org.apache.pinot.segment.spi.IndexSegment;
 import org.apache.pinot.segment.spi.SegmentContext;
 import org.apache.pinot.segment.spi.datasource.DataSource;
+import org.apache.pinot.segment.spi.index.reader.InvertedIndexReader;
 import org.apache.pinot.segment.spi.index.reader.NullValueVectorReader;
+import org.apache.pinot.segment.spi.index.reader.SortedIndexReader;
+import org.apache.pinot.spi.config.table.FieldConfig;
 
 
-/**
- * Execution plan for distinct queries on a single segment.
- */
+/// Execution plan for distinct queries on a single segment.
 public class DistinctPlanNode implements PlanNode {
   private final IndexSegment _indexSegment;
   private final SegmentContext _segmentContext;
@@ -49,9 +54,11 @@ public class DistinctPlanNode implements PlanNode {
   @Override
   public Operator<DistinctResultsBlock> run() {
     List<ExpressionContext> expressions = _queryContext.getSelectExpressions();
+    FilterPlanNode filterPlanNode = new FilterPlanNode(_segmentContext, _queryContext);
+    BaseFilterOperator filterOperator = filterPlanNode.run();
 
     // Use dictionary to solve the query if possible
-    if (_queryContext.getFilter() == null && expressions.size() == 1) {
+    if (expressions.size() == 1 && filterPlanNode.canUseColumnMetadata(filterOperator)) {
       String column = expressions.get(0).getIdentifier();
       if (column != null) {
         DataSource dataSource = _indexSegment.getDataSource(column, _queryContext.getSchema());
@@ -72,8 +79,40 @@ public class DistinctPlanNode implements PlanNode {
       }
     }
 
+    // Use index-based distinct operators when opted in via query option, or when there is no forward index to scan
+    if (expressions.size() == 1) {
+      ExpressionContext expr = expressions.get(0);
+      boolean useIndexBasedDistinctOperator =
+          QueryOptionsUtils.isUseIndexBasedDistinctOperator(_queryContext.getQueryOptions());
+
+      // JSON index path
+      if (useIndexBasedDistinctOperator && JsonIndexDistinctOperator.canUseJsonIndexDistinct(expr)) {
+        return new JsonIndexDistinctOperator(_indexSegment, _queryContext, filterOperator);
+      }
+
+      // Inverted/sorted index path. For unsorted dictionaries the operator still avoids the scan/projection path,
+      // but ORDER BY pruning is disabled and ordering is maintained with the typed distinct table instead.
+      String column = expr.getIdentifier();
+      if (column != null) {
+        DataSource dataSource = _indexSegment.getDataSource(column, _queryContext.getSchema());
+        InvertedIndexReader<?> invertedIndexReader = dataSource.getInvertedIndex();
+        if ((useIndexBasedDistinctOperator || dataSource.getForwardIndex() == null)
+            && dataSource.getDictionary() != null
+            && invertedIndexReader != null) {
+          FieldConfig.IndexType indexType =
+              invertedIndexReader instanceof SortedIndexReader ? FieldConfig.IndexType.SORTED
+                  : FieldConfig.IndexType.INVERTED;
+          if (_queryContext.isIndexUseAllowed(column, indexType)) {
+            return new InvertedIndexDistinctOperator(_indexSegment, _segmentContext, _queryContext, filterOperator,
+                dataSource);
+          }
+        }
+      }
+    }
+
     BaseProjectOperator<?> projectOperator =
-        new ProjectPlanNode(_segmentContext, _queryContext, expressions, DocIdSetPlanNode.MAX_DOC_PER_CALL).run();
+        new ProjectPlanNode(_segmentContext, _queryContext, expressions, DocIdSetPlanNode.MAX_DOC_PER_CALL,
+            filterOperator).run();
     return new DistinctOperator(_indexSegment, _queryContext, projectOperator);
   }
 }

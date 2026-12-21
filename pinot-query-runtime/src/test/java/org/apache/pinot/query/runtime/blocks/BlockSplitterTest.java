@@ -18,7 +18,6 @@
  */
 package org.apache.pinot.query.runtime.blocks;
 
-import com.google.common.collect.ImmutableList;
 import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.List;
@@ -28,6 +27,7 @@ import org.apache.pinot.common.datablock.RowDataBlock;
 import org.apache.pinot.common.utils.DataSchema;
 import org.apache.pinot.core.common.datablock.DataBlockBuilder;
 import org.apache.pinot.core.common.datablock.DataBlockTestUtils;
+import org.mockito.Mockito;
 import org.testng.Assert;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
@@ -39,7 +39,7 @@ public class BlockSplitterTest {
   private static final int TOTAL_ROW_COUNT = 50;
   private static final int TEST_EST_BYTES_PER_COLUMN = 8;
   private static final List<ColumnDataType> EXCLUDE_DATA_TYPES =
-      ImmutableList.of(ColumnDataType.OBJECT, ColumnDataType.JSON, ColumnDataType.BYTES, ColumnDataType.BYTES_ARRAY);
+      List.of(ColumnDataType.OBJECT, ColumnDataType.JSON, ColumnDataType.BYTES, ColumnDataType.BYTES_ARRAY);
 
   private static DataSchema getDataSchema() {
     ColumnDataType[] allDataTypes = ColumnDataType.values();
@@ -129,5 +129,18 @@ public class BlockSplitterTest {
         rowId++;
       }
     }
+  }
+
+  /// A block that fits in one chunk is returned as it is, so a projected view does not create its rows.
+  @Test
+  public void singleChunkKeepsTheBlock() {
+    DataSchema schema = new DataSchema(new String[]{"a", "b"}, new ColumnDataType[]{ColumnDataType.INT,
+        ColumnDataType.INT});
+    RowHeapDataBlock view = Mockito.spy(new RowHeapDataBlock(List.<Object[]>of(new Object[]{1, 2}), schema)
+        .project(new int[]{1}, new DataSchema(new String[]{"b"}, new ColumnDataType[]{ColumnDataType.INT})));
+    Iterator<? extends MseBlock.Data> splits = BlockSplitter.DEFAULT.split(view, 4 * 1024 * 1024);
+    Assert.assertSame(splits.next(), view);
+    Assert.assertFalse(splits.hasNext());
+    Mockito.verify(view, Mockito.never()).getRows();
   }
 }

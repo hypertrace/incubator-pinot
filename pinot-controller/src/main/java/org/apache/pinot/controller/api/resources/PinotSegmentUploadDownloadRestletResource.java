@@ -38,6 +38,7 @@ import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.net.InetAddress;
 import java.net.URI;
+import java.net.URISyntaxException;
 import java.net.UnknownHostException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -71,6 +72,7 @@ import org.apache.commons.io.IOUtils;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.commons.lang3.tuple.ImmutablePair;
 import org.apache.commons.lang3.tuple.Pair;
+import org.apache.pinot.common.metadata.segment.SegmentZKMetadata;
 import org.apache.pinot.common.metrics.ControllerGauge;
 import org.apache.pinot.common.metrics.ControllerMeter;
 import org.apache.pinot.common.metrics.ControllerMetrics;
@@ -81,6 +83,8 @@ import org.apache.pinot.common.utils.DatabaseUtils;
 import org.apache.pinot.common.utils.FileUploadDownloadClient;
 import org.apache.pinot.common.utils.FileUploadDownloadClient.FileUploadType;
 import org.apache.pinot.common.utils.TarCompressionUtils;
+import org.apache.pinot.common.utils.TarCompressionUtils.ArchiveExtractionLimitException;
+import org.apache.pinot.common.utils.TarCompressionUtils.ArchivePathBudget;
 import org.apache.pinot.common.utils.URIUtils;
 import org.apache.pinot.common.utils.UploadedRealtimeSegmentName;
 import org.apache.pinot.common.utils.fetcher.SegmentFetcherFactory;
@@ -92,15 +96,19 @@ import org.apache.pinot.controller.api.access.Authenticate;
 import org.apache.pinot.controller.api.exception.ControllerApplicationException;
 import org.apache.pinot.controller.api.upload.SegmentMetadataInfo;
 import org.apache.pinot.controller.api.upload.SegmentUploadMetadata;
+import org.apache.pinot.controller.api.upload.SegmentUploadSourcePolicy;
+import org.apache.pinot.controller.api.upload.SegmentUploadSourcePolicy.Mode;
 import org.apache.pinot.controller.api.upload.SegmentValidationUtils;
 import org.apache.pinot.controller.api.upload.ZKOperator;
 import org.apache.pinot.controller.helix.core.PinotHelixResourceManager;
+import org.apache.pinot.controller.helix.core.retention.RetentionManager;
+import org.apache.pinot.controller.validation.ResourceUtilizationManager;
 import org.apache.pinot.controller.validation.StorageQuotaChecker;
+import org.apache.pinot.controller.validation.UtilizationChecker;
 import org.apache.pinot.core.auth.Actions;
 import org.apache.pinot.core.auth.Authorize;
 import org.apache.pinot.core.auth.TargetType;
 import org.apache.pinot.core.metadata.DefaultMetadataExtractor;
-import org.apache.pinot.core.metadata.MetadataExtractorFactory;
 import org.apache.pinot.segment.local.constants.SegmentUploadConstants;
 import org.apache.pinot.segment.spi.SegmentMetadata;
 import org.apache.pinot.segment.spi.V1Constants;
@@ -125,20 +133,24 @@ import static org.apache.pinot.spi.utils.CommonConstants.DATABASE;
 import static org.apache.pinot.spi.utils.CommonConstants.SWAGGER_AUTHORIZATION_KEY;
 
 
-@Api(tags = Constants.SEGMENT_TAG, authorizations = {@Authorization(value = SWAGGER_AUTHORIZATION_KEY),
-    @Authorization(value = DATABASE)})
+@Api(tags = Constants.SEGMENT_TAG, authorizations = {
+    @Authorization(value = SWAGGER_AUTHORIZATION_KEY),
+    @Authorization(value = DATABASE)
+})
 @SwaggerDefinition(securityDefinition = @SecurityDefinition(apiKeyAuthDefinitions = {
     @ApiKeyAuthDefinition(name = HttpHeaders.AUTHORIZATION, in = ApiKeyAuthDefinition.ApiKeyLocation.HEADER,
         key = SWAGGER_AUTHORIZATION_KEY,
         description = "The format of the key is  ```\"Basic <token>\" or \"Bearer <token>\"```"),
     @ApiKeyAuthDefinition(name = DATABASE, in = ApiKeyAuthDefinition.ApiKeyLocation.HEADER, key = DATABASE,
         description = "Database context passed through http header. If no context is provided 'default' database "
-            + "context will be considered.")}))
+            + "context will be considered.")
+}))
 @Path("/")
 public class PinotSegmentUploadDownloadRestletResource {
   private static final Logger LOGGER = LoggerFactory.getLogger(PinotSegmentUploadDownloadRestletResource.class);
   private static final String TMP_DIR_PREFIX = "tmp-";
   private static final String ENCRYPTED_SUFFIX = "_encrypted";
+  private static final String ARCHIVE_LIMIT_RESPONSE = "Upload archive exceeds a configured byte, entry, or path limit";
 
   @Inject
   PinotHelixResourceManager _pinotHelixResourceManager;
@@ -154,6 +166,9 @@ public class PinotSegmentUploadDownloadRestletResource {
 
   @Inject
   AccessControlFactory _accessControlFactory;
+
+  @Inject
+  ResourceUtilizationManager _resourceUtilizationManager;
 
   @GET
   @Produces(MediaType.APPLICATION_OCTET_STREAM)
@@ -199,7 +214,19 @@ public class PinotSegmentUploadDownloadRestletResource {
             "Segment " + segmentName + " or table " + tableName + " not found in " + segmentFile.getAbsolutePath(),
             Response.Status.NOT_FOUND);
       }
-      builder.entity(segmentFile);
+      String rawTableName = TableNameBuilder.extractRawTableName(tableName);
+      long segmentSizeInBytes = segmentFile.length();
+      long downloadStartTimeMs = System.currentTimeMillis();
+      ResourceUtils.emitPreSegmentDownloadMetrics(_controllerMetrics, rawTableName, segmentSizeInBytes);
+      // Streaming the segment file directly from local FS to the output stream to ensure we can capture the metrics
+      builder.entity((StreamingOutput) output -> {
+        try {
+          Files.copy(segmentFile.toPath(), output);
+        } finally {
+          ResourceUtils.emitPostSegmentDownloadMetrics(_controllerMetrics, rawTableName, downloadStartTimeMs,
+              segmentSizeInBytes);
+        }
+      });
     } else {
       URI remoteSegmentFileURI = URIUtils.getUri(dataDirURI.toString(), tableName, URIUtils.encode(segmentName));
       PinotFS pinotFS = PinotFSFactory.create(dataDirURI.getScheme());
@@ -216,12 +243,12 @@ public class PinotSegmentUploadDownloadRestletResource {
               "Invalid segment name: %s", segmentName);
       String rawTableName = TableNameBuilder.extractRawTableName(tableName);
       // Emit metrics related to deep-store download operation
-      long deepStoreDownloadStartTimeMs = System.currentTimeMillis();
+      long downloadStartTimeMs = System.currentTimeMillis();
       long segmentSizeInBytes = segmentFile.length();
       ResourceUtils.emitPreSegmentDownloadMetrics(_controllerMetrics, rawTableName, segmentSizeInBytes);
       pinotFS.copyToLocalFile(remoteSegmentFileURI, segmentFile);
-      ResourceUtils.emitPostSegmentDownloadMetrics(_controllerMetrics, rawTableName,
-          System.currentTimeMillis() - deepStoreDownloadStartTimeMs, segmentSizeInBytes);
+      ResourceUtils.emitPostSegmentDownloadMetrics(_controllerMetrics, rawTableName, downloadStartTimeMs,
+          segmentSizeInBytes);
 
       // Streaming in the tmp file and delete it afterward.
       builder.entity((StreamingOutput) output -> {
@@ -239,20 +266,12 @@ public class PinotSegmentUploadDownloadRestletResource {
 
   private SuccessResponse uploadSegment(@Nullable String tableName, TableType tableType,
       @Nullable FormDataMultiPart multiPart, boolean copySegmentToFinalLocation, boolean enableParallelPushProtection,
-      boolean allowRefresh, HttpHeaders headers, Request request) {
+      boolean allowRefresh, boolean requireMatchingMetadataTable, HttpHeaders headers, Request request) {
     long segmentUploadStartTimeMs = System.currentTimeMillis();
-    if (StringUtils.isNotEmpty(tableName)) {
-      TableType tableTypeFromTableName = TableNameBuilder.getTableTypeFromTableName(tableName);
-      if (tableTypeFromTableName != null && tableTypeFromTableName != tableType) {
-        throw new ControllerApplicationException(LOGGER,
-            String.format("Table name: %s does not match table type: %s", tableName, tableType),
-            Response.Status.BAD_REQUEST);
-      }
-    }
-
-    // TODO: Consider validating the segment name and table name from the header against the actual segment
+    // TODO: Consider validating the segment name from the header against the actual segment
     extractHttpHeader(headers, CommonConstants.Controller.SEGMENT_NAME_HTTP_HEADER);
-    extractHttpHeader(headers, CommonConstants.Controller.TABLE_NAME_HTTP_HEADER);
+    String tableNameInHeader = extractHttpHeader(headers, CommonConstants.Controller.TABLE_NAME_HTTP_HEADER);
+    String requestedTableName = resolveRequestedTableName(tableName, tableNameInHeader, tableType, headers);
 
     String uploadTypeStr = extractHttpHeader(headers, FileUploadDownloadClient.CustomHeaders.UPLOAD_TYPE);
     String sourceDownloadURIStr = extractHttpHeader(headers, FileUploadDownloadClient.CustomHeaders.DOWNLOAD_URI);
@@ -297,7 +316,15 @@ public class PinotSegmentUploadDownloadRestletResource {
                 "Source download URI is required in header field 'DOWNLOAD_URI' for URI upload mode",
                 Response.Status.BAD_REQUEST);
           }
-          downloadSegmentFileFromURI(sourceDownloadURIStr, destFile, tableName);
+          if (requestedTableName != null) {
+            ResourceUtils.checkPermissionAndAccess(requestedTableName, request, headers, AccessType.CREATE,
+                Actions.Table.UPLOAD_SEGMENT, _accessControlFactory, LOGGER);
+          }
+          URI source = validateSource(provider, sourceDownloadURIStr, requestedTableName,
+              copySegmentToFinalLocation ? Mode.URI_COPY : Mode.URI_REFERENCE);
+          sourceDownloadURIStr = source.toString();
+          segmentDownloadURIStr = sourceDownloadURIStr;
+          fetchUploadSource(source, destFile);
           segmentSizeInBytes = destFile.length();
           break;
         case METADATA:
@@ -317,19 +344,7 @@ public class PinotSegmentUploadDownloadRestletResource {
               extractHttpHeader(headers, FileUploadDownloadClient.CustomHeaders.COPY_SEGMENT_TO_DEEP_STORE);
           copySegmentToFinalLocation = Boolean.parseBoolean(copySegmentToDeepStore);
           createSegmentFileFromMultipart(multiPart, destFile);
-          PinotFS pinotFS = null;
-          try {
-            URI segmentURI = new URI(sourceDownloadURIStr);
-            pinotFS = PinotFSFactory.create(segmentURI.getScheme());
-            segmentSizeInBytes = pinotFS.length(segmentURI);
-          } catch (Exception e) {
-            segmentSizeInBytes = -1;
-            LOGGER.warn("Could not fetch segment size for metadata push", e);
-          } finally {
-            if (pinotFS != null) {
-              pinotFS.close();
-            }
-          }
+          segmentSizeInBytes = -1;
           break;
         default:
           throw new ControllerApplicationException(LOGGER, "Unsupported upload type: " + uploadType,
@@ -340,25 +355,31 @@ public class PinotSegmentUploadDownloadRestletResource {
         decryptFile(crypterClassNameInHeader, tempEncryptedFile, tempDecryptedFile);
       }
 
-      String metadataProviderClass = DefaultMetadataExtractor.class.getName();
-      SegmentMetadata segmentMetadata = getSegmentMetadata(tempDecryptedFile, tempSegmentDir, metadataProviderClass);
+      SegmentMetadata segmentMetadata = getSegmentMetadata(tempDecryptedFile, tempSegmentDir, uploadType);
 
       // Fetch segment name
       String segmentName = segmentMetadata.getName();
 
-      // Fetch table name. Try to derive the table name from the parameter and then from segment metadata
-      String rawTableName;
-      if (StringUtils.isNotEmpty(tableName)) {
-        rawTableName = TableNameBuilder.extractRawTableName(tableName);
-      } else {
-        // TODO: remove this when we completely deprecate the table name from segment metadata
-        rawTableName = segmentMetadata.getTableName();
-        LOGGER.warn("Table name is not provided as request query parameter when uploading segment: {} for table: {}",
-            segmentName, rawTableName);
+      String rawTableName = resolveDestinationTableName(requestedTableName, segmentMetadata.getTableName(), tableType,
+          headers, requireMatchingMetadataTable);
+      String tableNameWithType = TableNameBuilder.forType(tableType).tableNameWithType(rawTableName);
+
+      // The v1 endpoints are authorized at cluster scope before segment extraction because tableName is optional.
+      // Re-authorize all variants against the canonical destination so no AccessControl implementation can permit a
+      // different table through cluster-level CREATE access or database-header translation.
+      ResourceUtils.checkPermissionAndAccess(rawTableName, request, headers, AccessType.CREATE,
+          Actions.Table.UPLOAD_SEGMENT, _accessControlFactory, LOGGER);
+
+      if (uploadType == FileUploadType.METADATA) {
+        URI source = validateMetadataSource(provider, sourceDownloadURIStr, rawTableName,
+            tableNameWithType, segmentName, copySegmentToFinalLocation);
+        sourceDownloadURIStr = source.toString();
+        segmentDownloadURIStr = sourceDownloadURIStr;
+        segmentSizeInBytes = SegmentValidationUtils.getSegmentSizeFromFile(source);
+      } else if (uploadType == FileUploadType.SEGMENT && !copySegmentToFinalLocation) {
+        segmentDownloadURIStr =
+            validateSource(provider, sourceDownloadURIStr, rawTableName, Mode.SEGMENT_REFERENCE).toString();
       }
-      String tableNameWithType = tableType == TableType.OFFLINE
-          ? TableNameBuilder.OFFLINE.tableNameWithType(rawTableName)
-          : TableNameBuilder.REALTIME.tableNameWithType(rawTableName);
 
       if (UploadedRealtimeSegmentName.isUploadedRealtimeSegmentName(segmentName) && tableType != TableType.REALTIME) {
         throw new ControllerApplicationException(LOGGER, "Cannot upload segment: " + segmentName
@@ -376,9 +397,14 @@ public class PinotSegmentUploadDownloadRestletResource {
         throw new ControllerApplicationException(LOGGER, "Failed to find table: " + tableNameWithType,
             Response.Status.BAD_REQUEST);
       }
+      ResourceUtils.checkMaterializedViewWrite(tableNameWithType, tableConfig, headers, _pinotHelixResourceManager,
+          _accessControlFactory, LOGGER);
       if (tableConfig.getIngestionConfig() == null || tableConfig.getIngestionConfig().isSegmentTimeValueCheck()) {
         SegmentValidationUtils.validateTimeInterval(segmentMetadata, tableConfig);
       }
+      SegmentValidationUtils.validateUpsertSegmentPartitionMetadata(segmentMetadata, tableConfig);
+      SegmentValidationUtils.rejectUploadIfOutOfRetention(segmentMetadata, tableConfig, System.currentTimeMillis(),
+          _controllerConf.isSegmentUploadRejectOutOfRetention(), _controllerMetrics);
       long untarredSegmentSizeInBytes;
       if (uploadType == FileUploadType.METADATA && segmentSizeInBytes > 0) {
         // TODO: Include the untarred segment size when using the METADATA push rest API. Currently we can only use the
@@ -387,8 +413,29 @@ public class PinotSegmentUploadDownloadRestletResource {
       } else {
         untarredSegmentSizeInBytes = FileUtils.sizeOfDirectory(tempSegmentDir);
       }
-      SegmentValidationUtils.checkStorageQuota(segmentName, untarredSegmentSizeInBytes, tableConfig,
+      SegmentValidationUtils.checkStorageQuota(segmentName, segmentSizeInBytes, untarredSegmentSizeInBytes, tableConfig,
           _storageQuotaChecker);
+
+      // Perform resource utilization checks
+      UtilizationChecker.CheckResult isResourceUtilizationWithinLimits =
+          _resourceUtilizationManager.isResourceUtilizationWithinLimits(tableNameWithType,
+              UtilizationChecker.CheckPurpose.OFFLINE_SEGMENT_UPLOAD);
+      if (isResourceUtilizationWithinLimits == UtilizationChecker.CheckResult.FAIL) {
+        _controllerMetrics.setOrUpdateTableGauge(tableNameWithType, ControllerGauge.RESOURCE_UTILIZATION_LIMIT_EXCEEDED,
+            1L);
+        throw new ControllerApplicationException(LOGGER,
+            String.format("Resource utilization limit exceeded for table: %s, rejecting upload for segment: %s",
+                tableNameWithType,
+                segmentName),
+            Response.Status.FORBIDDEN);
+      } else if (isResourceUtilizationWithinLimits == UtilizationChecker.CheckResult.UNDETERMINED) {
+        LOGGER.warn(
+            "Resource utilization status could not be determined for table: {}. Will allow segment upload to "
+                + "proceed.",
+            tableNameWithType);
+      }
+      _controllerMetrics.setOrUpdateTableGauge(tableNameWithType, ControllerGauge.RESOURCE_UTILIZATION_LIMIT_EXCEEDED,
+          0L);
 
       // Encrypt segment
       String crypterNameInTableConfig = tableConfig.getValidationConfig().getCrypterClassName();
@@ -413,8 +460,8 @@ public class PinotSegmentUploadDownloadRestletResource {
         }
         finalSegmentLocationURI = URIUtils.getUri(finalSegmentLocationPath);
       }
-      LOGGER.info("Using segment download URI: {} for segment: {} of table: {} (move segment: {})",
-          segmentDownloadURIStr, segmentFile, tableNameWithType, copySegmentToFinalLocation);
+      LOGGER.info("Registering segment: {} of table: {} (copy to deep store: {})",
+          segmentName, tableNameWithType, copySegmentToFinalLocation);
 
       ZKOperator zkOperator = new ZKOperator(_pinotHelixResourceManager, _controllerConf, _controllerMetrics);
       zkOperator.completeSegmentOperations(tableConfig, segmentMetadata, uploadType, finalSegmentLocationURI,
@@ -432,14 +479,14 @@ public class PinotSegmentUploadDownloadRestletResource {
       FileUtils.deleteQuietly(tempEncryptedFile);
       FileUtils.deleteQuietly(tempDecryptedFile);
       FileUtils.deleteQuietly(tempSegmentDir);
+      cleanupMultiPart(multiPart);
     }
   }
 
   private SuccessResponse uploadReingestedSegment(String tableName, FormDataMultiPart multiPart, HttpHeaders headers,
       Request request) {
-    tableName = DatabaseUtils.translateTableName(tableName, headers);
-    String rawTableName = TableNameBuilder.extractRawTableName(tableName);
-    String realtimeTableName = TableNameBuilder.REALTIME.tableNameWithType(tableName);
+    String rawTableName = normalizeTableName(tableName, TableType.REALTIME, headers, "request tableName");
+    String realtimeTableName = TableNameBuilder.REALTIME.tableNameWithType(rawTableName);
 
     // TODO: Consider validating the segment name and table name from the header against the actual segment
     extractHttpHeader(headers, CommonConstants.Controller.SEGMENT_NAME_HTTP_HEADER);
@@ -464,32 +511,20 @@ public class PinotSegmentUploadDownloadRestletResource {
     File tempTarFile = null;
     File tempSegmentDir = null;
     try {
+      ResourceUtils.checkMaterializedViewWrite(realtimeTableName, headers, _pinotHelixResourceManager,
+          _accessControlFactory, LOGGER);
       ControllerFilePathProvider provider = ControllerFilePathProvider.getInstance();
       String tempFileName = TMP_DIR_PREFIX + UUID.randomUUID();
       tempTarFile = new File(provider.getFileUploadTempDir(), tempFileName);
       tempSegmentDir = new File(provider.getUntarredFileTempDir(), tempFileName);
 
-      long segmentSizeInBytes;
       createSegmentFileFromMultipart(multiPart, tempTarFile);
-      PinotFS pinotFS = null;
-      try {
-        URI segmentURI = new URI(sourceDownloadURIStr);
-        pinotFS = PinotFSFactory.create(segmentURI.getScheme());
-        segmentSizeInBytes = pinotFS.length(segmentURI);
-      } catch (Exception e) {
-        segmentSizeInBytes = -1;
-        LOGGER.warn("Could not fetch segment size for metadata push", e);
-      } finally {
-        if (pinotFS != null) {
-          pinotFS.close();
-        }
-      }
-
-      String metadataProviderClass = DefaultMetadataExtractor.class.getName();
-      SegmentMetadata segmentMetadata = getSegmentMetadata(tempTarFile, tempSegmentDir, metadataProviderClass);
+      SegmentMetadata segmentMetadata = getSegmentMetadata(tempTarFile, tempSegmentDir, FileUploadType.METADATA);
       String segmentName = segmentMetadata.getName();
 
       String clientAddress = InetAddress.getByName(request.getRemoteAddr()).getHostName();
+      // The authorization filter checks UPLOAD_SEGMENT against the request's tableName before dispatch.
+      URI source = validateSource(provider, sourceDownloadURIStr, rawTableName, Mode.METADATA_COPY);
       LOGGER.info("Processing upload request for reingested segment: {} of table: {} from client: {}", segmentName,
           realtimeTableName, clientAddress);
 
@@ -510,7 +545,7 @@ public class PinotSegmentUploadDownloadRestletResource {
 
       ZKOperator zkOperator = new ZKOperator(_pinotHelixResourceManager, _controllerConf, _controllerMetrics);
       zkOperator.completeReingestedSegmentOperations(realtimeTableName, segmentMetadata, finalSegmentLocationURI,
-          sourceDownloadURIStr, segmentDownloadURIStr, segmentSizeInBytes);
+          source, segmentDownloadURIStr);
 
       return new SuccessResponse(
           "Successfully uploaded reingested segment: " + segmentName + " of table: " + realtimeTableName);
@@ -524,6 +559,7 @@ public class PinotSegmentUploadDownloadRestletResource {
     } finally {
       FileUtils.deleteQuietly(tempTarFile);
       FileUtils.deleteQuietly(tempSegmentDir);
+      cleanupMultiPart(multiPart);
     }
   }
 
@@ -531,15 +567,28 @@ public class PinotSegmentUploadDownloadRestletResource {
   private SuccessResponse uploadSegments(String tableName, TableType tableType, FormDataMultiPart multiPart,
       boolean enableParallelPushProtection, boolean allowRefresh, HttpHeaders headers, Request request) {
     long segmentsUploadStartTimeMs = System.currentTimeMillis();
-    String rawTableName = TableNameBuilder.extractRawTableName(tableName);
-    String tableNameWithType = tableType == TableType.OFFLINE ? TableNameBuilder.OFFLINE.tableNameWithType(rawTableName)
-        : TableNameBuilder.REALTIME.tableNameWithType(rawTableName);
+    String rawTableName = normalizeTableName(tableName, tableType, headers, "request tableName");
+    if (rawTableName == null) {
+      throw new ControllerApplicationException(LOGGER, "tableName is required for batch segment upload",
+          Response.Status.BAD_REQUEST);
+    }
+    String tableNameInHeader = normalizeTableName(
+        extractHttpHeader(headers, CommonConstants.Controller.TABLE_NAME_HTTP_HEADER), tableType, headers,
+        CommonConstants.Controller.TABLE_NAME_HTTP_HEADER + " header");
+    validateMatchingTableName(rawTableName, tableNameInHeader,
+        CommonConstants.Controller.TABLE_NAME_HTTP_HEADER + " header");
+    String tableNameWithType = TableNameBuilder.forType(tableType).tableNameWithType(rawTableName);
+
+    ResourceUtils.checkPermissionAndAccess(rawTableName, request, headers, AccessType.CREATE,
+        Actions.Table.UPLOAD_SEGMENT, _accessControlFactory, LOGGER);
 
     TableConfig tableConfig = _pinotHelixResourceManager.getTableConfig(tableNameWithType);
     if (tableConfig == null) {
       throw new ControllerApplicationException(LOGGER, "Failed to fetch table config for table: " + tableNameWithType,
           Response.Status.BAD_REQUEST);
     }
+    ResourceUtils.checkMaterializedViewWrite(tableNameWithType, tableConfig, headers, _pinotHelixResourceManager,
+        _accessControlFactory, LOGGER);
 
     String clientAddress;
     try {
@@ -562,24 +611,30 @@ public class PinotSegmentUploadDownloadRestletResource {
     List<SegmentUploadMetadata> segmentUploadMetadataList = new ArrayList<>();
     List<File> tempFiles = new ArrayList<>();
     List<String> segmentNames = new ArrayList<>();
-    Map<String, SegmentMetadataInfo> segmentsMetadataInfoMap = createSegmentsMetadataInfoMap(multiPart);
-    LOGGER.info("Uploading segments in batch mode of size: {}", segmentsMetadataInfoMap.size());
 
     try {
+      ArchivePathBudget pathBudget = newArchivePathBudget();
+      Map<String, SegmentMetadataInfo> segmentsMetadataInfoMap =
+          createSegmentsMetadataInfoMap(multiPart, tempFiles, _controllerConf, pathBudget);
+      LOGGER.info("Uploading segments in batch mode of size: {}", segmentsMetadataInfoMap.size());
+      boolean copySegmentToFinalLocation = Boolean.parseBoolean(
+          extractHttpHeader(headers, FileUploadDownloadClient.CustomHeaders.COPY_SEGMENT_TO_DEEP_STORE));
+      Map<String, URI> validatedSources = new HashMap<>();
+      for (Map.Entry<String, SegmentMetadataInfo> entry : segmentsMetadataInfoMap.entrySet()) {
+        validatedSources.put(entry.getKey(),
+            validateMetadataSource(provider, entry.getValue().getSegmentDownloadURI(), rawTableName,
+                tableNameWithType, entry.getKey(), copySegmentToFinalLocation));
+      }
       int entryCount = 0;
-      for (Map.Entry<String, SegmentMetadataInfo> entry: segmentsMetadataInfoMap.entrySet()) {
+      for (Map.Entry<String, SegmentMetadataInfo> entry : segmentsMetadataInfoMap.entrySet()) {
         String segmentName = entry.getKey();
         SegmentMetadataInfo segmentMetadataInfo = entry.getValue();
         segmentNames.add(segmentName);
         File tempEncryptedFile;
         File tempDecryptedFile;
         File tempSegmentDir;
-        String sourceDownloadURIStr = segmentMetadataInfo.getSegmentDownloadURI();
-        if (StringUtils.isEmpty(sourceDownloadURIStr)) {
-          throw new ControllerApplicationException(LOGGER,
-              "'DOWNLOAD_URI' is required as a field within the multipart object for METADATA batch upload mode.",
-              Response.Status.BAD_REQUEST);
-        }
+        URI source = validatedSources.get(segmentName);
+        String sourceDownloadURIStr = source.toString();
         // The downloadUri for putting into segment zk metadata
         String segmentDownloadURIStr = sourceDownloadURIStr;
 
@@ -593,18 +648,15 @@ public class PinotSegmentUploadDownloadRestletResource {
 
         boolean encryptSegment = StringUtils.isNotEmpty(crypterClassNameInHeader);
         File destFile = encryptSegment ? tempEncryptedFile : tempDecryptedFile;
-        // override copySegmentToFinalLocation if override provided in headers:COPY_SEGMENT_TO_DEEP_STORE
-        // else set to false for backward compatibility
-        String copySegmentToDeepStore = extractHttpHeader(headers,
-            FileUploadDownloadClient.CustomHeaders.COPY_SEGMENT_TO_DEEP_STORE);
-        boolean copySegmentToFinalLocation = Boolean.parseBoolean(copySegmentToDeepStore);
         createSegmentFileFromSegmentMetadataInfo(segmentMetadataInfo, destFile);
         if (encryptSegment) {
           decryptFile(crypterClassNameInHeader, tempEncryptedFile, tempDecryptedFile);
         }
 
-        String metadataProviderClass = DefaultMetadataExtractor.class.getName();
-        SegmentMetadata segmentMetadata = getSegmentMetadata(tempDecryptedFile, tempSegmentDir, metadataProviderClass);
+        SegmentMetadata segmentMetadata = getSegmentMetadata(tempDecryptedFile, tempSegmentDir, uploadType, pathBudget);
+        String segmentMetadataTableName =
+            normalizeTableName(segmentMetadata.getTableName(), tableType, headers, "segment metadata table name");
+        validateMatchingTableName(rawTableName, segmentMetadataTableName, "segment metadata table name");
         LOGGER.info("Processing upload request for segment: {} of table: {} with upload type: {} from client: {}, "
                 + "ingestion descriptor: {}", segmentName, tableNameWithType, uploadType, clientAddress,
             ingestionDescriptor);
@@ -613,9 +665,18 @@ public class PinotSegmentUploadDownloadRestletResource {
         if (tableConfig.getIngestionConfig() == null || tableConfig.getIngestionConfig().isSegmentTimeValueCheck()) {
           SegmentValidationUtils.validateTimeInterval(segmentMetadata, tableConfig);
         }
+        SegmentValidationUtils.validateUpsertSegmentPartitionMetadata(segmentMetadata, tableConfig);
         // TODO: Include the un-tarred segment size when using the METADATA push rest API. Currently we can only use the
-        //  tarred segment size as an approximation. Additionally, add the storage quota check for batch upload mode.
-        long segmentSizeInBytes = getSegmentSizeFromFile(sourceDownloadURIStr);
+        //  tarred segment size as an approximation.
+        long segmentSizeInBytes = SegmentValidationUtils.getSegmentSizeFromFile(source);
+        if (segmentSizeInBytes > 0) {
+          // Only check storage quota when segment size is available
+          SegmentValidationUtils.checkStorageQuota(segmentName, segmentSizeInBytes, segmentSizeInBytes, tableConfig,
+              _storageQuotaChecker);
+        } else {
+          LOGGER.warn("Skipping storage quota check for segment: {} of table: {} as segment size is unavailable",
+              segmentName, tableNameWithType);
+        }
 
         // Encrypt segment
         String crypterNameInTableConfig = tableConfig.getValidationConfig().getCrypterClassName();
@@ -642,8 +703,8 @@ public class PinotSegmentUploadDownloadRestletResource {
             new SegmentUploadMetadata(segmentDownloadURIStr, sourceDownloadURIStr, finalSegmentLocationURI,
                 segmentSizeInBytes, segmentMetadata, encryptionInfo);
         segmentUploadMetadataList.add(segmentUploadMetadata);
-        LOGGER.info("Using segment download URI: {} for segment: {} of table: {} (move segment: {})",
-            segmentDownloadURIStr, segmentFile, tableNameWithType, copySegmentToFinalLocation);
+        LOGGER.info("Registering segment: {} of table: {} (copy to deep store: {})",
+            segmentName, tableNameWithType, copySegmentToFinalLocation);
         // complete segment operations for all the segments
         if (++entryCount == segmentsMetadataInfoMap.size()) {
           ZKOperator zkOperator = new ZKOperator(_pinotHelixResourceManager, _controllerConf, _controllerMetrics);
@@ -654,11 +715,23 @@ public class PinotSegmentUploadDownloadRestletResource {
     } catch (Exception e) {
       _controllerMetrics.addMeteredGlobalValue(ControllerMeter.CONTROLLER_SEGMENT_UPLOAD_ERROR,
           segmentUploadMetadataList.size());
-      throw new ControllerApplicationException(LOGGER,
-          "Exception while processing segments to upload: " + e.getMessage(), Response.Status.INTERNAL_SERVER_ERROR, e);
+      _controllerMetrics.addMeteredTableValue(tableName, ControllerMeter.CONTROLLER_TABLE_SEGMENT_UPLOAD_ERROR,
+          segmentUploadMetadataList.size());
+      if (e instanceof WebApplicationException) {
+        if (((WebApplicationException) e).getResponse().getStatus()
+            == Response.Status.FORBIDDEN.getStatusCode()) {
+          LOGGER.error("Segment upload forbidden for segments: {} of table: {}",
+              segmentNames, tableNameWithType);
+        }
+        throw (WebApplicationException) e;
+      } else {
+        throw new ControllerApplicationException(LOGGER,
+            "Exception while processing segments to upload: " + e.getMessage(), Response.Status.INTERNAL_SERVER_ERROR,
+            e);
+      }
     } finally {
       cleanupTempFiles(tempFiles);
-      multiPart.cleanup();
+      cleanupMultiPart(multiPart);
     }
 
     return new SuccessResponse(String.format("Successfully uploaded segments: %s of table: %s in %s ms",
@@ -668,6 +741,99 @@ public class PinotSegmentUploadDownloadRestletResource {
   private void cleanupTempFiles(List<File> tempFiles) {
     for (File tempFile : tempFiles) {
       FileUtils.deleteQuietly(tempFile);
+    }
+  }
+
+  /// Releases the temporary files Jersey spilled the multipart body into. Safe to call more than once, and safe on the
+  /// paths where the request carried no multipart body at all.
+  @VisibleForTesting
+  static void cleanupMultiPart(@Nullable FormDataMultiPart multiPart) {
+    if (multiPart == null) {
+      return;
+    }
+    try {
+      multiPart.cleanup();
+    } catch (Exception e) {
+      // Never let cleanup mask the outcome of the request it belongs to.
+      LOGGER.warn("Caught exception while cleaning up the multipart request", e);
+    }
+  }
+
+  @VisibleForTesting
+  static String resolveDestinationTableName(@Nullable String requestTableName, @Nullable String headerTableName,
+      @Nullable String metadataTableName, TableType tableType, HttpHeaders headers,
+      boolean requireMatchingMetadataTable) {
+    String requestedTableName = resolveRequestedTableName(requestTableName, headerTableName, tableType, headers);
+    return resolveDestinationTableName(requestedTableName, metadataTableName, tableType, headers,
+        requireMatchingMetadataTable);
+  }
+
+  @Nullable
+  private static String resolveRequestedTableName(@Nullable String requestTableName, @Nullable String headerTableName,
+      TableType tableType, HttpHeaders headers) {
+    String normalizedRequestTable = normalizeTableName(requestTableName, tableType, headers, "request tableName");
+    String normalizedHeaderTable = normalizeTableName(headerTableName, tableType, headers,
+        CommonConstants.Controller.TABLE_NAME_HTTP_HEADER + " header");
+    String destinationTable = normalizedRequestTable != null ? normalizedRequestTable
+        : normalizedHeaderTable;
+    if (destinationTable != null) {
+      validateMatchingTableName(destinationTable, normalizedHeaderTable,
+          CommonConstants.Controller.TABLE_NAME_HTTP_HEADER + " header");
+    }
+    return destinationTable;
+  }
+
+  private static String resolveDestinationTableName(@Nullable String requestedTableName,
+      @Nullable String metadataTableName, TableType tableType, HttpHeaders headers,
+      boolean requireMatchingMetadataTable) {
+    String normalizedMetadataTable = null;
+    if (requireMatchingMetadataTable || requestedTableName == null) {
+      normalizedMetadataTable =
+          normalizeTableName(metadataTableName, tableType, headers, "segment metadata table name");
+    }
+    String destinationTable = requestedTableName != null ? requestedTableName : normalizedMetadataTable;
+    if (destinationTable == null) {
+      throw new ControllerApplicationException(LOGGER,
+          "Table name is required in the request, " + CommonConstants.Controller.TABLE_NAME_HTTP_HEADER
+              + " header, or segment metadata",
+          Response.Status.BAD_REQUEST);
+    }
+
+    if (requireMatchingMetadataTable) {
+      validateMatchingTableName(destinationTable, normalizedMetadataTable, "segment metadata table name");
+    }
+    return destinationTable;
+  }
+
+  @Nullable
+  private static String normalizeTableName(@Nullable String tableName, TableType tableType, HttpHeaders headers,
+      String source) {
+    if (tableName == null) {
+      return null;
+    }
+    if (StringUtils.isBlank(tableName)) {
+      throw new ControllerApplicationException(LOGGER, "Invalid " + source + ": table name must not be blank",
+          Response.Status.BAD_REQUEST);
+    }
+    try {
+      TableType tableTypeFromName = TableNameBuilder.getTableTypeFromTableName(tableName);
+      if (tableTypeFromName != null && tableTypeFromName != tableType) {
+        throw new IllegalArgumentException(
+            String.format("Table name: %s does not match table type: %s", tableName, tableType));
+      }
+      return DatabaseUtils.translateTableName(TableNameBuilder.extractRawTableName(tableName), headers);
+    } catch (RuntimeException e) {
+      throw new ControllerApplicationException(LOGGER, "Invalid " + source + ": " + e.getMessage(),
+          Response.Status.BAD_REQUEST, e);
+    }
+  }
+
+  private static void validateMatchingTableName(String destinationTable, @Nullable String suppliedTable,
+      String source) {
+    if (suppliedTable != null && !destinationTable.equals(suppliedTable)) {
+      throw new ControllerApplicationException(LOGGER,
+          String.format("%s '%s' does not match destination table '%s'", source, suppliedTable, destinationTable),
+          Response.Status.BAD_REQUEST);
     }
   }
 
@@ -714,26 +880,80 @@ public class PinotSegmentUploadDownloadRestletResource {
     return out;
   }
 
-  private void downloadSegmentFileFromURI(String currentSegmentLocationURI, File destFile, String tableName)
-      throws Exception {
-    if (currentSegmentLocationURI == null || currentSegmentLocationURI.isEmpty()) {
-      throw new ControllerApplicationException(LOGGER, "Failed to get downloadURI, needed for URI upload",
-          Response.Status.BAD_REQUEST);
+  private URI validateSource(ControllerFilePathProvider provider, @Nullable String source,
+      @Nullable String rawTableName, Mode mode) {
+    if (StringUtils.isEmpty(source)) {
+      throw new ControllerApplicationException(LOGGER, "DOWNLOAD_URI is required", Response.Status.BAD_REQUEST);
     }
-    LOGGER.info("Downloading segment from {} to {} for table {}", currentSegmentLocationURI, destFile.getAbsolutePath(),
-        tableName);
-    URI uri = new URI(currentSegmentLocationURI);
-    if (uri.getScheme().equalsIgnoreCase("file")) {
-      throw new ControllerApplicationException(LOGGER, "Unsupported URI: " + currentSegmentLocationURI,
-          Response.Status.BAD_REQUEST);
+    try {
+      SegmentUploadSourcePolicy policy = new SegmentUploadSourcePolicy(provider.getDataDirURI(),
+          _controllerConf.getSegmentUploadAllowedSources(rawTableName));
+      return policy.validate(new URI(source), rawTableName, mode);
+    } catch (IllegalArgumentException | URISyntaxException e) {
+      LOGGER.debug("Could not validate segment upload source: {}", e.getClass().getSimpleName());
+      throw new ControllerApplicationException(LOGGER, "Segment upload source URI is not allowed; check "
+          + ControllerConf.SEGMENT_UPLOAD_ALLOWED_SOURCES, Response.Status.BAD_REQUEST);
     }
-    SegmentFetcherFactory.fetchSegmentToLocal(currentSegmentLocationURI, destFile);
   }
 
-  private SegmentMetadata getSegmentMetadata(File tempDecryptedFile, File tempSegmentDir, String metadataProviderClass)
+  private URI validateMetadataSource(ControllerFilePathProvider provider,
+      @Nullable String source, String rawTableName, String tableNameWithType, String segmentName, boolean copy) {
+    // A minion can refresh the metadata of a segment that already uses the controller's download URL.
+    if (!copy && provider.getDataDirURI().getScheme().equals(CommonConstants.Segment.LOCAL_SEGMENT_SCHEME)) {
+      String controllerUrl =
+          URIUtils.getPath(provider.getVip(), "segments", rawTableName, URIUtils.encode(segmentName));
+      if (controllerUrl.equals(source)) {
+        SegmentZKMetadata existing = _pinotHelixResourceManager.getSegmentZKMetadata(tableNameWithType, segmentName);
+        if (existing != null && controllerUrl.equals(existing.getDownloadUrl())) {
+          return URI.create(controllerUrl);
+        }
+      }
+    }
+    return validateSource(provider, source, rawTableName, copy ? Mode.METADATA_COPY : Mode.METADATA_REFERENCE);
+  }
+
+  private static void fetchUploadSource(URI source, File destination) {
+    try {
+      SegmentFetcherFactory.fetchSegmentToLocalForUpload(source, destination);
+    } catch (IllegalArgumentException e) {
+      throw new ControllerApplicationException(LOGGER, "Segment upload source URI is not allowed",
+          Response.Status.BAD_REQUEST);
+    } catch (Exception e) {
+      throw new ControllerApplicationException(LOGGER, "Could not download segment from source",
+          Response.Status.INTERNAL_SERVER_ERROR);
+    }
+  }
+
+  private ArchivePathBudget newArchivePathBudget() {
+    return new ArchivePathBudget(_controllerConf.getSegmentUploadArchiveMaxPathDepth(),
+        _controllerConf.getSegmentUploadArchiveMaxEntryNameLength(),
+        _controllerConf.getSegmentUploadArchiveMaxPathWork());
+  }
+
+  @VisibleForTesting
+  SegmentMetadata getSegmentMetadata(File archive, File tempSegmentDir, FileUploadType uploadType)
       throws Exception {
-    // Call metadata provider to extract metadata with file object uri
-    return MetadataExtractorFactory.create(metadataProviderClass).extractMetadata(tempDecryptedFile, tempSegmentDir);
+    return getSegmentMetadata(archive, tempSegmentDir, uploadType, newArchivePathBudget());
+  }
+
+  private SegmentMetadata getSegmentMetadata(File archive, File tempSegmentDir, FileUploadType uploadType,
+      ArchivePathBudget pathBudget)
+      throws Exception {
+    boolean metadataOnly = uploadType == FileUploadType.METADATA;
+    long maxExpandedBytes = metadataOnly ? _controllerConf.getSegmentUploadMetadataMaxExpandedBytes()
+        : _controllerConf.getSegmentUploadArchiveMaxExpandedBytes();
+    int maxEntries = metadataOnly ? _controllerConf.getSegmentUploadMetadataMaxEntries()
+        : _controllerConf.getSegmentUploadArchiveMaxEntries();
+    try {
+      return new DefaultMetadataExtractor().extractMetadata(archive, tempSegmentDir, maxExpandedBytes, maxEntries,
+          pathBudget);
+    } catch (ArchiveExtractionLimitException e) {
+      throw archiveLimitExceeded(e);
+    }
+  }
+
+  private static ControllerApplicationException archiveLimitExceeded(ArchiveExtractionLimitException e) {
+    return new ControllerApplicationException(LOGGER, e.getMessage(), Response.Status.REQUEST_ENTITY_TOO_LARGE);
   }
 
   private void decryptFile(String crypterClassName, File tempEncryptedFile, File tempDecryptedFile) {
@@ -748,7 +968,7 @@ public class PinotSegmentUploadDownloadRestletResource {
   @Produces(MediaType.APPLICATION_JSON)
   @Consumes(MediaType.APPLICATION_JSON)
   @Path("/segments")
-  @Authorize(targetType = TargetType.CLUSTER, action = Actions.Cluster.UPLOAD_SEGMENT)
+  @Authorize(targetType = TargetType.CLUSTER, action = Actions.Cluster.UPLOAD_SEGMENT, tableScopeParam = "tableName")
   @Authenticate(AccessType.CREATE)
   @ApiOperation(value = "Upload a segment", notes = "Upload a segment as json")
   @ApiResponses(value = {
@@ -758,6 +978,7 @@ public class PinotSegmentUploadDownloadRestletResource {
       @ApiResponse(code = 409, message = "Segment already exists or another parallel push in progress"),
       @ApiResponse(code = 410, message = "Segment to refresh does not exist"),
       @ApiResponse(code = 412, message = "CRC check fails"),
+      @ApiResponse(code = 413, message = ARCHIVE_LIMIT_RESPONSE),
       @ApiResponse(code = 500, message = "Internal error")
   })
   @TrackInflightRequestMetrics
@@ -766,7 +987,9 @@ public class PinotSegmentUploadDownloadRestletResource {
   // request if a multipart object is not sent. This endpoint does not move the segment to its final location;
   // it keeps it at the downloadURI header that is set. We will not support this endpoint going forward.
   public void uploadSegmentAsJson(String segmentJsonStr,
-      @ApiParam(value = "Name of the table") @QueryParam(FileUploadDownloadClient.QueryParameters.TABLE_NAME)
+      @ApiParam(value = "Name of the table to upload into. Must match segment.table.name in segment metadata when both "
+          + "are set. Falls back to metadata when omitted.")
+      @QueryParam(FileUploadDownloadClient.QueryParameters.TABLE_NAME)
       String tableName,
       @ApiParam(value = "Type of the table") @QueryParam(FileUploadDownloadClient.QueryParameters.TABLE_TYPE)
       @DefaultValue("OFFLINE") String tableType,
@@ -775,10 +998,10 @@ public class PinotSegmentUploadDownloadRestletResource {
       boolean enableParallelPushProtection,
       @ApiParam(value = "Whether to refresh if the segment already exists") @DefaultValue("true")
       @QueryParam(FileUploadDownloadClient.QueryParameters.ALLOW_REFRESH) boolean allowRefresh,
-      @Context HttpHeaders headers, @Context Request request, @Suspended final AsyncResponse asyncResponse) {
+      @Context HttpHeaders headers, @Context Request request, @Suspended AsyncResponse asyncResponse) {
     try {
       asyncResponse.resume(uploadSegment(tableName, TableType.valueOf(tableType.toUpperCase()), null, false,
-          enableParallelPushProtection, allowRefresh, headers, request));
+          enableParallelPushProtection, allowRefresh, true, headers, request));
     } catch (Throwable t) {
       asyncResponse.resume(t);
     }
@@ -789,7 +1012,7 @@ public class PinotSegmentUploadDownloadRestletResource {
   @Produces(MediaType.APPLICATION_JSON)
   @Consumes(MediaType.MULTIPART_FORM_DATA)
   @Path("/segments")
-  @Authorize(targetType = TargetType.CLUSTER, action = Actions.Cluster.UPLOAD_SEGMENT)
+  @Authorize(targetType = TargetType.CLUSTER, action = Actions.Cluster.UPLOAD_SEGMENT, tableScopeParam = "tableName")
   @Authenticate(AccessType.CREATE)
   @ApiOperation(value = "Upload a segment", notes = "Upload a segment as binary")
   @ApiResponses(value = {
@@ -799,13 +1022,16 @@ public class PinotSegmentUploadDownloadRestletResource {
       @ApiResponse(code = 409, message = "Segment already exists or another parallel push in progress"),
       @ApiResponse(code = 410, message = "Segment to refresh does not exist"),
       @ApiResponse(code = 412, message = "CRC check fails"),
+      @ApiResponse(code = 413, message = ARCHIVE_LIMIT_RESPONSE),
       @ApiResponse(code = 500, message = "Internal error")
   })
   @TrackInflightRequestMetrics
   @TrackedByGauge(gauge = ControllerGauge.SEGMENT_UPLOADS_IN_PROGRESS)
   // For the multipart endpoint, we will always move segment to final location regardless of the segment endpoint.
   public void uploadSegmentAsMultiPart(FormDataMultiPart multiPart,
-      @ApiParam(value = "Name of the table") @QueryParam(FileUploadDownloadClient.QueryParameters.TABLE_NAME)
+      @ApiParam(value = "Name of the table to upload into. Must match segment.table.name in segment metadata when both "
+          + "are set. Falls back to metadata when omitted.")
+      @QueryParam(FileUploadDownloadClient.QueryParameters.TABLE_NAME)
       String tableName,
       @ApiParam(value = "Type of the table") @QueryParam(FileUploadDownloadClient.QueryParameters.TABLE_TYPE)
       @DefaultValue("OFFLINE") String tableType,
@@ -814,10 +1040,10 @@ public class PinotSegmentUploadDownloadRestletResource {
       boolean enableParallelPushProtection,
       @ApiParam(value = "Whether to refresh if the segment already exists") @DefaultValue("true")
       @QueryParam(FileUploadDownloadClient.QueryParameters.ALLOW_REFRESH) boolean allowRefresh,
-      @Context HttpHeaders headers, @Context Request request, @Suspended final AsyncResponse asyncResponse) {
+      @Context HttpHeaders headers, @Context Request request, @Suspended AsyncResponse asyncResponse) {
     try {
       asyncResponse.resume(uploadSegment(tableName, TableType.valueOf(tableType.toUpperCase()), multiPart, true,
-          enableParallelPushProtection, allowRefresh, headers, request));
+          enableParallelPushProtection, allowRefresh, true, headers, request));
     } catch (Throwable t) {
       asyncResponse.resume(t);
     }
@@ -838,6 +1064,7 @@ public class PinotSegmentUploadDownloadRestletResource {
       @ApiResponse(code = 409, message = "Segment already exists or another parallel push in progress"),
       @ApiResponse(code = 410, message = "Segment to refresh does not exist"),
       @ApiResponse(code = 412, message = "CRC check fails"),
+      @ApiResponse(code = 413, message = ARCHIVE_LIMIT_RESPONSE),
       @ApiResponse(code = 500, message = "Internal error")
   })
   @TrackInflightRequestMetrics
@@ -862,7 +1089,7 @@ public class PinotSegmentUploadDownloadRestletResource {
       boolean allowRefresh,
       @Context HttpHeaders headers,
       @Context Request request,
-      @Suspended final AsyncResponse asyncResponse) {
+      @Suspended AsyncResponse asyncResponse) {
     if (StringUtils.isEmpty(tableName)) {
       throw new ControllerApplicationException(LOGGER,
           "tableName is a required field while uploading segments in batch mode.", Response.Status.BAD_REQUEST);
@@ -899,6 +1126,7 @@ public class PinotSegmentUploadDownloadRestletResource {
       @ApiResponse(code = 409, message = "Segment already exists or another parallel push in progress"),
       @ApiResponse(code = 410, message = "Segment to refresh does not exist"),
       @ApiResponse(code = 412, message = "CRC check fails"),
+      @ApiResponse(code = 413, message = ARCHIVE_LIMIT_RESPONSE),
       @ApiResponse(code = 500, message = "Internal error")
   })
   @TrackInflightRequestMetrics
@@ -907,7 +1135,8 @@ public class PinotSegmentUploadDownloadRestletResource {
   // request if a multipart object is not sent. This endpoint is recommended for use. It differs from the first
   // endpoint in how it moves the segment to a Pinot-determined final directory.
   public void uploadSegmentAsJsonV2(String segmentJsonStr,
-      @ApiParam(value = "Name of the table") @QueryParam(FileUploadDownloadClient.QueryParameters.TABLE_NAME)
+      @ApiParam(value = "Name of the table to upload into. Overrides segment.table.name in segment metadata when set.")
+      @QueryParam(FileUploadDownloadClient.QueryParameters.TABLE_NAME)
       String tableName,
       @ApiParam(value = "Type of the table") @QueryParam(FileUploadDownloadClient.QueryParameters.TABLE_TYPE)
       @DefaultValue("OFFLINE") String tableType,
@@ -916,11 +1145,11 @@ public class PinotSegmentUploadDownloadRestletResource {
       boolean enableParallelPushProtection,
       @ApiParam(value = "Whether to refresh if the segment already exists") @DefaultValue("true")
       @QueryParam(FileUploadDownloadClient.QueryParameters.ALLOW_REFRESH) boolean allowRefresh,
-      @Context HttpHeaders headers, @Context Request request, @Suspended final AsyncResponse asyncResponse) {
+      @Context HttpHeaders headers, @Context Request request, @Suspended AsyncResponse asyncResponse) {
     try {
       asyncResponse.resume(
           uploadSegment(tableName, TableType.valueOf(tableType.toUpperCase()), null, true, enableParallelPushProtection,
-              allowRefresh, headers, request));
+              allowRefresh, false, headers, request));
     } catch (Throwable t) {
       asyncResponse.resume(t);
     }
@@ -941,13 +1170,14 @@ public class PinotSegmentUploadDownloadRestletResource {
       @ApiResponse(code = 409, message = "Segment already exists or another parallel push in progress"),
       @ApiResponse(code = 410, message = "Segment to refresh does not exist"),
       @ApiResponse(code = 412, message = "CRC check fails"),
+      @ApiResponse(code = 413, message = ARCHIVE_LIMIT_RESPONSE),
       @ApiResponse(code = 500, message = "Internal error")
   })
   @TrackInflightRequestMetrics
   @TrackedByGauge(gauge = ControllerGauge.SEGMENT_UPLOADS_IN_PROGRESS)
-  // This behavior does not differ from v1 of the same endpoint.
   public void uploadSegmentAsMultiPartV2(FormDataMultiPart multiPart,
-      @ApiParam(value = "Name of the table") @QueryParam(FileUploadDownloadClient.QueryParameters.TABLE_NAME)
+      @ApiParam(value = "Name of the table to upload into. Overrides segment.table.name in segment metadata when set.")
+      @QueryParam(FileUploadDownloadClient.QueryParameters.TABLE_NAME)
       String tableName,
       @ApiParam(value = "Type of the table") @QueryParam(FileUploadDownloadClient.QueryParameters.TABLE_TYPE)
       @DefaultValue("OFFLINE") String tableType,
@@ -956,10 +1186,10 @@ public class PinotSegmentUploadDownloadRestletResource {
       boolean enableParallelPushProtection,
       @ApiParam(value = "Whether to refresh if the segment already exists") @DefaultValue("true")
       @QueryParam(FileUploadDownloadClient.QueryParameters.ALLOW_REFRESH) boolean allowRefresh,
-      @Context HttpHeaders headers, @Context Request request, @Suspended final AsyncResponse asyncResponse) {
+      @Context HttpHeaders headers, @Context Request request, @Suspended AsyncResponse asyncResponse) {
     try {
       asyncResponse.resume(uploadSegment(tableName, TableType.valueOf(tableType.toUpperCase()), multiPart, true,
-          enableParallelPushProtection, allowRefresh, headers, request));
+          enableParallelPushProtection, allowRefresh, false, headers, request));
     } catch (Throwable t) {
       asyncResponse.resume(t);
     }
@@ -971,12 +1201,14 @@ public class PinotSegmentUploadDownloadRestletResource {
   @Authenticate(AccessType.UPDATE)
   @Produces(MediaType.APPLICATION_JSON)
   @ApiOperation(value = "Start to replace segments", notes = "Start to replace segments")
-  public Response startReplaceSegments(
+  @ManagedAsync
+  public void startReplaceSegments(
       @ApiParam(value = "Name of the table", required = true) @PathParam("tableName") String tableName,
       @ApiParam(value = "OFFLINE|REALTIME", required = true) @QueryParam("type") String tableTypeStr,
       @ApiParam(value = "Force cleanup") @QueryParam("forceCleanup") @DefaultValue("false") boolean forceCleanup,
       @ApiParam(value = "Fields belonging to start replace segment request", required = true)
-      StartReplaceSegmentsRequest startReplaceSegmentsRequest, @Context HttpHeaders headers) {
+      StartReplaceSegmentsRequest startReplaceSegmentsRequest, @Context HttpHeaders headers,
+      @Suspended AsyncResponse asyncResponse) {
     tableName = DatabaseUtils.translateTableName(tableName, headers);
     TableType tableType = Constants.validateTableType(tableTypeStr);
     if (tableType == null) {
@@ -985,14 +1217,18 @@ public class PinotSegmentUploadDownloadRestletResource {
     }
     String tableNameWithType =
         ResourceUtils.getExistingTableNamesWithType(_pinotHelixResourceManager, tableName, tableType, LOGGER).get(0);
+    ResourceUtils.checkMaterializedViewWrite(tableNameWithType, headers, _pinotHelixResourceManager,
+        _accessControlFactory, LOGGER);
     try {
       String segmentLineageEntryId = _pinotHelixResourceManager.startReplaceSegments(tableNameWithType,
           startReplaceSegmentsRequest.getSegmentsFrom(), startReplaceSegmentsRequest.getSegmentsTo(), forceCleanup,
           startReplaceSegmentsRequest.getCustomMap());
-      return Response.ok(JsonUtils.newObjectNode().put("segmentLineageEntryId", segmentLineageEntryId)).build();
+      asyncResponse.resume(
+          Response.ok(JsonUtils.newObjectNode().put("segmentLineageEntryId", segmentLineageEntryId)).build());
     } catch (Exception e) {
       _controllerMetrics.addMeteredTableValue(tableNameWithType, ControllerMeter.NUMBER_START_REPLACE_FAILURE, 1);
-      throw new ControllerApplicationException(LOGGER, e.getMessage(), Response.Status.INTERNAL_SERVER_ERROR, e);
+      asyncResponse.resume(
+          new ControllerApplicationException(LOGGER, e.getMessage(), Response.Status.INTERNAL_SERVER_ERROR, e));
     }
   }
 
@@ -1002,13 +1238,17 @@ public class PinotSegmentUploadDownloadRestletResource {
   @Authenticate(AccessType.UPDATE)
   @Produces(MediaType.APPLICATION_JSON)
   @ApiOperation(value = "End to replace segments", notes = "End to replace segments")
-  public Response endReplaceSegments(
+  @ManagedAsync
+  public void endReplaceSegments(
       @ApiParam(value = "Name of the table", required = true) @PathParam("tableName") String tableName,
       @ApiParam(value = "OFFLINE|REALTIME", required = true) @QueryParam("type") String tableTypeStr,
       @ApiParam(value = "Segment lineage entry id returned by startReplaceSegments API", required = true)
       @QueryParam("segmentLineageEntryId") String segmentLineageEntryId,
+      @ApiParam(value = "Trigger an immediate segment cleanup") @QueryParam("cleanup") @DefaultValue("false")
+      boolean cleanupSegments,
       @ApiParam(value = "Fields belonging to end replace segment request")
-      EndReplaceSegmentsRequest endReplaceSegmentsRequest, @Context HttpHeaders headers) {
+      EndReplaceSegmentsRequest endReplaceSegmentsRequest, @Context HttpHeaders headers,
+      @Suspended AsyncResponse asyncResponse) {
     tableName = DatabaseUtils.translateTableName(tableName, headers);
     TableType tableType = Constants.validateTableType(tableTypeStr);
     if (tableType == null) {
@@ -1017,15 +1257,21 @@ public class PinotSegmentUploadDownloadRestletResource {
     }
     String tableNameWithType =
         ResourceUtils.getExistingTableNamesWithType(_pinotHelixResourceManager, tableName, tableType, LOGGER).get(0);
+    ResourceUtils.checkMaterializedViewWrite(tableNameWithType, headers, _pinotHelixResourceManager,
+        _accessControlFactory, LOGGER);
     try {
       // Check that the segment lineage entry id is valid
       Preconditions.checkNotNull(segmentLineageEntryId, "'segmentLineageEntryId' should not be null");
       _pinotHelixResourceManager.endReplaceSegments(tableNameWithType, segmentLineageEntryId,
           endReplaceSegmentsRequest);
-      return Response.ok().build();
+      if (cleanupSegments) {
+        _pinotHelixResourceManager.invokeControllerPeriodicTask(tableNameWithType, RetentionManager.TASK_NAME, null);
+      }
+      asyncResponse.resume(Response.ok().build());
     } catch (Exception e) {
       _controllerMetrics.addMeteredTableValue(tableNameWithType, ControllerMeter.NUMBER_END_REPLACE_FAILURE, 1);
-      throw new ControllerApplicationException(LOGGER, e.getMessage(), Response.Status.INTERNAL_SERVER_ERROR, e);
+      asyncResponse.resume(
+          new ControllerApplicationException(LOGGER, e.getMessage(), Response.Status.INTERNAL_SERVER_ERROR, e));
     }
   }
 
@@ -1035,7 +1281,8 @@ public class PinotSegmentUploadDownloadRestletResource {
   @Authenticate(AccessType.UPDATE)
   @Produces(MediaType.APPLICATION_JSON)
   @ApiOperation(value = "Revert segments replacement", notes = "Revert segments replacement")
-  public Response revertReplaceSegments(
+  @ManagedAsync
+  public void revertReplaceSegments(
       @ApiParam(value = "Name of the table", required = true) @PathParam("tableName") String tableName,
       @ApiParam(value = "OFFLINE|REALTIME", required = true) @QueryParam("type") String tableTypeStr,
       @ApiParam(value = "Segment lineage entry id to revert", required = true) @QueryParam("segmentLineageEntryId")
@@ -1043,7 +1290,8 @@ public class PinotSegmentUploadDownloadRestletResource {
       @ApiParam(value = "Force revert in case the user knows that the lineage entry is interrupted")
       @QueryParam("forceRevert") @DefaultValue("false") boolean forceRevert,
       @ApiParam(value = "Fields belonging to revert replace segment request")
-      RevertReplaceSegmentsRequest revertReplaceSegmentsRequest, @Context HttpHeaders headers) {
+      RevertReplaceSegmentsRequest revertReplaceSegmentsRequest, @Context HttpHeaders headers,
+      @Suspended AsyncResponse asyncResponse) {
     tableName = DatabaseUtils.translateTableName(tableName, headers);
     TableType tableType = Constants.validateTableType(tableTypeStr);
     if (tableType == null) {
@@ -1052,15 +1300,18 @@ public class PinotSegmentUploadDownloadRestletResource {
     }
     String tableNameWithType =
         ResourceUtils.getExistingTableNamesWithType(_pinotHelixResourceManager, tableName, tableType, LOGGER).get(0);
+    ResourceUtils.checkMaterializedViewWrite(tableNameWithType, headers, _pinotHelixResourceManager,
+        _accessControlFactory, LOGGER);
     try {
       // Check that the segment lineage entry id is valid
       Preconditions.checkNotNull(segmentLineageEntryId, "'segmentLineageEntryId' should not be null");
       _pinotHelixResourceManager.revertReplaceSegments(tableNameWithType, segmentLineageEntryId, forceRevert,
           revertReplaceSegmentsRequest);
-      return Response.ok().build();
+      asyncResponse.resume(Response.ok().build());
     } catch (Exception e) {
       _controllerMetrics.addMeteredTableValue(tableNameWithType, ControllerMeter.NUMBER_REVERT_REPLACE_FAILURE, 1);
-      throw new ControllerApplicationException(LOGGER, e.getMessage(), Response.Status.INTERNAL_SERVER_ERROR, e);
+      asyncResponse.resume(
+          new ControllerApplicationException(LOGGER, e.getMessage(), Response.Status.INTERNAL_SERVER_ERROR, e));
     }
   }
 
@@ -1078,6 +1329,7 @@ public class PinotSegmentUploadDownloadRestletResource {
       @ApiResponse(code = 403, message = "Segment validation fails"),
       @ApiResponse(code = 409, message = "Segment already exists or another parallel push in progress"),
       @ApiResponse(code = 412, message = "CRC check fails"),
+      @ApiResponse(code = 413, message = ARCHIVE_LIMIT_RESPONSE),
       @ApiResponse(code = 500, message = "Internal error")
   })
   @TrackInflightRequestMetrics
@@ -1129,26 +1381,31 @@ public class PinotSegmentUploadDownloadRestletResource {
     String uuid = UUID.randomUUID().toString();
     File segmentMetadataDir =
         new File(FileUtils.getTempDirectory(), SegmentUploadConstants.SEGMENT_METADATA_DIR_PREFIX + uuid);
-    FileUtils.copyFile(creationMetaFile, new File(segmentMetadataDir, V1Constants.SEGMENT_CREATION_META));
-    FileUtils.copyFile(metadataPropertiesFile,
-        new File(segmentMetadataDir, V1Constants.MetadataKeys.METADATA_FILE_NAME));
     File segmentMetadataTarFile = new File(FileUtils.getTempDirectory(),
         SegmentUploadConstants.SEGMENT_METADATA_TAR_FILE_PREFIX + uuid + TarCompressionUtils.TAR_GZ_FILE_EXTENSION);
-    if (segmentMetadataTarFile.exists()) {
-      FileUtils.forceDelete(segmentMetadataTarFile);
-    }
-    TarCompressionUtils.createCompressedTarFile(segmentMetadataDir, segmentMetadataTarFile);
     try {
+      FileUtils.copyFile(creationMetaFile, new File(segmentMetadataDir, V1Constants.SEGMENT_CREATION_META));
+      FileUtils.copyFile(metadataPropertiesFile,
+          new File(segmentMetadataDir, V1Constants.MetadataKeys.METADATA_FILE_NAME));
+      if (segmentMetadataTarFile.exists()) {
+        FileUtils.forceDelete(segmentMetadataTarFile);
+      }
+      TarCompressionUtils.createCompressedTarFile(segmentMetadataDir, segmentMetadataTarFile);
       FileUtils.copyFile(segmentMetadataTarFile, destFile);
     } finally {
-      FileUtils.forceDelete(segmentMetadataTarFile);
+      // Both the staging directory and the intermediate tar file are scoped to this call. Delete quietly so that a
+      // cleanup failure does not mask the exception that caused it.
+      FileUtils.deleteQuietly(segmentMetadataDir);
+      FileUtils.deleteQuietly(segmentMetadataTarFile);
     }
   }
 
   // The multipart input would contain a single multipart and this part would contain the segment metadata
-  // files (creation.meta, metadata.properties), and an additional mapping file names 'all_segments_metadata' which
-  // would contain the mappings from segment names to segment download URI's.
-  private static Map<String, SegmentMetadataInfo> createSegmentsMetadataInfoMap(FormDataMultiPart multiPart) {
+// files (creation.meta, metadata.properties), and an additional mapping file names 'all_segments_metadata' which
+// would contain the mappings from segment names to segment download URI's.
+  @VisibleForTesting
+  static Map<String, SegmentMetadataInfo> createSegmentsMetadataInfoMap(FormDataMultiPart multiPart,
+      List<File> tempFiles, ControllerConf controllerConf, ArchivePathBudget pathBudget) {
     List<BodyPart> bodyParts = multiPart.getBodyParts();
     validateMultiPartForBatchSegmentUpload(bodyParts);
     FormDataBodyPart bodyPartFromReq = (FormDataBodyPart) bodyParts.get(0);
@@ -1157,6 +1414,7 @@ public class PinotSegmentUploadDownloadRestletResource {
     File allSegmentsMetadataTarFile = new File(FileUtils.getTempDirectory(),
         SegmentUploadConstants.ALL_SEGMENTS_METADATA_TAR_FILE_PREFIX + uuid
             + TarCompressionUtils.TAR_GZ_FILE_EXTENSION);
+    tempFiles.add(allSegmentsMetadataTarFile);
     try {
       createSegmentFileFromBodyPart(bodyPartFromReq, allSegmentsMetadataTarFile);
     } catch (IOException e) {
@@ -1167,19 +1425,26 @@ public class PinotSegmentUploadDownloadRestletResource {
     List<File> segmentsMetadataFiles = new ArrayList<>();
     File allSegmentsMetadataDir = new File(FileUtils.getTempDirectory(),
         SegmentUploadConstants.ALL_SEGMENTS_METADATA_DIR_PREFIX + uuid);
+    // This directory backs the File handles held by the returned SegmentMetadataInfo values, so it can only be
+    // removed once the caller is done with the map
+    tempFiles.add(allSegmentsMetadataDir);
     try {
       FileUtils.forceMkdir(allSegmentsMetadataDir);
-      List<File> metadataFiles = TarCompressionUtils.untar(allSegmentsMetadataTarFile, allSegmentsMetadataDir);
+      List<File> metadataFiles = TarCompressionUtils.untarWithLimits(allSegmentsMetadataTarFile, allSegmentsMetadataDir,
+          controllerConf.getBatchSegmentMetadataMaxExpandedBytes(), controllerConf.getBatchSegmentMetadataMaxEntries(),
+          pathBudget);
       if (!metadataFiles.isEmpty()) {
         segmentsMetadataFiles.addAll(metadataFiles);
       }
+    } catch (ArchiveExtractionLimitException e) {
+      throw archiveLimitExceeded(e);
     } catch (IOException e) {
       throw new ControllerApplicationException(LOGGER, "Failed to unzip the segment metadata files. ",
           Response.Status.INTERNAL_SERVER_ERROR, e);
     }
 
     Map<String, SegmentMetadataInfo> segmentsMetadataInfoMap = new HashMap<>();
-    for (File file: segmentsMetadataFiles) {
+    for (File file : segmentsMetadataFiles) {
       String fileName = file.getName();
       if (fileName.equalsIgnoreCase(SegmentUploadConstants.ALL_SEGMENTS_METADATA_FILENAME)) {
         try (InputStream inputStream = FileUtils.openInputStream(file)) {
@@ -1232,26 +1497,6 @@ public class PinotSegmentUploadDownloadRestletResource {
     } else {
       return FileUploadType.getDefaultUploadType();
     }
-  }
-
-  @VisibleForTesting
-  static long getSegmentSizeFromFile(String sourceDownloadURIStr)
-      throws IOException {
-    long segmentSizeInBytes = -1;
-    PinotFS pinotFS = null;
-    try {
-      URI segmentURI = new URI(sourceDownloadURIStr);
-      pinotFS = PinotFSFactory.create(segmentURI.getScheme());
-      segmentSizeInBytes = pinotFS.length(segmentURI);
-    } catch (Exception e) {
-      LOGGER.warn(String.format("Exception while determining segment size for segment download uri: %s",
-          sourceDownloadURIStr), e);
-    } finally {
-      if (pinotFS != null) {
-        pinotFS.close();
-      }
-    }
-    return segmentSizeInBytes;
   }
 
   @VisibleForTesting

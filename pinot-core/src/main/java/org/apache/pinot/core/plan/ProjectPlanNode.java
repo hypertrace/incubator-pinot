@@ -38,9 +38,7 @@ import org.apache.pinot.segment.spi.SegmentContext;
 import org.apache.pinot.segment.spi.datasource.DataSource;
 
 
-/**
- * The <code>ProjectPlanNode</code> provides the execution plan for fetching column values on a single segment.
- */
+/// The `ProjectPlanNode` provides the execution plan for fetching column values on a single segment.
 public class ProjectPlanNode implements PlanNode {
   private final IndexSegment _indexSegment;
   private final SegmentContext _segmentContext;
@@ -50,7 +48,7 @@ public class ProjectPlanNode implements PlanNode {
   private final BaseFilterOperator _filterOperator;
 
   public ProjectPlanNode(SegmentContext segmentContext, QueryContext queryContext,
-      Collection<ExpressionContext> expressions, int maxDocsPerCall, @Nullable BaseFilterOperator filterOperator) {
+      Collection<ExpressionContext> expressions, int maxDocsPerCall, BaseFilterOperator filterOperator) {
     _indexSegment = segmentContext.getIndexSegment();
     _segmentContext = segmentContext;
     _queryContext = queryContext;
@@ -61,11 +59,24 @@ public class ProjectPlanNode implements PlanNode {
 
   public ProjectPlanNode(SegmentContext segmentContext, QueryContext queryContext,
       Collection<ExpressionContext> expressions, int maxDocsPerCall) {
-    this(segmentContext, queryContext, expressions, maxDocsPerCall, null);
+    this(segmentContext, queryContext, expressions, maxDocsPerCall,
+        new FilterPlanNode(segmentContext, queryContext).run());
   }
 
   @Override
   public BaseProjectOperator<?> run() {
+    // NOTE: Skip creating DocIdSetOperator when maxDocsPerCall is 0 (for selection query with LIMIT 0)
+    return run(_maxDocsPerCall > 0 ? createDocIdSetOperator() : null);
+  }
+
+  /// Creates the operator that reads the matching documents, for a caller that must close it, see
+  /// [DocIdSetOperator#close()].
+  public DocIdSetOperator createDocIdSetOperator() {
+    return new DocIdSetPlanNode(_segmentContext, _queryContext, _maxDocsPerCall, _filterOperator).run();
+  }
+
+  /// Builds the projection on the given operator, or without documents when it is `null`.
+  public BaseProjectOperator<?> run(@Nullable DocIdSetOperator docIdSetOperator) {
     Set<String> projectionColumns = new HashSet<>();
     boolean hasNonIdentifierExpression = false;
     for (ExpressionContext expression : _expressions) {
@@ -77,14 +88,9 @@ public class ProjectPlanNode implements PlanNode {
     Map<String, DataSource> dataSourceMap = new HashMap<>(HashUtil.getHashMapCapacity(projectionColumns.size()));
     projectionColumns.forEach(
         column -> dataSourceMap.put(column, _indexSegment.getDataSource(column, _queryContext.getSchema())));
-    // NOTE: Skip creating DocIdSetOperator when maxDocsPerCall is 0 (for selection query with LIMIT 0)
-    DocIdSetOperator docIdSetOperator =
-        _maxDocsPerCall > 0 ? new DocIdSetPlanNode(_segmentContext, _queryContext, _maxDocsPerCall,
-            _filterOperator).run() : null;
-
     // TODO: figure out a way to close this operator, as it may hold reader context
     ProjectionOperator projectionOperator =
-        ProjectionOperatorUtils.getProjectionOperator(dataSourceMap, docIdSetOperator);
+        ProjectionOperatorUtils.getProjectionOperator(dataSourceMap, docIdSetOperator, _queryContext);
     return hasNonIdentifierExpression ? new TransformOperator(_queryContext, projectionOperator, _expressions)
         : projectionOperator;
   }

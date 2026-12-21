@@ -24,24 +24,28 @@ import java.util.List;
 import javax.annotation.Nullable;
 import org.apache.calcite.rel.type.RelDataType;
 import org.apache.calcite.rel.type.RelDataTypeFactory;
+import org.apache.calcite.sql.SqlCallBinding;
+import org.apache.calcite.sql.SqlNode;
+import org.apache.calcite.sql.SqlOperator;
 import org.apache.calcite.sql.SqlOperatorBinding;
 import org.apache.calcite.sql.type.OperandTypes;
 import org.apache.calcite.sql.type.ReturnTypes;
 import org.apache.calcite.sql.type.SqlOperandCountRanges;
 import org.apache.calcite.sql.type.SqlOperandTypeChecker;
 import org.apache.calcite.sql.type.SqlReturnTypeInference;
+import org.apache.calcite.sql.type.SqlSingleOperandTypeChecker;
 import org.apache.calcite.sql.type.SqlTypeFamily;
 import org.apache.calcite.sql.type.SqlTypeName;
 import org.apache.calcite.sql.type.SqlTypeTransforms;
+import org.apache.calcite.sql.type.SqlTypeUtil;
+import org.apache.pinot.common.function.sql.JsonTextSqlType;
 import org.apache.pinot.spi.data.DateTimeFieldSpec;
 import org.apache.pinot.spi.data.DateTimeFormatSpec;
 
 
-/**
- * The {@code TransformFunctionType} enum represents all the transform functions supported by Calcite SQL parser in
- * v2 engine.
- * TODO: Add support for scalar functions auto registration.
- */
+/// The `TransformFunctionType` enum represents all the transform functions supported by Calcite SQL parser in
+/// v2 engine.
+/// TODO: Add support for scalar functions auto registration.
 public enum TransformFunctionType {
   // arithmetic functions for single-valued columns
   ADD("add", "plus"),
@@ -94,24 +98,35 @@ public enum TransformFunctionType {
 
   // CASE WHEN function parsed as 'CASE_WHEN'
   CASE("case"),
-  TEXT_MATCH("textMatch", ReturnTypes.BOOLEAN, OperandTypes.family(SqlTypeFamily.CHARACTER, SqlTypeFamily.CHARACTER)),
+  TEXT_MATCH("textMatch", ReturnTypes.BOOLEAN, OperandTypes.family(
+      List.of(SqlTypeFamily.CHARACTER, SqlTypeFamily.CHARACTER, SqlTypeFamily.CHARACTER),
+      i -> i >= 2)),
+  // Relevance score (BM25 by default) of each document for a text search query; 0 for non-matching documents.
+  // Optional 4th argument: global statistics from TEXT_SCORE_STATS, to score with corpus-wide IDF / average length
+  TEXT_SCORE("textScore", ReturnTypes.DOUBLE, OperandTypes.family(
+      List.of(SqlTypeFamily.CHARACTER, SqlTypeFamily.CHARACTER, SqlTypeFamily.CHARACTER, SqlTypeFamily.CHARACTER),
+      i -> i >= 2)),
 
   // date type conversion functions
   CAST("cast"),
 
   // JSON extract functions
   JSON_EXTRACT_SCALAR("jsonExtractScalar",
-      opBinding -> positionalReturnTypeInferenceFromStringLiteral(opBinding, 2, SqlTypeName.VARCHAR),
-      OperandTypes.family(
-          List.of(SqlTypeFamily.CHARACTER, SqlTypeFamily.CHARACTER, SqlTypeFamily.CHARACTER, SqlTypeFamily.CHARACTER),
-          i -> i == 3)),
+      TransformFunctionType::jsonExtractScalarReturnTypeInference, jsonExtractScalarOperandTypeChecker()),
+  JSON_EXTRACT_SCALAR_FAST("jsonExtractScalarFast",
+      TransformFunctionType::jsonExtractScalarReturnTypeInference, jsonExtractScalarOperandTypeChecker()),
+  JSON_EXTRACT_SCALAR_FIRST_MATCH("jsonExtractScalarFirstMatch",
+      TransformFunctionType::jsonExtractScalarReturnTypeInference, jsonExtractScalarOperandTypeChecker()),
+  JSON_EXTRACT_SCALAR_FORY("jsonExtractScalarFory",
+      TransformFunctionType::jsonExtractScalarReturnTypeInference, jsonExtractScalarOperandTypeChecker()),
   JSON_EXTRACT_INDEX("jsonExtractIndex",
       opBinding -> positionalReturnTypeInferenceFromStringLiteral(opBinding, 2, SqlTypeName.VARCHAR),
       OperandTypes.family(
           List.of(SqlTypeFamily.CHARACTER, SqlTypeFamily.CHARACTER, SqlTypeFamily.CHARACTER, SqlTypeFamily.CHARACTER,
               SqlTypeFamily.CHARACTER), i -> i > 2)),
   JSON_EXTRACT_KEY("jsonExtractKey", ReturnTypes.TO_ARRAY,
-      OperandTypes.family(List.of(SqlTypeFamily.CHARACTER, SqlTypeFamily.CHARACTER))),
+      OperandTypes.family(
+          List.of(SqlTypeFamily.CHARACTER, SqlTypeFamily.CHARACTER, SqlTypeFamily.CHARACTER), i -> i > 1)),
 
   // Date time functions
   TIME_CONVERT("timeConvert", ReturnTypes.BIGINT,
@@ -166,11 +181,18 @@ public enum TransformFunctionType {
 
   // Special functions
   VALUE_IN("valueIn", ReturnTypes.ARG0, OperandTypes.variadic(SqlOperandCountRanges.from(2))),
+  FILTER_MV("filterMv", ReturnTypes.ARG0,
+      OperandTypes.family(List.of(SqlTypeFamily.ARRAY, SqlTypeFamily.CHARACTER))),
   MAP_VALUE("mapValue",
       ReturnTypes.cascade(opBinding -> positionalComponentType(opBinding, 2), SqlTypeTransforms.FORCE_NULLABLE),
       OperandTypes.family(List.of(SqlTypeFamily.ARRAY, SqlTypeFamily.ANY, SqlTypeFamily.ARRAY))),
-  IN_ID_SET("inIdSet", ReturnTypes.BOOLEAN, OperandTypes.family(SqlTypeFamily.ANY, SqlTypeFamily.CHARACTER)),
+  // Nullable: both the transform and the scalar function return NULL for a NULL value, unless the IdSet is empty. The
+  // multi-stage planner also uses this operator for the inIdSet scalar function (see IdSetFunctions).
+  IN_ID_SET("inIdSet", ReturnTypes.BOOLEAN_NULLABLE, OperandTypes.family(SqlTypeFamily.ANY, SqlTypeFamily.CHARACTER)),
+  // Reads another table. Register any new table-reading transform in RequestUtils.CrossTableFunction as well.
   LOOKUP("lookUp"),
+  // Runs a script: a DELETE predicate rejects it, see DeleteStatement#SCRIPT_FUNCTIONS, which must gain any new
+  // script function
   GROOVY("groovy"),
   SCALAR("scalar"),
 
@@ -285,11 +307,6 @@ public enum TransformFunctionType {
     return _names;
   }
 
-  @Deprecated
-  public List<String> getAlternativeNames() {
-    return _names;
-  }
-
   public SqlReturnTypeInference getReturnTypeInference() {
     return _returnTypeInference;
   }
@@ -298,7 +315,13 @@ public enum TransformFunctionType {
     return _operandTypeChecker;
   }
 
-  /** Returns the optional explicit returning type specification. */
+  /// Returns whether the canonicalized function name belongs to the `jsonExtractScalar` family.
+  public static boolean isJsonExtractScalar(String canonicalName) {
+    return canonicalName.equals("jsonextractscalar") || canonicalName.equals("jsonextractscalarfast")
+        || canonicalName.equals("jsonextractscalarfirstmatch") || canonicalName.equals("jsonextractscalarfory");
+  }
+
+  /// Returns the optional explicit returning type specification.
   private static RelDataType positionalReturnTypeInferenceFromStringLiteral(SqlOperatorBinding opBinding, int pos) {
     return positionalReturnTypeInferenceFromStringLiteral(opBinding, pos, SqlTypeName.ANY);
   }
@@ -310,6 +333,72 @@ public enum TransformFunctionType {
       return inferTypeFromStringLiteral(operandType, opBinding.getTypeFactory());
     }
     return opBinding.getTypeFactory().createSqlType(defaultSqlType);
+  }
+
+  private static RelDataType jsonExtractScalarReturnTypeInference(SqlOperatorBinding opBinding) {
+    if (opBinding.getOperandCount() > 2 && opBinding.isOperandLiteral(2, false)) {
+      String resultsType = opBinding.getOperandLiteralValue(2, String.class).toUpperCase();
+      RelDataTypeFactory typeFactory = opBinding.getTypeFactory();
+      switch (resultsType) {
+        case "JSON":
+          return typeFactory.createSqlType(SqlTypeName.VARCHAR);
+        case "BOOLEAN_ARRAY":
+          return typeFactory.createArrayType(typeFactory.createSqlType(SqlTypeName.BOOLEAN), -1);
+        case "TIMESTAMP_ARRAY":
+          return typeFactory.createArrayType(typeFactory.createSqlType(SqlTypeName.TIMESTAMP), -1);
+        default:
+          break;
+      }
+    }
+    return positionalReturnTypeInferenceFromStringLiteral(opBinding, 2, SqlTypeName.VARCHAR);
+  }
+
+  /// Accepts an operand whose type is read as JSON text ([JsonTextSqlType]), such as an OPEN_STRUCT column. A method
+  /// rather than a constant: the enum constants call it while the class is still initializing.
+  private static SqlSingleOperandTypeChecker jsonTextOperandTypeChecker() {
+    return new SqlSingleOperandTypeChecker() {
+      @Override
+      public boolean checkSingleOperandType(SqlCallBinding callBinding, SqlNode operand, int iFormalOperand,
+          boolean throwOnFailure) {
+        boolean jsonText = SqlTypeUtil.deriveType(callBinding, operand) instanceof JsonTextSqlType;
+        if (!jsonText && throwOnFailure) {
+          throw callBinding.newValidationSignatureError();
+        }
+        return jsonText;
+      }
+
+      @Override
+      public String getAllowedSignatures(SqlOperator op, String opName) {
+        return "<OPEN_STRUCT>";
+      }
+    };
+  }
+
+  /// Operand checker shared by `jsonExtractScalar` and its `Fast` / `FirstMatch` / `Fory` variants.
+  ///
+  /// `jsonPath` deliberately does **not** require [OperandTypes#LITERAL]. Operand checking runs on the raw
+  /// `SqlNode` tree, before `PinotEvaluateLiteralRule` folds constant expressions, so demanding a literal here
+  /// would reject `jsonExtractScalar(col, CONCAT('$.', 'foo'), 'INT')` and other constant-foldable paths that fold
+  /// to a literal and run correctly. A genuinely non-literal `jsonPath` is rejected later, when the leaf stage
+  /// converts the folded call back into a Pinot expression.
+  ///
+  /// `resultsType` **does** require a literal, because [#jsonExtractScalarReturnTypeInference] reads it during
+  /// validation — also before folding — to derive the return type. Accepting a foldable `resultsType` there would
+  /// silently infer `VARCHAR` while the leaf stage extracts the real type, producing a plan whose schema disagrees
+  /// with its data.
+  private static SqlOperandTypeChecker jsonExtractScalarOperandTypeChecker() {
+    SqlSingleOperandTypeChecker jsonInputTypeChecker =
+        OperandTypes.or(OperandTypes.CHARACTER, OperandTypes.BINARY, jsonTextOperandTypeChecker());
+    SqlSingleOperandTypeChecker resultsTypeChecker = OperandTypes.and(OperandTypes.CHARACTER, OperandTypes.LITERAL);
+    return OperandTypes.or(
+        OperandTypes.sequence(
+            (operator, ignored) -> "'" + operator.getName()
+                + "(<CHARACTER_OR_BINARY_OR_OPEN_STRUCT>, <CHARACTER>, <CHARACTER_LITERAL>)'",
+            jsonInputTypeChecker, OperandTypes.CHARACTER, resultsTypeChecker),
+        OperandTypes.sequence(
+            (operator, ignored) -> "'" + operator.getName()
+                + "(<CHARACTER_OR_BINARY_OR_OPEN_STRUCT>, <CHARACTER>, <CHARACTER_LITERAL>, <LITERAL>)'",
+            jsonInputTypeChecker, OperandTypes.CHARACTER, resultsTypeChecker, OperandTypes.NULLABLE_LITERAL));
   }
 
   private static RelDataType componentType(SqlOperatorBinding opBinding) {
@@ -357,6 +446,8 @@ public enum TransformFunctionType {
         return typeFactory.createSqlType(SqlTypeName.VARBINARY);
       case "BIG_DECIMAL":
         return typeFactory.createSqlType(SqlTypeName.DECIMAL);
+      case "BIG_DECIMAL_ARRAY":
+        return typeFactory.createArrayType(typeFactory.createSqlType(SqlTypeName.DECIMAL), -1);
       default:
         SqlTypeName sqlTypeName = SqlTypeName.get(operandTypeStr);
         if (sqlTypeName == null) {

@@ -23,6 +23,7 @@ import com.google.common.base.Preconditions;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.BlockingQueue;
@@ -33,20 +34,19 @@ import java.util.function.Consumer;
 import javax.annotation.Nullable;
 import org.apache.hc.client5.http.io.HttpClientConnectionManager;
 import org.apache.helix.ClusterMessagingService;
-import org.apache.helix.Criteria;
-import org.apache.helix.InstanceType;
 import org.apache.pinot.common.assignment.InstanceAssignmentConfigUtils;
 import org.apache.pinot.common.messages.SegmentReloadMessage;
 import org.apache.pinot.common.metrics.ControllerMetrics;
+import org.apache.pinot.common.restlet.resources.RebalanceConfig;
+import org.apache.pinot.common.restlet.resources.RebalanceResult;
 import org.apache.pinot.common.utils.config.TierConfigUtils;
 import org.apache.pinot.controller.ControllerConf;
 import org.apache.pinot.controller.LeadControllerManager;
 import org.apache.pinot.controller.helix.core.PinotHelixResourceManager;
 import org.apache.pinot.controller.helix.core.periodictask.ControllerPeriodicTask;
-import org.apache.pinot.controller.helix.core.rebalance.RebalanceConfig;
-import org.apache.pinot.controller.helix.core.rebalance.RebalanceResult;
 import org.apache.pinot.controller.helix.core.rebalance.TableRebalanceManager;
 import org.apache.pinot.controller.helix.core.rebalance.TableRebalancer;
+import org.apache.pinot.controller.helix.core.util.MessagingServiceUtils;
 import org.apache.pinot.controller.util.TableTierReader;
 import org.apache.pinot.spi.config.table.TableConfig;
 import org.apache.pinot.spi.config.table.TableType;
@@ -55,14 +55,11 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 
-/**
- * Periodic task to run rebalancer in background to:
- * <ol>
- * <li> Relocate COMPLETED segments to tag overrides
- * <li> Relocate ONLINE segments to tiers if tier configs are set
- * </ol>
- * Allow at most one replica unavailable during rebalance. Not applicable for HLC tables.
- */
+/// Periodic task to run rebalancer in background to:
+/// - Relocate COMPLETED segments to tag overrides
+/// - Relocate ONLINE segments to tiers if tier configs are set
+///
+/// Allow at most one replica unavailable during rebalance.
 public class SegmentRelocator extends ControllerPeriodicTask<Void> {
   private static final Logger LOGGER = LoggerFactory.getLogger(SegmentRelocator.class);
 
@@ -94,8 +91,9 @@ public class SegmentRelocator extends ControllerPeriodicTask<Void> {
       ControllerConf config, ControllerMetrics controllerMetrics, ExecutorService executorService,
       HttpClientConnectionManager connectionManager) {
     super(SegmentRelocator.class.getSimpleName(), config.getSegmentRelocatorFrequencyInSeconds(),
-        config.getSegmentRelocatorInitialDelayInSeconds(), pinotHelixResourceManager, leadControllerManager,
-        controllerMetrics);
+            config.getSegmentRelocatorInitialDelayInSeconds(), config.getSegmentRelocatorCronExpression(),
+        pinotHelixResourceManager,
+        leadControllerManager, controllerMetrics);
     _tableRebalanceManager = tableRebalanceManager;
     _executorService = executorService;
     _connectionManager = connectionManager;
@@ -236,7 +234,7 @@ public class SegmentRelocator extends ControllerPeriodicTask<Void> {
       // Retries are disabled because SegmentRelocator itself is a periodic controller task, so we don't want the
       // RebalanceChecker to unnecessarily retry any such failed rebalances.
       RebalanceResult rebalance = _tableRebalanceManager.rebalanceTable(tableNameWithType, rebalanceConfig,
-          TableRebalancer.createUniqueRebalanceJobIdentifier(), true, false);
+          TableRebalancer.createUniqueRebalanceJobIdentifier(), false);
       switch (rebalance.getStatus()) {
         case NO_OP:
           LOGGER.info("All segments are already relocated for table: {}", tableNameWithType);
@@ -260,11 +258,9 @@ public class SegmentRelocator extends ControllerPeriodicTask<Void> {
     }
   }
 
-  /**
-   * Migrate segment tiers on their hosting servers locally. Once table is balanced, i.e. segments are on their ideal
-   * servers, we check if any segment needs to move to a new tier on its hosting servers, i.e. doing local tier
-   * migration for the segments.
-   */
+  /// Migrate segment tiers on their hosting servers locally. Once table is balanced, i.e. segments are on their ideal
+  /// servers, we check if any segment needs to move to a new tier on its hosting servers, i.e. doing local tier
+  /// migration for the segments.
   private void migrateToTargetTier(String tableNameWithType) {
     if (!_enableLocalTierMigration) {
       LOGGER.debug("Skipping migrating segments of table: {} to new tiers on hosting servers", tableNameWithType);
@@ -319,18 +315,11 @@ public class SegmentRelocator extends ControllerPeriodicTask<Void> {
       Map<String, Set<String>> serverToSegmentsToMigrate, ClusterMessagingService messagingService) {
     for (Map.Entry<String, Set<String>> entry : serverToSegmentsToMigrate.entrySet()) {
       String serverName = entry.getKey();
-      Set<String> segmentNames = entry.getValue();
-      // One SegmentReloadMessage per server but takes all segment names.
-      Criteria recipientCriteria = new Criteria();
-      recipientCriteria.setRecipientInstanceType(InstanceType.PARTICIPANT);
-      recipientCriteria.setInstanceName(serverName);
-      recipientCriteria.setResource(tableNameWithType);
-      recipientCriteria.setSessionSpecific(true);
-      SegmentReloadMessage segmentReloadMessage =
-          new SegmentReloadMessage(tableNameWithType, new ArrayList<>(segmentNames), false);
+      List<String> segments = new ArrayList<>(entry.getValue());
       LOGGER.info("Sending SegmentReloadMessage to server: {} to reload segments: {} of table: {}", serverName,
-          segmentNames, tableNameWithType);
-      int numMessagesSent = messagingService.send(recipientCriteria, segmentReloadMessage, null, -1);
+          segments, tableNameWithType);
+      SegmentReloadMessage message = new SegmentReloadMessage(tableNameWithType, segments, false);
+      int numMessagesSent = MessagingServiceUtils.send(messagingService, message, tableNameWithType, null, serverName);
       if (numMessagesSent > 0) {
         LOGGER.info("Sent SegmentReloadMessage to server: {} for table: {}", serverName, tableNameWithType);
       } else {

@@ -19,8 +19,6 @@
 package org.apache.pinot.query.planner.physical.v2;
 
 import com.google.common.base.Preconditions;
-import com.google.common.collect.ImmutableList;
-import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
@@ -31,40 +29,27 @@ import org.apache.calcite.rel.RelDistribution;
 import org.apache.pinot.query.planner.physical.v2.mapping.PinotDistMapping;
 
 
-/**
- * Describes how the data will be distributed across a distributed set of output streams for a given Plan Node.
- * They integer based keys, such as those in {@link HashDistributionDesc} are based on the output Row Type of the
- * corresponding plan node.
- */
+/// Describes how the data will be distributed across a distributed set of output streams for a given Plan Node.
+/// They integer based keys, such as those in [HashDistributionDesc] are based on the output Row Type of the
+/// corresponding plan node.
 public class PinotDataDistribution {
-  /**
-   * Denotes the type of distribution: broadcast, singleton, etc.
-   */
+  /// Denotes the type of distribution: broadcast, singleton, etc.
   private final RelDistribution.Type _type;
-  /**
-   * In the format: "index@instanceId".
-   * <p>
-   *   <b>TODO:</b> An alternative is to store workers separately. One reason workers are needed is because
-   *     Exchange is often required because the workers for RelNode with multiple inputs may be different.
-   *     If we store workers separately, then we can just store the number of streams here. But that means then that
-   *     we have to handle Exchanges for scenarios where workers are different in sender/receiver separately from
-   *     Exchanges added due to the other reason.
-   * </p>
-   */
+  /// In the format: "index@instanceId".
+  ///
+  ///   **TODO:** An alternative is to store workers separately. One reason workers are needed is because
+  ///     Exchange is often required because the workers for RelNode with multiple inputs may be different.
+  ///     If we store workers separately, then we can just store the number of streams here. But that means then that
+  ///     we have to handle Exchanges for scenarios where workers are different in sender/receiver separately from
+  ///     Exchanges added due to the other reason.
   private final List<String> _workers;
-  /**
-   * Precomputed hashCode of workers to allow quick comparisons. In large deployments, it is common to have 30-100+
-   * servers, and if the plan is big enough, comparison of workers can become a bottleneck.
-   */
+  /// Precomputed hashCode of workers to allow quick comparisons. In large deployments, it is common to have 30-100+
+  /// servers, and if the plan is big enough, comparison of workers can become a bottleneck.
   private final long _workerHash;
-  /**
-   * The set of hash distribution descriptors. This is a set, because a given stream can be partitioned by multiple
-   * different sets of keys.
-   */
+  /// The set of hash distribution descriptors. This is a set, because a given stream can be partitioned by multiple
+  /// different sets of keys.
   private final Set<HashDistributionDesc> _hashDistributionDesc;
-  /**
-   * Denotes the ordering of data in each output stream of data.
-   */
+  /// Denotes the ordering of data in each output stream of data.
   private final RelCollation _collation;
 
   public PinotDataDistribution(RelDistribution.Type type, List<String> workers, long workerHash,
@@ -72,13 +57,13 @@ public class PinotDataDistribution {
     _type = type;
     _workers = workers;
     _workerHash = workerHash;
-    _hashDistributionDesc = desc == null ? Collections.emptySet() : desc;
+    _hashDistributionDesc = desc == null ? Set.of() : desc;
     _collation = collation == null ? RelCollations.EMPTY : collation;
     validate();
   }
 
   public static PinotDataDistribution singleton(String worker, @Nullable RelCollation collation) {
-    List<String> workers = ImmutableList.of(worker);
+    List<String> workers = List.of(worker);
     return new PinotDataDistribution(RelDistribution.Type.SINGLETON, workers, workers.hashCode(), null,
         collation);
   }
@@ -107,11 +92,9 @@ public class PinotDataDistribution {
     return _collation;
   }
 
-  /**
-   * Given a distribution constraint, return whether this physical distribution meets the constraint or not.
-   * E.g. say the distribution constraint is Broadcast. That means each stream in the output of this Plan Node should
-   * contain all the records. This method will return true if that is already the case.
-   */
+  /// Given a distribution constraint, return whether this physical distribution meets the constraint or not.
+  /// E.g. say the distribution constraint is Broadcast. That means each stream in the output of this Plan Node should
+  /// contain all the records. This method will return true if that is already the case.
   public boolean satisfies(@Nullable RelDistribution distributionConstraint) {
     if (distributionConstraint == null || _workers.size() == 1) {
       return true;
@@ -135,9 +118,7 @@ public class PinotDataDistribution {
     }
   }
 
-  /**
-   * Returns a Hash Distribution Desc
-   */
+  /// Returns a Hash Distribution Desc
   @Nullable
   public HashDistributionDesc satisfiesHashDistributionDesc(List<Integer> keys) {
     Preconditions.checkNotNull(_hashDistributionDesc, "null hashDistributionDesc in satisfies");
@@ -156,7 +137,12 @@ public class PinotDataDistribution {
     return _collation.satisfies(relCollation);
   }
 
+  /// Applies a mapping to this distribution. This will DROP the collation however.
   public PinotDataDistribution apply(@Nullable PinotDistMapping mapping) {
+    return apply(mapping, true);
+  }
+
+  public PinotDataDistribution apply(@Nullable PinotDistMapping mapping, boolean dropCollation) {
     if (mapping == null) {
       return new PinotDataDistribution(RelDistribution.Type.ANY, _workers, _workerHash, null, null);
     }
@@ -169,8 +155,7 @@ public class PinotDataDistribution {
     if (newType == RelDistribution.Type.HASH_DISTRIBUTED && newHashDesc.isEmpty()) {
       newType = RelDistribution.Type.ANY;
     }
-    // TODO: Preserve collation too.
-    RelCollation newCollation = RelCollations.EMPTY;
+    RelCollation newCollation = dropCollation ? RelCollations.EMPTY : PinotDistMapping.apply(_collation, mapping);
     return new PinotDataDistribution(newType, _workers, _workerHash, newHashDesc, newCollation);
   }
 

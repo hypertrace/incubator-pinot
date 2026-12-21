@@ -25,9 +25,11 @@ import java.io.IOException;
 import java.math.BigDecimal;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.util.AbstractList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
+import java.util.RandomAccess;
 import java.util.function.ToIntFunction;
 import javax.annotation.Nullable;
 import org.apache.pinot.common.CustomObject;
@@ -68,6 +70,56 @@ public class DataBlockBuilder {
     return buildFromRows(rows, dataSchema, null, allocator);
   }
 
+  /// Builds a block that holds only some columns of the given rows, without creating a projected copy of each row.
+  ///
+  /// Column `i` of the block reads `row[columnMap[i]]`, and `dataSchema` describes the columns of the block, not the
+  /// columns of the rows.
+  ///
+  /// `aggFunctions` follows the same convention as [#buildFromRows(List, DataSchema, AggregationFunction[])],
+  /// relative to the columns of the block: the last `aggFunctions.length` columns of the block are the aggregation
+  /// columns.
+  public static RowDataBlock buildFromProjectedRows(List<Object[]> rows, DataSchema dataSchema,
+      @Nullable AggregationFunction[] aggFunctions, int[] columnMap)
+      throws IOException {
+    Preconditions.checkArgument(columnMap.length == dataSchema.size(),
+        "The column map has %s columns, but the data schema has %s", columnMap.length, dataSchema.size());
+    return buildFromRows(new ProjectedRows(rows, columnMap), dataSchema, aggFunctions,
+        PagedPinotOutputStream.HeapPageAllocator.createSmall());
+  }
+
+  /// The rows of a projection, for [#buildFromProjectedRows]. [#get(int)] copies the selected columns of the row into
+  /// one array that it reuses, so a projection allocates no array per row, and [#buildFromRows] keeps its loop
+  /// unchanged for regular rows.
+  ///
+  /// This is correct only because [#buildFromRows] reads each row completely before it gets the next one, and does not
+  /// keep a reference to the row array. A change to that loop must keep both properties. Not thread-safe: one
+  /// instance serves one call.
+  private static final class ProjectedRows extends AbstractList<Object[]> implements RandomAccess {
+    private final List<Object[]> _rows;
+    private final int[] _columnMap;
+    private final Object[] _row;
+
+    ProjectedRows(List<Object[]> rows, int[] columnMap) {
+      _rows = rows;
+      _columnMap = columnMap;
+      _row = new Object[columnMap.length];
+    }
+
+    @Override
+    public Object[] get(int index) {
+      Object[] sourceRow = _rows.get(index);
+      for (int i = 0; i < _columnMap.length; i++) {
+        _row[i] = sourceRow[_columnMap[i]];
+      }
+      return _row;
+    }
+
+    @Override
+    public int size() {
+      return _rows.size();
+    }
+  }
+
   public static RowDataBlock buildFromRows(List<Object[]> rows, DataSchema dataSchema,
       @Nullable AggregationFunction[] aggFunctions, PagedPinotOutputStream.PageAllocator allocator)
       throws IOException {
@@ -81,7 +133,9 @@ public class DataBlockBuilder {
     Object[] nullPlaceholders = new Object[numColumns];
     for (int colId = 0; colId < numColumns; colId++) {
       nullBitmaps[colId] = new RoaringBitmap();
-      nullPlaceholders[colId] = storedTypes[colId].getNullPlaceholder();
+      // Resolved on the logical type, not the stored type: UUID overrides getNullPlaceholder() to return the nil
+      // UUID, whereas its stored type BYTES would yield a zero-length placeholder that is not a valid UUID.
+      nullPlaceholders[colId] = dataSchema.getColumnDataType(colId).getNullPlaceholder();
     }
     int nullFixedBytes = numColumns * Integer.BYTES * 2;
     int rowSizeInBytes = calculateBytesPerRow(dataSchema);
@@ -91,93 +145,102 @@ public class DataBlockBuilder {
     PagedPinotOutputStream varSize = new PagedPinotOutputStream(allocator);
     Object2IntOpenHashMap<String> dictionary = new Object2IntOpenHashMap<>();
 
-    for (int rowId = 0; rowId < numRows; rowId++) {
-      Object[] row = rows.get(rowId);
-      for (int colId = 0; colId < numColumns; colId++) {
-        Object value = row[colId];
-        ColumnDataType storedType = storedTypes[colId];
+    interruptableLoop(0, numRows, 1000, (start, end) -> {
+      for (int rowId = start; rowId < end; rowId++) {
+        Object[] row = rows.get(rowId);
+        for (int colId = 0; colId < numColumns; colId++) {
+          Object value = row[colId];
+          ColumnDataType storedType = storedTypes[colId];
 
-        if (storedType == ColumnDataType.OBJECT) {
-          // Custom intermediate result for aggregation function
-          assert aggFunctions != null;
-          if (value == null) {
-            setNull(fixedSize, varSize);
-          } else {
-            // NOTE: The first (numColumns - numAggFunctions) columns are key columns
-            int numAggFunctions = aggFunctions.length;
-            AggregationFunction aggFunction = aggFunctions[colId + numAggFunctions - numColumns];
-            setColumn(fixedSize, varSize, aggFunction.serializeIntermediateResult(value));
-          }
-          continue;
-        }
-
-        if (value == null) {
-          if (storedType == ColumnDataType.UNKNOWN) {
-            setNull(fixedSize, varSize);
+          if (storedType == ColumnDataType.OBJECT) {
+            // Custom intermediate result for aggregation function
+            assert aggFunctions != null;
+            if (value == null) {
+              setNull(fixedSize, varSize);
+            } else {
+              // NOTE: The first (numColumns - numAggFunctions) columns are key columns
+              int numAggFunctions = aggFunctions.length;
+              AggregationFunction aggFunction = aggFunctions[colId + numAggFunctions - numColumns];
+              setColumn(fixedSize, varSize, aggFunction.serializeIntermediateResult(value));
+            }
             continue;
-          } else {
-            nullBitmaps[colId].add(rowId);
-            value = nullPlaceholders[colId];
           }
-        }
 
-        // NOTE:
-        // We intentionally make the type casting very strict here (e.g. only accepting Integer for INT) to ensure the
-        // rows conform to the data schema. This can help catch the unexpected data type issues early.
-        switch (storedType) {
-          // Single-value column
-          case INT:
-            fixedSize.putInt((int) value);
-            break;
-          case LONG:
-            fixedSize.putLong((long) value);
-            break;
-          case FLOAT:
-            fixedSize.putFloat((float) value);
-            break;
-          case DOUBLE:
-            fixedSize.putDouble((double) value);
-            break;
-          case BIG_DECIMAL:
-            setColumn(fixedSize, varSize, (BigDecimal) value);
-            break;
-          case STRING:
-            int dictId = dictionary.computeIfAbsent((String) value, k -> dictionary.size());
-            fixedSize.putInt(dictId);
-            break;
-          case BYTES:
-            setColumn(fixedSize, varSize, (ByteArray) value);
-            break;
-          case MAP:
-            setColumn(fixedSize, varSize, (Map) value);
-            break;
-          // Multi-value column
-          case INT_ARRAY:
-            setColumn(fixedSize, varSize, (int[]) value);
-            break;
-          case LONG_ARRAY:
-            setColumn(fixedSize, varSize, (long[]) value);
-            break;
-          case FLOAT_ARRAY:
-            setColumn(fixedSize, varSize, (float[]) value);
-            break;
-          case DOUBLE_ARRAY:
-            setColumn(fixedSize, varSize, (double[]) value);
-            break;
-          case STRING_ARRAY:
-            setColumn(fixedSize, varSize, (String[]) value, dictionary);
-            break;
-          // Null
-          case UNKNOWN:
-            setNull(fixedSize, varSize);
-            break;
+          if (value == null) {
+            if (storedType == ColumnDataType.UNKNOWN) {
+              setNull(fixedSize, varSize);
+              continue;
+            } else {
+              nullBitmaps[colId].add(rowId);
+              value = nullPlaceholders[colId];
+            }
+          }
 
-          default:
-            throw new IllegalStateException(
-                "Unsupported stored type: " + storedType + " for column: " + dataSchema.getColumnName(colId));
+          // NOTE:
+          // We intentionally make the type casting very strict here (e.g. only accepting Integer for INT) to ensure the
+          // rows conform to the data schema. This can help catch the unexpected data type issues early.
+          switch (storedType) {
+            // Single-value column
+            case INT:
+              fixedSize.putInt((int) value);
+              break;
+            case LONG:
+              fixedSize.putLong((long) value);
+              break;
+            case FLOAT:
+              fixedSize.putFloat((float) value);
+              break;
+            case DOUBLE:
+              fixedSize.putDouble((double) value);
+              break;
+            case BIG_DECIMAL:
+              setColumn(fixedSize, varSize, (BigDecimal) value);
+              break;
+            case STRING:
+              int dictId = dictionary.computeIfAbsent((String) value, k -> dictionary.size());
+              fixedSize.putInt(dictId);
+              break;
+            case BYTES:
+              value = value instanceof ByteArray ? value : new ByteArray((byte[]) value);
+              setColumn(fixedSize, varSize, (ByteArray) value);
+              break;
+            case MAP:
+              setColumn(fixedSize, varSize, (Map) value);
+              break;
+            // Multi-value column
+            case INT_ARRAY:
+              setColumn(fixedSize, varSize, (int[]) value);
+              break;
+            case LONG_ARRAY:
+              setColumn(fixedSize, varSize, (long[]) value);
+              break;
+            case FLOAT_ARRAY:
+              setColumn(fixedSize, varSize, (float[]) value);
+              break;
+            case DOUBLE_ARRAY:
+              setColumn(fixedSize, varSize, (double[]) value);
+              break;
+            case BIG_DECIMAL_ARRAY:
+              setColumn(fixedSize, varSize, (BigDecimal[]) value);
+              break;
+            case STRING_ARRAY:
+              setColumn(fixedSize, varSize, (String[]) value, dictionary);
+              break;
+            case BYTES_ARRAY:
+              setColumn(fixedSize, varSize, (ByteArray[]) value);
+              break;
+            // Null
+            case UNKNOWN:
+              setNull(fixedSize, varSize);
+              break;
+
+            default:
+              throw new IllegalStateException(
+                  "Unsupported stored type: " + storedType + " for column: " + dataSchema.getColumnName(colId));
+          }
         }
       }
-    }
+    });
 
     CompoundDataBuffer.Builder varBufferBuilder =
         new CompoundDataBuffer.Builder(ByteOrder.BIG_ENDIAN, true).addPagedOutputStream(varSize);
@@ -246,10 +309,15 @@ public class DataBlockBuilder {
       ByteBuffer fixedSize, PagedPinotOutputStream varSize, RoaringBitmap nullBitmap,
       Object2IntOpenHashMap<String> dictionary, @Nullable AggregationFunction aggFunction)
       throws IOException {
-    ColumnDataType storedType = dataSchema.getColumnDataType(colId).getStoredType();
+    // Dispatch on the stored type, but read null placeholders off the logical type: UUID overrides
+    // getNullPlaceholder() to return the nil UUID, whereas its stored type BYTES would yield a zero-length
+    // placeholder that is not a valid UUID. The two agree for every other type (see DataSchemaTest).
+    ColumnDataType columnDataType = dataSchema.getColumnDataType(colId);
+    ColumnDataType storedType = columnDataType.getStoredType();
     int numRows = columns.get(colId).length;
 
     Object[] column = columns.get(colId);
+    int interruptableLoopStep = 10000;
 
     // NOTE:
     // We intentionally make the type casting very strict here (e.g. only accepting Integer for INT) to ensure the
@@ -257,196 +325,255 @@ public class DataBlockBuilder {
     switch (storedType) {
       // Single-value column
       case INT: {
-        int nullPlaceholder = (int) storedType.getNullPlaceholder();
-        for (int rowId = 0; rowId < numRows; rowId++) {
-          Object value = column[rowId];
-          if (value == null) {
-            nullBitmap.add(rowId);
-            fixedSize.putInt(nullPlaceholder);
-          } else {
-            fixedSize.putInt((int) value);
+        int nullPlaceholder = (int) columnDataType.getNullPlaceholder();
+        interruptableLoop(0, numRows, interruptableLoopStep, (start, end) -> {
+          for (int rowId = start; rowId < end; rowId++) {
+            Object value = column[rowId];
+            if (value == null) {
+              nullBitmap.add(rowId);
+              fixedSize.putInt(nullPlaceholder);
+            } else {
+              fixedSize.putInt((int) value);
+            }
           }
-        }
+        });
         break;
       }
       case LONG: {
-        long nullPlaceholder = (long) storedType.getNullPlaceholder();
-        for (int rowId = 0; rowId < numRows; rowId++) {
-          Object value = column[rowId];
-          if (value == null) {
-            nullBitmap.add(rowId);
-            fixedSize.putLong(nullPlaceholder);
-          } else {
-            fixedSize.putLong((long) value);
+        long nullPlaceholder = (long) columnDataType.getNullPlaceholder();
+        interruptableLoop(0, numRows, interruptableLoopStep, (start, end) -> {
+          for (int rowId = start; rowId < end; rowId++) {
+            Object value = column[rowId];
+            if (value == null) {
+              nullBitmap.add(rowId);
+              fixedSize.putLong(nullPlaceholder);
+            } else {
+              fixedSize.putLong((long) value);
+            }
           }
-        }
+        });
         break;
       }
       case FLOAT: {
-        float nullPlaceholder = (float) storedType.getNullPlaceholder();
-        for (int rowId = 0; rowId < numRows; rowId++) {
-          Object value = column[rowId];
-          if (value == null) {
-            nullBitmap.add(rowId);
-            fixedSize.putFloat(nullPlaceholder);
-          } else {
-            fixedSize.putFloat((float) value);
+        float nullPlaceholder = (float) columnDataType.getNullPlaceholder();
+        interruptableLoop(0, numRows, interruptableLoopStep, (start, end) -> {
+          for (int rowId = start; rowId < end; rowId++) {
+            Object value = column[rowId];
+            if (value == null) {
+              nullBitmap.add(rowId);
+              fixedSize.putFloat(nullPlaceholder);
+            } else {
+              fixedSize.putFloat((float) value);
+            }
           }
-        }
+        });
         break;
       }
       case DOUBLE: {
-        double nullPlaceholder = (double) storedType.getNullPlaceholder();
-        for (int rowId = 0; rowId < numRows; rowId++) {
-          Object value = column[rowId];
-          if (value == null) {
-            nullBitmap.add(rowId);
-            fixedSize.putDouble(nullPlaceholder);
-          } else {
-            fixedSize.putDouble((double) value);
+        double nullPlaceholder = (double) columnDataType.getNullPlaceholder();
+        interruptableLoop(0, numRows, interruptableLoopStep, (start, end) -> {
+          for (int rowId = start; rowId < end; rowId++) {
+            Object value = column[rowId];
+            if (value == null) {
+              nullBitmap.add(rowId);
+              fixedSize.putDouble(nullPlaceholder);
+            } else {
+              fixedSize.putDouble((double) value);
+            }
           }
-        }
+        });
         break;
       }
       case BIG_DECIMAL: {
-        BigDecimal nullPlaceholder = (BigDecimal) storedType.getNullPlaceholder();
-        for (int rowId = 0; rowId < numRows; rowId++) {
-          Object value = column[rowId];
-          if (value == null) {
-            nullBitmap.add(rowId);
-            setColumn(fixedSize, varSize, nullPlaceholder);
-          } else {
-            setColumn(fixedSize, varSize, (BigDecimal) value);
+        BigDecimal nullPlaceholder = (BigDecimal) columnDataType.getNullPlaceholder();
+        interruptableLoop(0, numRows, interruptableLoopStep, (start, end) -> {
+          for (int rowId = start; rowId < end; rowId++) {
+            Object value = column[rowId];
+            if (value == null) {
+              nullBitmap.add(rowId);
+              setColumn(fixedSize, varSize, nullPlaceholder);
+            } else {
+              setColumn(fixedSize, varSize, (BigDecimal) value);
+            }
           }
-        }
+        });
         break;
       }
       case STRING: {
         ToIntFunction<String> didSupplier = k -> dictionary.size();
-        int nullPlaceHolder = dictionary.computeIfAbsent((String) storedType.getNullPlaceholder(), didSupplier);
-
-        for (int rowId = 0; rowId < numRows; rowId++) {
-          Object value = column[rowId];
-          if (value == null) {
-            nullBitmap.add(rowId);
-            fixedSize.putInt(nullPlaceHolder);
-          } else {
-            int dictId = dictionary.computeIfAbsent((String) value, didSupplier);
-            fixedSize.putInt(dictId);
+        int nullPlaceHolder = dictionary.computeIfAbsent((String) columnDataType.getNullPlaceholder(), didSupplier);
+        interruptableLoop(0, numRows, interruptableLoopStep, (start, end) -> {
+          for (int rowId = start; rowId < end; rowId++) {
+            Object value = column[rowId];
+            if (value == null) {
+              nullBitmap.add(rowId);
+              fixedSize.putInt(nullPlaceHolder);
+            } else {
+              int dictId = dictionary.computeIfAbsent((String) value, didSupplier);
+              fixedSize.putInt(dictId);
+            }
           }
-        }
+        });
         break;
       }
       case BYTES: {
-        ByteArray nullPlaceholder = (ByteArray) storedType.getNullPlaceholder();
-        for (int rowId = 0; rowId < numRows; rowId++) {
-          Object value = column[rowId];
-          if (value == null) {
-            nullBitmap.add(rowId);
-            setColumn(fixedSize, varSize, nullPlaceholder);
-          } else {
-            setColumn(fixedSize, varSize, (ByteArray) value);
+        ByteArray nullPlaceholder = (ByteArray) columnDataType.getNullPlaceholder();
+        interruptableLoop(0, numRows, interruptableLoopStep, (start, end) -> {
+          for (int rowId = start; rowId < end; rowId++) {
+            Object value = column[rowId];
+            if (value == null) {
+              nullBitmap.add(rowId);
+              setColumn(fixedSize, varSize, nullPlaceholder);
+            } else {
+              setColumn(fixedSize, varSize, (ByteArray) value);
+            }
           }
-        }
+        });
         break;
       }
       case MAP: {
-        Map nullPlaceholder = (Map) storedType.getNullPlaceholder();
-        for (int rowId = 0; rowId < numRows; rowId++) {
-          Object value = column[rowId];
-          if (value == null) {
-            nullBitmap.add(rowId);
-            setColumn(fixedSize, varSize, nullPlaceholder);
-          } else {
-            setColumn(fixedSize, varSize, (Map) value);
+        Map nullPlaceholder = (Map) columnDataType.getNullPlaceholder();
+        interruptableLoop(0, numRows, interruptableLoopStep, (start, end) -> {
+          for (int rowId = start; rowId < end; rowId++) {
+            Object value = column[rowId];
+            if (value == null) {
+              nullBitmap.add(rowId);
+              setColumn(fixedSize, varSize, nullPlaceholder);
+            } else {
+              setColumn(fixedSize, varSize, (Map) value);
+            }
           }
-        }
+        });
         break;
       }
       // Multi-value column
       case INT_ARRAY: {
-        int[] nullPlaceholder = (int[]) storedType.getNullPlaceholder();
-        for (int rowId = 0; rowId < numRows; rowId++) {
-          Object value = column[rowId];
-          if (value == null) {
-            nullBitmap.add(rowId);
-            setColumn(fixedSize, varSize, nullPlaceholder);
-          } else {
-            setColumn(fixedSize, varSize, (int[]) value);
+        int[] nullPlaceholder = (int[]) columnDataType.getNullPlaceholder();
+        interruptableLoop(0, numRows, interruptableLoopStep, (start, end) -> {
+          for (int rowId = start; rowId < end; rowId++) {
+            Object value = column[rowId];
+            if (value == null) {
+              nullBitmap.add(rowId);
+              setColumn(fixedSize, varSize, nullPlaceholder);
+            } else {
+              setColumn(fixedSize, varSize, (int[]) value);
+            }
           }
-        }
+        });
         break;
       }
       case LONG_ARRAY: {
-        long[] nullPlaceholder = (long[]) storedType.getNullPlaceholder();
-        for (int rowId = 0; rowId < numRows; rowId++) {
-          Object value = column[rowId];
-          if (value == null) {
-            nullBitmap.add(rowId);
-            setColumn(fixedSize, varSize, nullPlaceholder);
-          } else {
-            setColumn(fixedSize, varSize, (long[]) value);
+        long[] nullPlaceholder = (long[]) columnDataType.getNullPlaceholder();
+        interruptableLoop(0, numRows, interruptableLoopStep, (start, end) -> {
+          for (int rowId = start; rowId < end; rowId++) {
+            Object value = column[rowId];
+            if (value == null) {
+              nullBitmap.add(rowId);
+              setColumn(fixedSize, varSize, nullPlaceholder);
+            } else {
+              setColumn(fixedSize, varSize, (long[]) value);
+            }
           }
-        }
+        });
         break;
       }
       case FLOAT_ARRAY: {
-        float[] nullPlaceholder = (float[]) storedType.getNullPlaceholder();
-        for (int rowId = 0; rowId < numRows; rowId++) {
-          Object value = column[rowId];
-          if (value == null) {
-            nullBitmap.add(rowId);
-            setColumn(fixedSize, varSize, nullPlaceholder);
-          } else {
-            setColumn(fixedSize, varSize, (float[]) value);
+        float[] nullPlaceholder = (float[]) columnDataType.getNullPlaceholder();
+        interruptableLoop(0, numRows, interruptableLoopStep, (start, end) -> {
+          for (int rowId = start; rowId < end; rowId++) {
+            Object value = column[rowId];
+            if (value == null) {
+              nullBitmap.add(rowId);
+              setColumn(fixedSize, varSize, nullPlaceholder);
+            } else {
+              setColumn(fixedSize, varSize, (float[]) value);
+            }
           }
-        }
+        });
         break;
       }
       case DOUBLE_ARRAY: {
-        double[] nullPlaceholder = (double[]) storedType.getNullPlaceholder();
-        for (int rowId = 0; rowId < numRows; rowId++) {
-          Object value = column[rowId];
-          if (value == null) {
-            nullBitmap.add(rowId);
-            setColumn(fixedSize, varSize, nullPlaceholder);
-          } else {
-            setColumn(fixedSize, varSize, (double[]) value);
+        double[] nullPlaceholder = (double[]) columnDataType.getNullPlaceholder();
+        interruptableLoop(0, numRows, interruptableLoopStep, (start, end) -> {
+          for (int rowId = start; rowId < end; rowId++) {
+            Object value = column[rowId];
+            if (value == null) {
+              nullBitmap.add(rowId);
+              setColumn(fixedSize, varSize, nullPlaceholder);
+            } else {
+              setColumn(fixedSize, varSize, (double[]) value);
+            }
           }
-        }
+        });
+        break;
+      }
+      case BIG_DECIMAL_ARRAY: {
+        BigDecimal[] nullPlaceholder = (BigDecimal[]) columnDataType.getNullPlaceholder();
+        interruptableLoop(0, numRows, interruptableLoopStep, (start, end) -> {
+          for (int rowId = start; rowId < end; rowId++) {
+            Object value = column[rowId];
+            if (value == null) {
+              nullBitmap.add(rowId);
+              setColumn(fixedSize, varSize, nullPlaceholder);
+            } else {
+              setColumn(fixedSize, varSize, (BigDecimal[]) value);
+            }
+          }
+        });
         break;
       }
       case STRING_ARRAY: {
-        String[] nullPlaceholder = (String[]) storedType.getNullPlaceholder();
-        for (int rowId = 0; rowId < numRows; rowId++) {
-          Object value = column[rowId];
-          if (value == null) {
-            nullBitmap.add(rowId);
-            setColumn(fixedSize, varSize, nullPlaceholder, dictionary);
-          } else {
-            setColumn(fixedSize, varSize, (String[]) value, dictionary);
+        String[] nullPlaceholder = (String[]) columnDataType.getNullPlaceholder();
+        interruptableLoop(0, numRows, interruptableLoopStep, (start, end) -> {
+          for (int rowId = start; rowId < end; rowId++) {
+            Object value = column[rowId];
+            if (value == null) {
+              nullBitmap.add(rowId);
+              setColumn(fixedSize, varSize, nullPlaceholder, dictionary);
+            } else {
+              setColumn(fixedSize, varSize, (String[]) value, dictionary);
+            }
           }
-        }
+        });
+        break;
+      }
+      case BYTES_ARRAY: {
+        ByteArray[] nullPlaceholder = (ByteArray[]) columnDataType.getNullPlaceholder();
+        interruptableLoop(0, numRows, interruptableLoopStep, (start, end) -> {
+          for (int rowId = start; rowId < end; rowId++) {
+            Object value = column[rowId];
+            if (value == null) {
+              nullBitmap.add(rowId);
+              setColumn(fixedSize, varSize, nullPlaceholder);
+            } else {
+              setColumn(fixedSize, varSize, (ByteArray[]) value);
+            }
+          }
+        });
         break;
       }
       // Custom intermediate result for aggregation function
       case OBJECT: {
         assert aggFunction != null;
-        for (int rowId = 0; rowId < numRows; rowId++) {
-          Object value = column[rowId];
-          if (value == null) {
-            setNull(fixedSize, varSize);
-          } else {
-            setColumn(fixedSize, varSize, aggFunction.serializeIntermediateResult(value));
+        interruptableLoop(0, numRows, interruptableLoopStep, (start, end) -> {
+          for (int rowId = start; rowId < end; rowId++) {
+            Object value = column[rowId];
+            if (value == null) {
+              setNull(fixedSize, varSize);
+            } else {
+              setColumn(fixedSize, varSize, aggFunction.serializeIntermediateResult(value));
+            }
           }
-        }
+        });
         break;
       }
       // Null
       case UNKNOWN:
-        for (int rowId = 0; rowId < numRows; rowId++) {
-          setNull(fixedSize, varSize);
-        }
+        interruptableLoop(0, numRows, interruptableLoopStep, (start, end) -> {
+          for (int rowId = start; rowId < end; rowId++) {
+            setNull(fixedSize, varSize);
+          }
+        });
         break;
 
       default:
@@ -553,7 +680,7 @@ public class DataBlockBuilder {
   private static void setColumn(ByteBuffer fixedSize, PagedPinotOutputStream varSize, Map value)
       throws IOException {
     writeVarOffsetInFixed(fixedSize, varSize);
-    byte[] bytes = MapUtils.serializeMap(value);
+    byte[] bytes = MapUtils.serializeMap(value, false);
     fixedSize.putInt(bytes.length);
     varSize.write(bytes);
   }
@@ -594,6 +721,17 @@ public class DataBlockBuilder {
     }
   }
 
+  private static void setColumn(ByteBuffer fixedSize, PagedPinotOutputStream varSize, BigDecimal[] values)
+      throws IOException {
+    writeVarOffsetInFixed(fixedSize, varSize);
+    fixedSize.putInt(values.length);
+    for (BigDecimal value : values) {
+      byte[] bytes = BigDecimalUtils.serialize(value);
+      varSize.writeInt(bytes.length);
+      varSize.write(bytes);
+    }
+  }
+
   private static void setColumn(ByteBuffer fixedSize, PagedPinotOutputStream varSize, String[] values,
       Object2IntOpenHashMap<String> dictionary)
       throws IOException {
@@ -605,15 +743,25 @@ public class DataBlockBuilder {
     }
   }
 
-  private static void setColumn(ByteBuffer fixedSize, PagedPinotOutputStream varSize,
-      AggregationFunction.SerializedIntermediateResult value)
+  private static void setColumn(ByteBuffer fixedSize, PagedPinotOutputStream varSize, ByteArray[] values)
       throws IOException {
     writeVarOffsetInFixed(fixedSize, varSize);
-    int type = value.getType();
-    byte[] bytes = value.getBytes();
-    fixedSize.putInt(bytes.length);
-    varSize.writeInt(type);
-    varSize.write(bytes);
+    fixedSize.putInt(values.length);
+    for (ByteArray value : values) {
+      byte[] bytes = value.getBytes();
+      varSize.writeInt(bytes.length);
+      varSize.write(bytes);
+    }
+  }
+
+  private static void setColumn(ByteBuffer fixedSize, PagedPinotOutputStream varSize,
+      AggregationFunction.SerializedResult value)
+      throws IOException {
+    writeVarOffsetInFixed(fixedSize, varSize);
+    fixedSize.putInt(value.getSize());
+    varSize.writeInt(value.getType());
+    // Writes straight into the pages, so a large intermediate result never needs a full-size byte array.
+    value.writeTo(varSize);
   }
 
   private static void setNull(ByteBuffer fixedSize, PagedPinotOutputStream varSize)
@@ -621,5 +769,24 @@ public class DataBlockBuilder {
     writeVarOffsetInFixed(fixedSize, varSize);
     fixedSize.putInt(0);
     varSize.writeInt(CustomObject.NULL_TYPE_VALUE);
+  }
+
+  /// Iterate using two loops.
+  /// The outer loop will iterate over a maximum of configurable step rows and check for the interruption flag,
+  /// calling the inner loop to process the rows without checking the interruption flag.
+  static void interruptableLoop(int start, int max, int step, InnerLoop loop)
+      throws IOException {
+    for (int i = start; i < max; i += step) {
+      if (Thread.currentThread().isInterrupted()) {
+        throw new RuntimeException("Thread interrupted while processing rows. Rows processed so far: " + i);
+      }
+      int end = Math.min(i + step, max);
+      loop.run(i, end);
+    }
+  }
+
+  private interface InnerLoop {
+    void run(int from, int to)
+        throws IOException;
   }
 }

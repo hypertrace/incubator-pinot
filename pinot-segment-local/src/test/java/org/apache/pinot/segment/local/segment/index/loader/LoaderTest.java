@@ -20,27 +20,30 @@ package org.apache.pinot.segment.local.segment.index.loader;
 
 import java.io.File;
 import java.net.URL;
-import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import javax.annotation.Nullable;
 import org.apache.commons.io.FileUtils;
 import org.apache.pinot.segment.local.indexsegment.immutable.ImmutableSegmentLoader;
 import org.apache.pinot.segment.local.segment.creator.SegmentTestUtils;
-import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriverImpl;
+import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriver;
 import org.apache.pinot.segment.local.segment.index.converter.SegmentV1V2ToV3FormatConverter;
+import org.apache.pinot.segment.local.segment.index.text.TextIndexConfigBuilder;
 import org.apache.pinot.segment.local.segment.store.SegmentLocalFSDirectory;
-import org.apache.pinot.segment.local.utils.SegmentAllIndexPreprocessThrottler;
-import org.apache.pinot.segment.local.utils.SegmentDownloadThrottler;
+import org.apache.pinot.segment.local.segment.store.TextIndexUtils;
 import org.apache.pinot.segment.local.utils.SegmentOperationsThrottler;
-import org.apache.pinot.segment.local.utils.SegmentStarTreePreprocessThrottler;
+import org.apache.pinot.segment.local.utils.SegmentOperationsThrottlerSet;
 import org.apache.pinot.segment.spi.ImmutableSegment;
 import org.apache.pinot.segment.spi.IndexSegment;
+import org.apache.pinot.segment.spi.SegmentMetadata;
 import org.apache.pinot.segment.spi.V1Constants;
 import org.apache.pinot.segment.spi.creator.SegmentGeneratorConfig;
 import org.apache.pinot.segment.spi.creator.SegmentVersion;
+import org.apache.pinot.segment.spi.datasource.DataSource;
 import org.apache.pinot.segment.spi.index.StandardIndexes;
+import org.apache.pinot.segment.spi.index.TextIndexConfig.DocIdTranslatorMode;
 import org.apache.pinot.segment.spi.index.metadata.SegmentMetadataImpl;
+import org.apache.pinot.segment.spi.index.reader.NullValueVectorReader;
 import org.apache.pinot.segment.spi.store.SegmentDirectory;
 import org.apache.pinot.segment.spi.store.SegmentDirectoryPaths;
 import org.apache.pinot.spi.config.table.FieldConfig;
@@ -48,6 +51,7 @@ import org.apache.pinot.spi.config.table.TableConfig;
 import org.apache.pinot.spi.config.table.TableType;
 import org.apache.pinot.spi.data.DimensionFieldSpec;
 import org.apache.pinot.spi.data.FieldSpec;
+import org.apache.pinot.spi.data.FieldSpec.DataType;
 import org.apache.pinot.spi.data.MetricFieldSpec;
 import org.apache.pinot.spi.data.Schema;
 import org.apache.pinot.spi.utils.BytesUtils;
@@ -75,12 +79,15 @@ public class LoaderTest {
   private static final String VECTOR_INDEX_COL_NAME = "vector1";
   private static final int VECTOR_DIM_SIZE = 512;
 
-  private static final SegmentOperationsThrottler SEGMENT_OPERATIONS_THROTTLER =
-      new SegmentOperationsThrottler(new SegmentAllIndexPreprocessThrottler(1, 2, true),
-          new SegmentStarTreePreprocessThrottler(1, 2, true), new SegmentDownloadThrottler(1, 2, true));
+  private static final SegmentOperationsThrottlerSet SEGMENT_OPERATIONS_THROTTLER =
+      new SegmentOperationsThrottlerSet(new SegmentOperationsThrottler(1, 2, true),
+          new SegmentOperationsThrottler(1, 2, true), new SegmentOperationsThrottler(1, 2, true),
+          new SegmentOperationsThrottler(1, 2, true));
 
   private File _avroFile;
   private File _vectorAvroFile;
+  private TableConfig _v1TableConfig;
+  private TableConfig _v3TableConfig;
   private IndexLoadingConfig _v1IndexLoadingConfig;
   private IndexLoadingConfig _v3IndexLoadingConfig;
   private File _indexDir;
@@ -97,14 +104,14 @@ public class LoaderTest {
     assertNotNull(resourceUrl);
     _vectorAvroFile = new File(resourceUrl.getFile());
 
-    TableConfig tableConfig =
+    _v1TableConfig =
         new TableConfigBuilder(TableType.OFFLINE).setTableName(RAW_TABLE_NAME).setSegmentVersion("v1").build();
     Schema schema = createSchema();
-    _v1IndexLoadingConfig = new IndexLoadingConfig(tableConfig, schema);
+    _v1IndexLoadingConfig = new IndexLoadingConfig(_v1TableConfig, schema);
 
-    tableConfig =
+    _v3TableConfig =
         new TableConfigBuilder(TableType.OFFLINE).setTableName(RAW_TABLE_NAME).setSegmentVersion("v3").build();
-    _v3IndexLoadingConfig = new IndexLoadingConfig(tableConfig, schema);
+    _v3IndexLoadingConfig = new IndexLoadingConfig(_v3TableConfig, schema);
   }
 
   private Schema createSchema()
@@ -112,7 +119,7 @@ public class LoaderTest {
     return SegmentTestUtils.extractSchemaFromAvroWithoutTime(_avroFile);
   }
 
-  private Schema constructV1Segment()
+  private void constructV1Segment()
       throws Exception {
     FileUtils.deleteQuietly(INDEX_DIR);
 
@@ -122,12 +129,10 @@ public class LoaderTest {
     SegmentGeneratorConfig config = new SegmentGeneratorConfig(tableConfig, schema);
     config.setInputFilePath(_avroFile.getAbsolutePath());
     config.setOutDir(INDEX_DIR.getAbsolutePath());
-    SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
-    driver.init(config);
+    SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(config);
     driver.build();
 
     _indexDir = new File(INDEX_DIR, driver.getSegmentName());
-    return schema;
   }
 
   @Test
@@ -140,10 +145,8 @@ public class LoaderTest {
     testConversion();
   }
 
-  /**
-   * Format converter will leave stale directory around if there were conversion failures. This test checks loading in
-   * that scenario.
-   */
+  /// Format converter will leave stale directory around if there were conversion failures. This test checks loading in
+  /// that scenario.
   @Test
   public void testLoadWithStaleConversionDir()
       throws Exception {
@@ -205,43 +208,68 @@ public class LoaderTest {
   @Test
   public void testBuiltInVirtualColumns()
       throws Exception {
-    Schema schema = constructV1Segment();
+    constructV1Segment();
 
-    IndexSegment indexSegment = ImmutableSegmentLoader.load(_indexDir, _v1IndexLoadingConfig, schema,
-        SEGMENT_OPERATIONS_THROTTLER);
+    IndexSegment indexSegment =
+        ImmutableSegmentLoader.load(_indexDir, _v1IndexLoadingConfig, SEGMENT_OPERATIONS_THROTTLER);
     testBuiltInVirtualColumns(indexSegment);
     indexSegment.destroy();
 
-    indexSegment = ImmutableSegmentLoader.load(_indexDir, _v1IndexLoadingConfig, SEGMENT_OPERATIONS_THROTTLER);
+    indexSegment = ImmutableSegmentLoader.load(_indexDir, _v3IndexLoadingConfig, SEGMENT_OPERATIONS_THROTTLER);
     testBuiltInVirtualColumns(indexSegment);
     indexSegment.destroy();
   }
 
   private void testBuiltInVirtualColumns(IndexSegment indexSegment) {
-    assertTrue(indexSegment.getColumnNames().containsAll(
-        Arrays.asList(BuiltInVirtualColumn.DOCID, BuiltInVirtualColumn.HOSTNAME, BuiltInVirtualColumn.SEGMENTNAME)));
-    assertNotNull(indexSegment.getDataSource(BuiltInVirtualColumn.DOCID));
-    assertNotNull(indexSegment.getDataSource(BuiltInVirtualColumn.HOSTNAME));
-    assertNotNull(indexSegment.getDataSource(BuiltInVirtualColumn.SEGMENTNAME));
+    // Iterate the full set so that a newly added built-in virtual column is covered automatically
+    assertTrue(indexSegment.getColumnNames().containsAll(BuiltInVirtualColumn.BUILT_IN_VIRTUAL_COLUMNS));
+    for (String column : BuiltInVirtualColumn.BUILT_IN_VIRTUAL_COLUMNS) {
+      assertNotNull(indexSegment.getDataSource(column), "Missing data source for virtual column: " + column);
+    }
+
+    // Segment metadata that this segment carries is exposed as a real value, and is not marked null
+    SegmentMetadata segmentMetadata = indexSegment.getSegmentMetadata();
+    assertEquals(indexSegment.getDataSource(BuiltInVirtualColumn.TOTALDOCS).getDictionary().get(0),
+        segmentMetadata.getTotalDocs());
+    assertEquals(indexSegment.getDataSource(BuiltInVirtualColumn.CRC).getDictionary().get(0),
+        segmentMetadata.getCrc());
+    assertEquals(indexSegment.getDataSource(BuiltInVirtualColumn.CREATIONTIME).getDictionary().get(0),
+        segmentMetadata.getIndexCreationTime());
+    for (String column : List.of(BuiltInVirtualColumn.TOTALDOCS, BuiltInVirtualColumn.CRC,
+        BuiltInVirtualColumn.CREATIONTIME)) {
+      assertNull(indexSegment.getDataSource(column).getNullValueVector(),
+          "Unexpected null value vector for virtual column: " + column);
+    }
+
+    // This table has no time column, so the segment has no time range and the two time columns read as NULL
+    assertNull(segmentMetadata.getTimeInterval());
+    for (String column : List.of(BuiltInVirtualColumn.STARTTIME, BuiltInVirtualColumn.ENDTIME)) {
+      DataSource dataSource = indexSegment.getDataSource(column);
+      assertEquals(dataSource.getDictionary().get(0), FieldSpec.DEFAULT_DIMENSION_NULL_VALUE_OF_TIMESTAMP);
+      NullValueVectorReader nullValueVector = dataSource.getNullValueVector();
+      assertNotNull(nullValueVector, "Missing null value vector for virtual column: " + column);
+      assertEquals(nullValueVector.getNullBitmap().getCardinality(), segmentMetadata.getTotalDocs());
+    }
   }
 
-  /**
-   * Tests loading default string column with empty ("") default null value.
-   */
+  /// Tests loading default string column with empty ("") default null value.
   @Test
   public void testDefaultEmptyValueStringColumn()
       throws Exception {
-    Schema schema = constructV1Segment();
-    schema.addField(new DimensionFieldSpec("SVString", FieldSpec.DataType.STRING, true, ""));
-    schema.addField(new DimensionFieldSpec("MVString", FieldSpec.DataType.STRING, false, ""));
+    Schema schema = createSchema();
+    schema.addField(new DimensionFieldSpec("SVString", DataType.STRING, true, ""));
+    schema.addField(new DimensionFieldSpec("MVString", DataType.STRING, false, ""));
 
-    IndexSegment indexSegment = ImmutableSegmentLoader.load(_indexDir, _v1IndexLoadingConfig, schema,
+    constructV1Segment();
+    IndexSegment indexSegment = ImmutableSegmentLoader.load(_indexDir, new IndexLoadingConfig(_v1TableConfig, schema),
         SEGMENT_OPERATIONS_THROTTLER);
     assertEquals(indexSegment.getDataSource("SVString").getDictionary().get(0), "");
     assertEquals(indexSegment.getDataSource("MVString").getDictionary().get(0), "");
     indexSegment.destroy();
 
-    indexSegment = ImmutableSegmentLoader.load(_indexDir, _v3IndexLoadingConfig, schema, SEGMENT_OPERATIONS_THROTTLER);
+    constructV1Segment();
+    indexSegment = ImmutableSegmentLoader.load(_indexDir, new IndexLoadingConfig(_v3TableConfig, schema),
+        SEGMENT_OPERATIONS_THROTTLER);
     assertEquals(indexSegment.getDataSource("SVString").getDictionary().get(0), "");
     assertEquals(indexSegment.getDataSource("MVString").getDictionary().get(0), "");
     indexSegment.destroy();
@@ -250,13 +278,21 @@ public class LoaderTest {
   @Test
   public void testDefaultBytesColumn()
       throws Exception {
-    Schema schema = constructV1Segment();
+    Schema schema = createSchema();
     String newColumnName = "byteMetric";
     String defaultValue = "0000ac0000";
-
-    FieldSpec byteMetric = new MetricFieldSpec(newColumnName, FieldSpec.DataType.BYTES, defaultValue);
+    FieldSpec byteMetric = new MetricFieldSpec(newColumnName, DataType.BYTES, defaultValue);
     schema.addField(byteMetric);
-    IndexSegment indexSegment = ImmutableSegmentLoader.load(_indexDir, _v3IndexLoadingConfig, schema,
+
+    constructV1Segment();
+    IndexSegment indexSegment = ImmutableSegmentLoader.load(_indexDir, new IndexLoadingConfig(_v1TableConfig, schema),
+        SEGMENT_OPERATIONS_THROTTLER);
+    assertEquals(BytesUtils.toHexString((byte[]) indexSegment.getDataSource(newColumnName).getDictionary().get(0)),
+        defaultValue);
+    indexSegment.destroy();
+
+    constructV1Segment();
+    indexSegment = ImmutableSegmentLoader.load(_indexDir, new IndexLoadingConfig(_v3TableConfig, schema),
         SEGMENT_OPERATIONS_THROTTLER);
     assertEquals(BytesUtils.toHexString((byte[]) indexSegment.getDataSource(newColumnName).getDictionary().get(0)),
         defaultValue);
@@ -272,8 +308,7 @@ public class LoaderTest {
     SegmentGeneratorConfig config = new SegmentGeneratorConfig(tableConfig, schema);
     config.setInputFilePath(_avroFile.getAbsolutePath());
     config.setOutDir(INDEX_DIR.getAbsolutePath());
-    SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
-    driver.init(config);
+    SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(config);
     driver.build();
 
     _indexDir = new File(INDEX_DIR, driver.getSegmentName());
@@ -421,8 +456,7 @@ public class LoaderTest {
     SegmentGeneratorConfig config = new SegmentGeneratorConfig(tableConfig, schema);
     config.setInputFilePath(_avroFile.getAbsolutePath());
     config.setOutDir(INDEX_DIR.getAbsolutePath());
-    SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
-    driver.init(config);
+    SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(config);
     driver.build();
 
     _indexDir = new File(INDEX_DIR, driver.getSegmentName());
@@ -439,8 +473,7 @@ public class LoaderTest {
       builder.setSegmentVersion(segmentVersion.toString());
     }
     if (enableInvertedIndex) {
-      builder.setInvertedIndexColumns(List.of(NO_FORWARD_INDEX_COL_NAME))
-          .setCreateInvertedIndexDuringSegmentGeneration(true);
+      builder.setInvertedIndexColumns(List.of(NO_FORWARD_INDEX_COL_NAME));
     }
     return builder.build();
   }
@@ -579,8 +612,7 @@ public class LoaderTest {
     SegmentGeneratorConfig config = new SegmentGeneratorConfig(tableConfig, schema);
     config.setInputFilePath(_avroFile.getAbsolutePath());
     config.setOutDir(INDEX_DIR.getAbsolutePath());
-    SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
-    driver.init(config);
+    SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(config);
     driver.build();
 
     _indexDir = new File(INDEX_DIR, driver.getSegmentName());
@@ -637,19 +669,12 @@ public class LoaderTest {
     verifyIndexDirIsV3(_indexDir);
     // no change/conversion should have happened for textIndex dir
     textIndexFile = SegmentDirectoryPaths.findTextIndexIndexFile(_indexDir, TEXT_INDEX_COL_NAME);
-    // segment load should have created the docID mapping file in V3 structure
-    File textIndexDocIdMappingFile =
-        SegmentDirectoryPaths.findTextIndexDocIdMappingFile(_indexDir, TEXT_INDEX_COL_NAME);
     assertNotNull(textIndexFile);
-    assertNotNull(textIndexDocIdMappingFile);
     assertTrue(textIndexFile.isDirectory());
-    assertFalse(textIndexDocIdMappingFile.isDirectory());
     assertEquals(textIndexFile.getName(),
         TEXT_INDEX_COL_NAME + V1Constants.Indexes.LUCENE_V912_TEXT_INDEX_FILE_EXTENSION);
     assertEquals(textIndexFile.getParentFile().getName(), SegmentDirectoryPaths.V3_SUBDIRECTORY_NAME);
-    assertEquals(textIndexDocIdMappingFile.getName(),
-        TEXT_INDEX_COL_NAME + V1Constants.Indexes.LUCENE_TEXT_INDEX_DOCID_MAPPING_FILE_EXTENSION);
-    assertEquals(textIndexDocIdMappingFile.getParentFile().getName(), SegmentDirectoryPaths.V3_SUBDIRECTORY_NAME);
+    assertIdentityTextIndexMapping(indexSegment, textIndexFile);
     indexSegment.destroy();
 
     // CASE 2: set the segment version to load in IndexLoadingConfig as V3
@@ -666,18 +691,12 @@ public class LoaderTest {
     verifyIndexDirIsV3(_indexDir);
     // no change/conversion should have happened for textIndex dir
     textIndexFile = SegmentDirectoryPaths.findTextIndexIndexFile(_indexDir, TEXT_INDEX_COL_NAME);
-    // segment load should have created the docID mapping file in V3 structure
-    textIndexDocIdMappingFile = SegmentDirectoryPaths.findTextIndexDocIdMappingFile(_indexDir, TEXT_INDEX_COL_NAME);
     assertNotNull(textIndexFile);
-    assertNotNull(textIndexDocIdMappingFile);
     assertTrue(textIndexFile.isDirectory());
-    assertFalse(textIndexDocIdMappingFile.isDirectory());
     assertEquals(textIndexFile.getName(),
         TEXT_INDEX_COL_NAME + V1Constants.Indexes.LUCENE_V912_TEXT_INDEX_FILE_EXTENSION);
     assertEquals(textIndexFile.getParentFile().getName(), SegmentDirectoryPaths.V3_SUBDIRECTORY_NAME);
-    assertEquals(textIndexDocIdMappingFile.getName(),
-        TEXT_INDEX_COL_NAME + V1Constants.Indexes.LUCENE_TEXT_INDEX_DOCID_MAPPING_FILE_EXTENSION);
-    assertEquals(textIndexDocIdMappingFile.getParentFile().getName(), SegmentDirectoryPaths.V3_SUBDIRECTORY_NAME);
+    assertIdentityTextIndexMapping(indexSegment, textIndexFile);
     indexSegment.destroy();
 
     // Test for scenarios by creating on-disk segment in V1 and then loading
@@ -697,7 +716,6 @@ public class LoaderTest {
     textIndexFile = SegmentDirectoryPaths.findTextIndexIndexFile(_indexDir, TEXT_INDEX_COL_NAME);
     assertNotNull(textIndexFile);
     assertTrue(textIndexFile.isDirectory());
-    assertFalse(textIndexDocIdMappingFile.isDirectory());
     assertEquals(textIndexFile.getName(),
         TEXT_INDEX_COL_NAME + V1Constants.Indexes.LUCENE_V912_TEXT_INDEX_FILE_EXTENSION);
     assertEquals(textIndexFile.getParentFile().getName(), new SegmentMetadataImpl(_indexDir).getName());
@@ -715,17 +733,12 @@ public class LoaderTest {
     assertFalse(SegmentDirectoryPaths.segmentDirectoryFor(_indexDir, SegmentVersion.v3).exists());
     // no change/conversion should have happened in text index Dir
     textIndexFile = SegmentDirectoryPaths.findTextIndexIndexFile(_indexDir, TEXT_INDEX_COL_NAME);
-    // segment load should have created the docID mapping file in V1 structure
-    textIndexDocIdMappingFile = SegmentDirectoryPaths.findTextIndexDocIdMappingFile(_indexDir, TEXT_INDEX_COL_NAME);
     assertNotNull(textIndexFile);
-    assertNotNull(textIndexDocIdMappingFile);
     assertTrue(textIndexFile.isDirectory());
     assertEquals(textIndexFile.getName(),
         TEXT_INDEX_COL_NAME + V1Constants.Indexes.LUCENE_V912_TEXT_INDEX_FILE_EXTENSION);
     assertEquals(textIndexFile.getParentFile().getName(), new SegmentMetadataImpl(_indexDir).getName());
-    assertEquals(textIndexDocIdMappingFile.getName(),
-        TEXT_INDEX_COL_NAME + V1Constants.Indexes.LUCENE_TEXT_INDEX_DOCID_MAPPING_FILE_EXTENSION);
-    assertEquals(textIndexDocIdMappingFile.getParentFile().getName(), new SegmentMetadataImpl(_indexDir).getName());
+    assertIdentityTextIndexMapping(indexSegment, textIndexFile);
     indexSegment.destroy();
 
     // CASE 2: set the segment version to load in IndexLoadingConfig to V1
@@ -741,17 +754,12 @@ public class LoaderTest {
     assertFalse(SegmentDirectoryPaths.segmentDirectoryFor(_indexDir, SegmentVersion.v3).exists());
     // no change/conversion should have happened in text index Dir
     textIndexFile = SegmentDirectoryPaths.findTextIndexIndexFile(_indexDir, TEXT_INDEX_COL_NAME);
-    // segment load should have created the docID mapping file in V1 structure
-    textIndexDocIdMappingFile = SegmentDirectoryPaths.findTextIndexDocIdMappingFile(_indexDir, TEXT_INDEX_COL_NAME);
     assertNotNull(textIndexFile);
-    assertNotNull(textIndexDocIdMappingFile);
     assertTrue(textIndexFile.isDirectory());
     assertEquals(textIndexFile.getName(),
         TEXT_INDEX_COL_NAME + V1Constants.Indexes.LUCENE_V912_TEXT_INDEX_FILE_EXTENSION);
     assertEquals(textIndexFile.getParentFile().getName(), new SegmentMetadataImpl(_indexDir).getName());
-    assertEquals(textIndexDocIdMappingFile.getName(),
-        TEXT_INDEX_COL_NAME + V1Constants.Indexes.LUCENE_TEXT_INDEX_DOCID_MAPPING_FILE_EXTENSION);
-    assertEquals(textIndexDocIdMappingFile.getParentFile().getName(), new SegmentMetadataImpl(_indexDir).getName());
+    assertIdentityTextIndexMapping(indexSegment, textIndexFile);
     indexSegment.destroy();
 
     // CASE 3: set the segment version to load in IndexLoadingConfig to V3
@@ -767,18 +775,25 @@ public class LoaderTest {
     verifyIndexDirIsV3(_indexDir);
     // check that text index exists under V3 subdir. It should exist and should be a subdir
     textIndexFile = SegmentDirectoryPaths.findTextIndexIndexFile(_indexDir, TEXT_INDEX_COL_NAME);
-    // segment load should have created the docID mapping file in V3 structure
-    textIndexDocIdMappingFile = SegmentDirectoryPaths.findTextIndexDocIdMappingFile(_indexDir, TEXT_INDEX_COL_NAME);
     assertNotNull(textIndexFile);
-    assertNotNull(textIndexDocIdMappingFile);
     assertTrue(textIndexFile.isDirectory());
     assertEquals(textIndexFile.getName(),
         TEXT_INDEX_COL_NAME + V1Constants.Indexes.LUCENE_V912_TEXT_INDEX_FILE_EXTENSION);
     assertEquals(textIndexFile.getParentFile().getName(), SegmentDirectoryPaths.V3_SUBDIRECTORY_NAME);
-    assertEquals(textIndexDocIdMappingFile.getName(),
-        TEXT_INDEX_COL_NAME + V1Constants.Indexes.LUCENE_TEXT_INDEX_DOCID_MAPPING_FILE_EXTENSION);
-    assertEquals(textIndexDocIdMappingFile.getParentFile().getName(), SegmentDirectoryPaths.V3_SUBDIRECTORY_NAME);
+    assertIdentityTextIndexMapping(indexSegment, textIndexFile);
     indexSegment.destroy();
+  }
+
+  private void assertIdentityTextIndexMapping(IndexSegment indexSegment, File textIndexDir)
+      throws Exception {
+    // Verified identity mappings remain Skip across loads and V1-to-V3 conversion, without a sidecar.
+    assertNull(SegmentDirectoryPaths.findTextIndexDocIdMappingFile(_indexDir, TEXT_INDEX_COL_NAME));
+    File propertiesFile = new File(textIndexDir, V1Constants.Indexes.LUCENE_TEXT_INDEX_PROPERTIES_FILE);
+    assertEquals(TextIndexUtils.getUpdatedConfigFromPropertiesFile(propertiesFile,
+        new TextIndexConfigBuilder().build())
+        .getDocIdTranslatorMode(), DocIdTranslatorMode.Skip);
+    assertEquals(indexSegment.getDataSource(TEXT_INDEX_COL_NAME).getTextIndex().getDocIds("*:*", null).getCardinality(),
+        indexSegment.getSegmentMetadata().getTotalDocs());
   }
 
   private void constructSegmentWithVectorIndex(SegmentVersion segmentVersion)
@@ -790,8 +805,7 @@ public class LoaderTest {
     SegmentGeneratorConfig config = new SegmentGeneratorConfig(tableConfig, schema);
     config.setInputFilePath(_vectorAvroFile.getAbsolutePath());
     config.setOutDir(INDEX_DIR.getAbsolutePath());
-    SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
-    driver.init(config);
+    SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(config);
     driver.build();
 
     _indexDir = new File(INDEX_DIR, driver.getSegmentName());
@@ -966,8 +980,9 @@ public class LoaderTest {
   private void verifyIndexDirIsV3(File indexDir) {
     File[] files = indexDir.listFiles();
     assertNotNull(files);
-    assertEquals(files.length, 1);
-    assertEquals(files[0].getName(), SegmentDirectoryPaths.V3_SUBDIRECTORY_NAME);
+    assertTrue(new File(indexDir, SegmentDirectoryPaths.V3_SUBDIRECTORY_NAME).isDirectory());
+    // Serving a sealed segment also writes a versioned metadata sidecar beside the v3 index directory.
+    assertEquals(files.length, new File(indexDir, "segment_metadata.bin").isFile() ? 2 : 1);
   }
 
   @AfterClass

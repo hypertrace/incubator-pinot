@@ -18,20 +18,24 @@
  */
 package org.apache.pinot.segment.local.aggregator;
 
-import java.util.Collections;
-import org.apache.datasketches.tuple.Sketch;
-import org.apache.datasketches.tuple.Union;
-import org.apache.datasketches.tuple.aninteger.IntegerSketch;
+import java.util.List;
+import org.apache.datasketches.tuple.TupleSketch;
+import org.apache.datasketches.tuple.TupleUnion;
 import org.apache.datasketches.tuple.aninteger.IntegerSummary;
+import org.apache.datasketches.tuple.aninteger.IntegerTupleSketch;
+import org.apache.pinot.common.request.Literal;
+import org.apache.pinot.common.request.context.ExpressionContext;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertTrue;
 
 
 public class IntegerTupleSketchValueAggregatorTest {
 
   private byte[] sketchContaining(String key, int value) {
-    IntegerSketch is = new IntegerSketch(16, IntegerSummary.Mode.Sum);
+    IntegerTupleSketch is = new IntegerTupleSketch(16, IntegerSummary.Mode.Sum);
     is.update(key, value);
     return is.compact().toByteArray();
   }
@@ -39,42 +43,78 @@ public class IntegerTupleSketchValueAggregatorTest {
   @Test
   public void initialShouldParseASketch() {
     IntegerTupleSketchValueAggregator agg =
-        new IntegerTupleSketchValueAggregator(Collections.emptyList(), IntegerSummary.Mode.Sum);
+        new IntegerTupleSketchValueAggregator(List.of(), IntegerSummary.Mode.Sum);
     assertEquals(toSketch(agg.getInitialAggregatedValue(sketchContaining("hello world", 1))).getEstimate(), 1.0);
   }
 
   @Test
+  public void nullInitialShouldReturnEmptySketch() {
+    IntegerTupleSketchValueAggregator agg =
+        new IntegerTupleSketchValueAggregator(List.of(), IntegerSummary.Mode.Sum);
+    assertEquals(toSketch(agg.getInitialAggregatedValue(null)).getEstimate(), 0.0);
+  }
+
+  @Test
   public void applyAggregatedValueShouldUnion() {
-    IntegerSketch s1 = new IntegerSketch(16, IntegerSummary.Mode.Sum);
-    IntegerSketch s2 = new IntegerSketch(16, IntegerSummary.Mode.Sum);
+    IntegerTupleSketch s1 = new IntegerTupleSketch(16, IntegerSummary.Mode.Sum);
+    IntegerTupleSketch s2 = new IntegerTupleSketch(16, IntegerSummary.Mode.Sum);
     s1.update("a", 1);
     s2.update("b", 1);
     IntegerTupleSketchValueAggregator agg =
-        new IntegerTupleSketchValueAggregator(Collections.emptyList(), IntegerSummary.Mode.Sum);
-    Sketch<IntegerSummary> merged = toSketch(agg.applyAggregatedValue(s1, s2));
+        new IntegerTupleSketchValueAggregator(List.of(), IntegerSummary.Mode.Sum);
+    TupleSketch<IntegerSummary> merged = toSketch(agg.applyAggregatedValue(s1, s2));
     assertEquals(merged.getEstimate(), 2.0);
-    assertEquals(agg.getMaxAggregatedValueByteSize(), 196632);
+    assertEquals(agg.getMaxAggregatedValueByteSize(), 213016);
   }
 
   @Test
   public void applyRawValueShouldUnion() {
-    IntegerSketch s1 = new IntegerSketch(16, IntegerSummary.Mode.Sum);
-    IntegerSketch s2 = new IntegerSketch(16, IntegerSummary.Mode.Sum);
+    IntegerTupleSketch s1 = new IntegerTupleSketch(16, IntegerSummary.Mode.Sum);
+    IntegerTupleSketch s2 = new IntegerTupleSketch(16, IntegerSummary.Mode.Sum);
     s1.update("a", 1);
     s2.update("b", 1);
     IntegerTupleSketchValueAggregator agg =
-        new IntegerTupleSketchValueAggregator(Collections.emptyList(), IntegerSummary.Mode.Sum);
-    Sketch<IntegerSummary> merged = toSketch(agg.applyRawValue(s1, agg.serializeAggregatedValue(s2)));
+        new IntegerTupleSketchValueAggregator(List.of(), IntegerSummary.Mode.Sum);
+    TupleSketch<IntegerSummary> merged = toSketch(agg.applyRawValue(s1, agg.serializeAggregatedValue(s2)));
     assertEquals(merged.getEstimate(), 2.0);
-    assertEquals(agg.getMaxAggregatedValueByteSize(), 196632);
+    assertEquals(agg.getMaxAggregatedValueByteSize(), 213016);
+  }
+
+  @DataProvider
+  public Object[][] nominalEntries() {
+    return new Object[][]{{null, 16384}, {1, 1}, {3, 4}, {1000, 1024}};
+  }
+
+  @Test(dataProvider = "nominalEntries")
+  public void testMaxSerializedSize(Integer nominalEntries, int retainedEntries) {
+    List<ExpressionContext> arguments = nominalEntries == null
+        ? List.of()
+        : List.of(ExpressionContext.forLiteral(Literal.intValue(nominalEntries)));
+    IntegerTupleSketchValueAggregator agg = new IntegerTupleSketchValueAggregator(arguments, IntegerSummary.Mode.Sum);
+    int maxSize = agg.getMaxAggregatedValueByteSize();
+    for (int inputSize : new int[]{0, 1, retainedEntries * 2}) {
+      IntegerTupleSketch input = new IntegerTupleSketch(16, IntegerSummary.Mode.Sum);
+      for (int i = 0; i < inputSize; i++) {
+        input.update(i, 1);
+      }
+      Object result = agg.getInitialAggregatedValue(input.compact().toByteArray());
+      byte[] bytes = agg.serializeAggregatedValue(result);
+      assertTrue(bytes.length <= maxSize, "Serialized sketch exceeds the size reserved by the index writer");
+      if (inputSize > retainedEntries) {
+        TupleSketch<IntegerSummary> sketch = toSketch(result);
+        assertTrue(sketch.isEstimationMode());
+        assertEquals(sketch.getRetainedEntries(), retainedEntries);
+        assertEquals(bytes.length, maxSize);
+      }
+    }
   }
 
   @SuppressWarnings("unchecked")
-  private Sketch<IntegerSummary> toSketch(Object value) {
-    if (value instanceof Union) {
-      return ((Union) value).getResult();
-    } else if (value instanceof Sketch) {
-      return ((Sketch) value);
+  private TupleSketch<IntegerSummary> toSketch(Object value) {
+    if (value instanceof TupleUnion) {
+      return ((TupleUnion) value).getResult();
+    } else if (value instanceof TupleSketch) {
+      return ((TupleSketch) value);
     } else {
       throw new IllegalStateException(
           "Unsupported data type for Integer Tuple Sketch aggregation: " + value.getClass().getSimpleName());

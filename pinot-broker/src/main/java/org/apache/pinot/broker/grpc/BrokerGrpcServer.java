@@ -26,16 +26,17 @@ import io.grpc.Grpc;
 import io.grpc.Server;
 import io.grpc.ServerTransportFilter;
 import io.grpc.Status;
-import io.grpc.netty.shaded.io.grpc.netty.GrpcSslContexts;
-import io.grpc.netty.shaded.io.grpc.netty.NettyServerBuilder;
-import io.grpc.netty.shaded.io.netty.buffer.PooledByteBufAllocator;
-import io.grpc.netty.shaded.io.netty.buffer.PooledByteBufAllocatorMetric;
-import io.grpc.netty.shaded.io.netty.channel.ChannelOption;
-import io.grpc.netty.shaded.io.netty.handler.ssl.ClientAuth;
-import io.grpc.netty.shaded.io.netty.handler.ssl.SslContext;
-import io.grpc.netty.shaded.io.netty.handler.ssl.SslContextBuilder;
-import io.grpc.netty.shaded.io.netty.handler.ssl.SslProvider;
+import io.grpc.netty.GrpcSslContexts;
+import io.grpc.netty.NettyServerBuilder;
 import io.grpc.stub.StreamObserver;
+import io.netty.buffer.PooledByteBufAllocator;
+import io.netty.buffer.PooledByteBufAllocatorMetric;
+import io.netty.channel.ChannelOption;
+import io.netty.handler.ssl.ClientAuth;
+import io.netty.handler.ssl.SslContext;
+import io.netty.handler.ssl.SslContextBuilder;
+import io.netty.handler.ssl.SslProvider;
+import io.netty.util.internal.PlatformDependent;
 import java.io.IOException;
 import java.util.Map;
 import java.util.stream.Collectors;
@@ -58,7 +59,6 @@ import org.apache.pinot.common.response.encoder.ResponseEncoderFactory;
 import org.apache.pinot.common.utils.request.RequestUtils;
 import org.apache.pinot.common.utils.tls.RenewableTlsUtils;
 import org.apache.pinot.common.utils.tls.TlsUtils;
-import org.apache.pinot.spi.auth.broker.RequesterIdentity;
 import org.apache.pinot.spi.env.PinotConfiguration;
 import org.apache.pinot.spi.exception.QueryErrorCode;
 import org.apache.pinot.spi.trace.DefaultRequestContext;
@@ -155,9 +155,7 @@ public class BrokerGrpcServer extends PinotQueryBrokerGrpc.PinotQueryBrokerImplB
     LOGGER.info("Initialized BrokerGrpcServer on port: {}", portToUse);
   }
 
-  /**
-   * Registers buffer metrics for the given allocator.
-   */
+  /// Registers buffer metrics for the given allocator.
   private void registerBufferMetrics(PooledByteBufAllocator bufAllocator, BrokerMetrics brokerMetrics) {
     PooledByteBufAllocatorMetric metric = bufAllocator.metric();
     brokerMetrics.setOrUpdateGlobalGauge(BrokerGauge.GRPC_NETTY_POOLED_USED_DIRECT_MEMORY, metric::usedDirectMemory);
@@ -168,6 +166,12 @@ public class BrokerGrpcServer extends PinotQueryBrokerGrpc.PinotQueryBrokerImplB
     brokerMetrics.setOrUpdateGlobalGauge(BrokerGauge.GRPC_NETTY_POOLED_CACHE_SIZE_NORMAL, metric::normalCacheSize);
     brokerMetrics.setOrUpdateGlobalGauge(BrokerGauge.GRPC_NETTY_POOLED_THREADLOCALCACHE, metric::numThreadLocalCaches);
     brokerMetrics.setOrUpdateGlobalGauge(BrokerGauge.GRPC_NETTY_POOLED_CHUNK_SIZE, metric::chunkSize);
+    // gRPC shares the process-wide Netty direct memory limit and usage.
+    // Also notice these two metrics are also set by GrpcQueryService. Both are set to the same value, so it
+    // doesn't matter which one _wins_ in the metrics system.
+    brokerMetrics.setOrUpdateGlobalGauge(BrokerGauge.GRPC_TOTAL_MAX_DIRECT_MEMORY, PlatformDependent::maxDirectMemory);
+    brokerMetrics.setOrUpdateGlobalGauge(BrokerGauge.GRPC_TOTAL_USED_DIRECT_MEMORY,
+        PlatformDependent::usedDirectMemory);
   }
 
   public void start() {
@@ -209,21 +213,26 @@ public class BrokerGrpcServer extends PinotQueryBrokerGrpc.PinotQueryBrokerImplB
     _brokerMetrics.addMeteredGlobalValue(BrokerMeter.GRPC_BYTES_RECEIVED, request.getSerializedSize());
     String query = request.getSql();
     Map<String, String> metadataMap = request.getMetadataMap();
-    // convert request.getMetadataMap() to JsonNode
+    // A refresh is compiled and validated from its protocol SQL. Its metadata remains available to authentication.
     ObjectNode requestJsonNode = JsonUtils.newObjectNode();
     requestJsonNode.put(CommonConstants.Broker.Request.SQL, query);
-    for (Map.Entry<String, String> entry : metadataMap.entrySet()) {
-      requestJsonNode.put(entry.getKey(), entry.getValue());
+    GrpcRequesterIdentity requesterIdentity = GrpcRequesterIdentity.fromRequest(request);
+    boolean materializedViewRefresh = GrpcRequesterIdentity.isMaterializedViewRefresh(requesterIdentity);
+    if (!materializedViewRefresh) {
+      for (Map.Entry<String, String> entry : metadataMap.entrySet()) {
+        requestJsonNode.put(entry.getKey(), entry.getValue());
+      }
     }
 
     SqlNodeAndOptions sqlNodeAndOptions;
     try {
       sqlNodeAndOptions = RequestUtils.parseQuery(query, requestJsonNode);
     } catch (Exception e) {
+      QueryErrorCode errorCode = QueryErrorCode.fromThrowable(e, QueryErrorCode.SQL_PARSING);
       BrokerResponse brokerResponse;
       Broker.BrokerResponse errorBlock;
       try {
-        brokerResponse = new BrokerResponseNative(QueryErrorCode.SQL_PARSING, e.getMessage());
+        brokerResponse = new BrokerResponseNative(errorCode, e.getMessage());
         errorBlock = Broker.BrokerResponse.newBuilder().setPayload(ByteString.copyFrom(
             brokerResponse.toJsonString().getBytes())).build();
       } catch (IOException ex) {
@@ -232,16 +241,33 @@ public class BrokerGrpcServer extends PinotQueryBrokerGrpc.PinotQueryBrokerImplB
       }
       brokerResponse.emitBrokerResponseMetrics(_brokerMetrics);
       responseObserver.onNext(errorBlock);
+      _brokerMetrics.addMeteredGlobalValue(BrokerMeter.GRPC_BYTES_SENT, errorBlock.getSerializedSize());
       responseObserver.onCompleted();
       return;
     }
 
-    RequesterIdentity requesterIdentify = GrpcRequesterIdentity.fromRequest(request);
+    /// The MV minion executor sets this request-metadata flag to force-disable materialized-view
+    /// rewrite for its materialization query. Apply it as an override AFTER parsing so it cannot be
+    /// defeated by an `enableMaterializedViewRewrite` option present in the (user-authored) query
+    /// text: the parser keeps the last value for a duplicated SET, and SQL options otherwise outrank
+    /// request options. The materialization query reads the base table and must never be rewritten
+    /// back onto an MV (its own or a sibling). Safe to force from request metadata — disabling MV
+    /// rewrite only forgoes an optimization and never changes results.
+    String mvRewriteOverride =
+        metadataMap.get(CommonConstants.Broker.Request.QueryOptionKey.ENABLE_MATERIALIZED_VIEW_REWRITE);
+    if (materializedViewRefresh) {
+      sqlNodeAndOptions.getOptions().put(CommonConstants.Broker.Request.QueryOptionKey.ENABLE_MATERIALIZED_VIEW_REWRITE,
+          "false");
+    } else if (mvRewriteOverride != null) {
+      sqlNodeAndOptions.getOptions()
+          .put(CommonConstants.Broker.Request.QueryOptionKey.ENABLE_MATERIALIZED_VIEW_REWRITE, mvRewriteOverride);
+    }
+
     RequestContext requestContext = new DefaultRequestContext();
     BrokerResponse brokerResponse;
     try {
       brokerResponse =
-          _brokerRequestHandler.handleRequest(requestJsonNode, sqlNodeAndOptions, requesterIdentify, requestContext,
+          _brokerRequestHandler.handleRequest(requestJsonNode, sqlNodeAndOptions, requesterIdentity, requestContext,
               null);
     } catch (Exception e) {
       _brokerMetrics.addMeteredGlobalValue(BrokerMeter.GRPC_QUERY_EXCEPTIONS, 1);
@@ -268,17 +294,25 @@ public class BrokerGrpcServer extends PinotQueryBrokerGrpc.PinotQueryBrokerImplB
         throw new RuntimeException(e);
       }
       responseObserver.onNext(emptyOrErrorBlock);
+      _brokerMetrics.addMeteredGlobalValue(BrokerMeter.GRPC_BYTES_SENT, emptyOrErrorBlock.getSerializedSize());
       responseObserver.onCompleted();
       return;
     }
     // Handle query response:
+    // Track total bytes sent for metrics
+    long totalBytesSent = 0;
+
     // First block is metadata
     try {
-      Broker.BrokerResponse metadataBlock =
-          Broker.BrokerResponse.newBuilder()
-              .setPayload(ByteString.copyFrom(brokerResponse.toMetadataJsonString().getBytes()))
-              .build();
+      Broker.BrokerResponse.Builder metadataBlockBuilder = Broker.BrokerResponse.newBuilder()
+          .setPayload(ByteString.copyFrom(brokerResponse.toMetadataJsonString().getBytes()));
+      if (requesterIdentity.hasValidatedMaterializedViewRefresh()) {
+        metadataBlockBuilder.putMetadata(CommonConstants.Broker.Grpc.MATERIALIZED_VIEW_REFRESH_POLICY_VERSION,
+            CommonConstants.Broker.Grpc.MATERIALIZED_VIEW_REFRESH_POLICY_VERSION_1);
+      }
+      Broker.BrokerResponse metadataBlock = metadataBlockBuilder.build();
       responseObserver.onNext(metadataBlock);
+      totalBytesSent += metadataBlock.getSerializedSize();
     } catch (IOException e) {
       responseObserver.onError(e);
       throw new RuntimeException(e);
@@ -289,6 +323,7 @@ public class BrokerGrpcServer extends PinotQueryBrokerGrpc.PinotQueryBrokerImplB
           Broker.BrokerResponse.newBuilder().setPayload(ByteString.copyFrom(resultTable.getDataSchema().toBytes()))
               .build();
       responseObserver.onNext(schemaBlock);
+      totalBytesSent += schemaBlock.getSerializedSize();
     } catch (IOException e) {
       responseObserver.onError(e);
       throw new RuntimeException(e);
@@ -324,11 +359,13 @@ public class BrokerGrpcServer extends PinotQueryBrokerGrpc.PinotQueryBrokerImplB
                 .putMetadata("encoding", encodingAlgorithm)
                 .build();
         responseObserver.onNext(dataBlock);
+        totalBytesSent += dataBlock.getSerializedSize();
       } catch (Exception e) {
         responseObserver.onError(e);
         throw new RuntimeException(e);
       }
     }
+    _brokerMetrics.addMeteredGlobalValue(BrokerMeter.GRPC_BYTES_SENT, totalBytesSent);
     responseObserver.onCompleted();
   }
 
@@ -343,15 +380,19 @@ public class BrokerGrpcServer extends PinotQueryBrokerGrpc.PinotQueryBrokerImplB
       SSLFactory sslFactory =
           RenewableTlsUtils.createSSLFactoryAndEnableAutoRenewalWhenUsingFileStores(tlsConfig);
       // since tlsConfig.getKeyStorePath() is not null, sslFactory.getKeyManagerFactory().get() should not be null
-      SslContextBuilder sslContextBuilder = SslContextBuilder.forServer(sslFactory.getKeyManagerFactory().get())
-          .sslProvider(SslProvider.valueOf(tlsConfig.getSslProvider()));
+      SslProvider sslProvider = SslProvider.valueOf(tlsConfig.getSslProvider());
+      // Runtime visibility for Platform-FIPS-JDK deployments: warn & log the actual JSSE provider/protocol once.
+      TlsUtils.warnIfNonJdkProviderConfigured("grpc.broker.server", tlsConfig);
+      TlsUtils.logJsseDiagnosticsOnce("grpc.broker.server", sslFactory, tlsConfig);
+      SslContextBuilder sslContextBuilder =
+          SslContextBuilder.forServer(sslFactory.getKeyManagerFactory().get()).sslProvider(sslProvider);
       sslFactory.getTrustManagerFactory().ifPresent(sslContextBuilder::trustManager);
 
       if (tlsConfig.isClientAuthEnabled()) {
         sslContextBuilder.clientAuth(ClientAuth.REQUIRE);
       }
 
-      return GrpcSslContexts.configure(sslContextBuilder).build();
+      return GrpcSslContexts.configure(sslContextBuilder, sslProvider).build();
     }
   }
 

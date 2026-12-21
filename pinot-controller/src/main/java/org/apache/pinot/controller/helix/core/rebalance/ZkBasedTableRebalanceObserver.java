@@ -17,7 +17,6 @@
  * under the License.
  */
 package org.apache.pinot.controller.helix.core.rebalance;
-
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
@@ -29,6 +28,9 @@ import org.apache.helix.store.zk.ZkHelixPropertyStore;
 import org.apache.helix.zookeeper.datamodel.ZNRecord;
 import org.apache.pinot.common.metrics.ControllerGauge;
 import org.apache.pinot.common.metrics.ControllerMetrics;
+import org.apache.pinot.common.restlet.resources.RebalanceResult;
+import org.apache.pinot.common.restlet.resources.TableRebalanceContext;
+import org.apache.pinot.common.restlet.resources.TableRebalanceProgressStats;
 import org.apache.pinot.controller.helix.core.controllerjob.ControllerJobTypes;
 import org.apache.pinot.controller.helix.core.util.ControllerZkHelixUtils;
 import org.apache.pinot.spi.utils.CommonConstants;
@@ -37,10 +39,8 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 
-/**
- * <code>ZkBasedTableRebalanceObserver</code> observes rebalance progress and tracks rebalance status,
- * stats in Zookeeper. This will be used to show the progress of rebalance to users via rebalanceStatus API.
- */
+/// `ZkBasedTableRebalanceObserver` observes rebalance progress and tracks rebalance status,
+/// stats in Zookeeper. This will be used to show the progress of rebalance to users via rebalanceStatus API.
 public class ZkBasedTableRebalanceObserver implements TableRebalanceObserver {
   private static final Logger LOGGER = LoggerFactory.getLogger(ZkBasedTableRebalanceObserver.class);
   private final String _tableNameWithType;
@@ -151,6 +151,22 @@ public class ZkBasedTableRebalanceObserver implements TableRebalanceObserver {
           updatedStatsInZk = true;
         }
         break;
+      case FORCE_COMMIT_START_TRIGGER:
+        _tableRebalanceProgressStats.getRebalanceProgressStatsOverall()._isForceCommittingConsumingSegments = true;
+        _tableRebalanceProgressStats.getRebalanceProgressStatsCurrentStep()._isForceCommittingConsumingSegments = true;
+        trackStatsInZk();
+        updatedStatsInZk = true;
+        break;
+      case FORCE_COMMIT_END_TRIGGER:
+        _tableRebalanceProgressStats.getRebalanceProgressStatsOverall()._isForceCommittingConsumingSegments = false;
+        _tableRebalanceProgressStats.getRebalanceProgressStatsCurrentStep()._isForceCommittingConsumingSegments = false;
+        _tableRebalanceProgressStats.getRebalanceProgressStatsOverall()._totalSegmentsForceCommitted +=
+            rebalanceContext.getNumSegmentsForceCommitted();
+        _tableRebalanceProgressStats.getRebalanceProgressStatsCurrentStep()._totalSegmentsForceCommitted =
+            rebalanceContext.getNumSegmentsForceCommitted();
+        trackStatsInZk();
+        updatedStatsInZk = true;
+        break;
       default:
         throw new IllegalArgumentException("Unimplemented trigger: " + trigger);
     }
@@ -180,9 +196,8 @@ public class ZkBasedTableRebalanceObserver implements TableRebalanceObserver {
   @Override
   public void onNoop(String msg) {
     _controllerMetrics.setValueOfTableGauge(_tableNameWithType, ControllerGauge.TABLE_REBALANCE_IN_PROGRESS, 0);
-    long timeToFinishInSeconds = (System.currentTimeMillis() - _tableRebalanceProgressStats.getStartTimeMs()) / 1000L;
     _tableRebalanceProgressStats.setCompletionStatusMsg(msg);
-    _tableRebalanceProgressStats.setTimeToFinishInSeconds(timeToFinishInSeconds);
+    _tableRebalanceProgressStats.setTimeToFinishInSeconds(computeElapsedTimeInSeconds());
     _tableRebalanceProgressStats.setStatus(RebalanceResult.Status.NO_OP);
     trackStatsInZk();
   }
@@ -192,9 +207,8 @@ public class ZkBasedTableRebalanceObserver implements TableRebalanceObserver {
     Preconditions.checkState(RebalanceResult.Status.DONE != _tableRebalanceProgressStats.getStatus(),
         "Table Rebalance already completed");
     _controllerMetrics.setValueOfTableGauge(_tableNameWithType, ControllerGauge.TABLE_REBALANCE_IN_PROGRESS, 0);
-    long timeToFinishInSeconds = (System.currentTimeMillis() - _tableRebalanceProgressStats.getStartTimeMs()) / 1000L;
     _tableRebalanceProgressStats.setCompletionStatusMsg(msg);
-    _tableRebalanceProgressStats.setTimeToFinishInSeconds(timeToFinishInSeconds);
+    _tableRebalanceProgressStats.setTimeToFinishInSeconds(computeElapsedTimeInSeconds());
     _tableRebalanceProgressStats.setStatus(RebalanceResult.Status.DONE);
     // Zero out the in_progress convergence stats
     TableRebalanceProgressStats.RebalanceStateStats stats = new TableRebalanceProgressStats.RebalanceStateStats();
@@ -210,11 +224,21 @@ public class ZkBasedTableRebalanceObserver implements TableRebalanceObserver {
   @Override
   public void onError(String errorMsg) {
     _controllerMetrics.setValueOfTableGauge(_tableNameWithType, ControllerGauge.TABLE_REBALANCE_IN_PROGRESS, 0);
-    long timeToFinishInSeconds = (System.currentTimeMillis() - _tableRebalanceProgressStats.getStartTimeMs()) / 1000L;
-    _tableRebalanceProgressStats.setTimeToFinishInSeconds(timeToFinishInSeconds);
+    _tableRebalanceProgressStats.setTimeToFinishInSeconds(computeElapsedTimeInSeconds());
     _tableRebalanceProgressStats.setStatus(RebalanceResult.Status.FAILED);
     _tableRebalanceProgressStats.setCompletionStatusMsg(errorMsg);
     trackStatsInZk();
+  }
+
+  /// Safely computes elapsed time in seconds since rebalance started.
+  /// Returns 0 if startTimeMs was never set (i.e. still at default 0), which happens
+  /// when the rebalance completes as NO_OP or fails before START_TRIGGER fires.
+  private long computeElapsedTimeInSeconds() {
+    long startTimeMs = _tableRebalanceProgressStats.getStartTimeMs();
+    if (startTimeMs <= 0) {
+      return 0L;
+    }
+    return (System.currentTimeMillis() - startTimeMs) / 1000L;
   }
 
   @Override
@@ -240,19 +264,17 @@ public class ZkBasedTableRebalanceObserver implements TableRebalanceObserver {
     return _numUpdatesToZk;
   }
 
-  /**
-   * Emits the rebalance progress in percent to the metrics, which is calculated as:
-   *          (totalRemainingSegmentsToBeAdded + totalRemainingSegmentsToBeDeleted + totalRemainingSegmentsToConverge
-   *                       + totalCarryOverSegmentsToBeAdded + totalCarryOverSegmentsToBeDeleted)
-   * 100%  -   ------------------------------------------------------------------------------------------------- * 100%
-   *                                (totalSegmentsToBeAdded + totalSegmentsToBeDeleted)
-   * Notice that for some jobs, the metrics may not be exactly accurate and would not be 100% when the job is done.
-   * (e.g. when `lowDiskMode=false`, the job finishes without waiting for `totalRemainingSegmentsToBeDeleted` become
-   * 0, or when `bestEffort=true` the job finishes without waiting for both `totalRemainingSegmentsToBeAdded`,
-   * `totalRemainingSegmentsToBeDeleted`, and `totalRemainingSegmentsToConverge` become 0)
-   * Therefore `emitProgressMetricDone()` should be called to emit the final progress as the time job exits.
-   * @param overallProgress the latest overall progress
-   */
+  /// Emits the rebalance progress in percent to the metrics, which is calculated as:
+  ///          (totalRemainingSegmentsToBeAdded + totalRemainingSegmentsToBeDeleted + totalRemainingSegmentsToConverge
+  ///                       + totalCarryOverSegmentsToBeAdded + totalCarryOverSegmentsToBeDeleted)
+  /// 100% - ------------------------------------------------------------------------------------------------- \* 100%
+  ///                                (totalSegmentsToBeAdded + totalSegmentsToBeDeleted)
+  /// Notice that for some jobs, the metrics may not be exactly accurate and would not be 100% when the job is done.
+  /// (e.g. when `lowDiskMode=false`, the job finishes without waiting for `totalRemainingSegmentsToBeDeleted` become
+  /// 0, or when `bestEffort=true` the job finishes without waiting for both `totalRemainingSegmentsToBeAdded`,
+  /// `totalRemainingSegmentsToBeDeleted`, and `totalRemainingSegmentsToConverge` become 0)
+  /// Therefore `emitProgressMetricDone()` should be called to emit the final progress as the time job exits.
+  /// @param overallProgress the latest overall progress
   private void emitProgressMetric(TableRebalanceProgressStats.RebalanceProgressStats overallProgress) {
     // Round this up so the metric is 100 only when no segment remains
     long progressPercent = 100 - (long) Math.ceil(TableRebalanceProgressStats.calculatePercentageChange(
@@ -264,10 +286,8 @@ public class ZkBasedTableRebalanceObserver implements TableRebalanceObserver {
         progressPercent < 0 ? 0 : progressPercent);
   }
 
-  /**
-   * Emits the rebalance progress as 100 (%) to the metrics. This is to ensure that the progress is at least aligned
-   * when the job done to avoid confusion
-   */
+  /// Emits the rebalance progress as 100 (%) to the metrics. This is to ensure that the progress is at least aligned
+  /// when the job done to avoid confusion
   private void emitProgressMetricDone() {
     _controllerMetrics.setValueOfTableGauge(_tableNameWithType, ControllerGauge.TABLE_REBALANCE_JOB_PROGRESS_PERCENT,
         100);
@@ -341,16 +361,15 @@ public class ZkBasedTableRebalanceObserver implements TableRebalanceObserver {
     return _tableRebalanceProgressStats;
   }
 
-  /**
-   * Takes in targetState and sourceState and computes stats based on the comparison between sourceState and
-   * targetState.This captures how far the source state is from the target state. Example - if there are 4 segments and
-   * 16 replicas in the source state not matching the target state, _segmentsToRebalance is 4 and _replicasToRebalance
-   * is 16.
-   *
-   * @param targetState - The state that we want to get to
-   * @param sourceState - A given state that needs to converge to targetState
-   * @return RebalanceStats
-   */
+  /// Takes in targetState and sourceState and computes stats based on the comparison between sourceState and
+  /// targetState.This captures how far the source state is from the target state. Example - if there are 4 segments and
+  /// 16 replicas in the source state not matching the target state, \_segmentsToRebalance is 4 and
+  /// \_replicasToRebalance
+  /// is 16.
+  ///
+  /// @param targetState - The state that we want to get to
+  /// @param sourceState - A given state that needs to converge to targetState
+  /// @return RebalanceStats
   @VisibleForTesting
   static TableRebalanceProgressStats.RebalanceStateStats getDifferenceBetweenTableRebalanceStates(
       Map<String, Map<String, String>> targetState, Map<String, Map<String, String>> sourceState) {
@@ -393,15 +412,13 @@ public class ZkBasedTableRebalanceObserver implements TableRebalanceObserver {
     return rebalanceStats;
   }
 
-  /**
-   * Calculates the progress stats for the given step or for the overall based on the trigger type
-   * @param targetAssignment target assignment (either updated IS or the target end IS depending on the step)
-   * @param currentAssignment current assignment (either EV or the current IS depending on the step)
-   * @param rebalanceContext rebalance context
-   * @param trigger reason to trigger the stats update
-   * @param rebalanceProgressStats current value of the rebalance progress stats, used to calculate the next
-   * @return the calculated step or progress stats
-   */
+  /// Calculates the progress stats for the given step or for the overall based on the trigger type
+  /// @param targetAssignment target assignment (either updated IS or the target end IS depending on the step)
+  /// @param currentAssignment current assignment (either EV or the current IS depending on the step)
+  /// @param rebalanceContext rebalance context
+  /// @param trigger reason to trigger the stats update
+  /// @param rebalanceProgressStats current value of the rebalance progress stats, used to calculate the next
+  /// @return the calculated step or progress stats
   @VisibleForTesting
   static TableRebalanceProgressStats.RebalanceProgressStats calculateUpdatedProgressStats(
       Map<String, Map<String, String>> targetAssignment, Map<String, Map<String, String>> currentAssignment,
@@ -527,6 +544,7 @@ public class ZkBasedTableRebalanceObserver implements TableRebalanceObserver {
     switch (trigger) {
       case START_TRIGGER:
       case NEXT_ASSIGNMENT_CALCULATION_TRIGGER:
+        existingProgressStats = rebalanceProgressStats.getRebalanceProgressStatsCurrentStep();
         // These are initialization steps for global / step progress stats
         progressStats._totalSegmentsToBeAdded = totalSegmentsToBeAdded;
         progressStats._totalSegmentsToBeDeleted = totalSegmentsToBeDeleted;
@@ -536,6 +554,8 @@ public class ZkBasedTableRebalanceObserver implements TableRebalanceObserver {
         progressStats._totalCarryOverSegmentsToBeDeleted = 0;
         progressStats._totalRemainingSegmentsToConverge = segmentsUnchangedYetNotConverged;
         progressStats._totalUniqueNewUntrackedSegmentsDuringRebalance = totalNewSegmentsNotMonitored;
+        progressStats._isForceCommittingConsumingSegments = false;
+        progressStats._totalSegmentsForceCommitted = existingProgressStats._totalSegmentsForceCommitted;
         progressStats._percentageRemainingSegmentsToBeAdded = totalSegmentsToBeAdded == 0 ? 0.0 : 100.0;
         progressStats._percentageRemainingSegmentsToBeDeleted = totalSegmentsToBeDeleted == 0 ? 0.0 : 100.0;
         progressStats._estimatedTimeToCompleteAddsInSeconds = totalSegmentsToBeAdded == 0 ? 0.0 : -1.0;
@@ -562,6 +582,8 @@ public class ZkBasedTableRebalanceObserver implements TableRebalanceObserver {
         // (the segmentsToMonitor is passed in as null), copy over the existing stats
         progressStats._totalUniqueNewUntrackedSegmentsDuringRebalance =
             existingProgressStats._totalUniqueNewUntrackedSegmentsDuringRebalance;
+        progressStats._isForceCommittingConsumingSegments = false;
+        progressStats._totalSegmentsForceCommitted = existingProgressStats._totalSegmentsForceCommitted;
         progressStats._percentageRemainingSegmentsToBeAdded = TableRebalanceProgressStats.calculatePercentageChange(
             progressStats._totalSegmentsToBeAdded, totalSegmentsToBeAdded);
         progressStats._percentageRemainingSegmentsToBeDeleted = TableRebalanceProgressStats.calculatePercentageChange(
@@ -615,6 +637,8 @@ public class ZkBasedTableRebalanceObserver implements TableRebalanceObserver {
         progressStats._totalRemainingSegmentsToConverge = segmentsUnchangedYetNotConverged;
         progressStats._totalUniqueNewUntrackedSegmentsDuringRebalance =
             existingProgressStats._totalUniqueNewUntrackedSegmentsDuringRebalance + totalNewSegmentsNotMonitored;
+        progressStats._isForceCommittingConsumingSegments = false;
+        progressStats._totalSegmentsForceCommitted = existingProgressStats._totalSegmentsForceCommitted;
         // This percentage can be > 100% for EV-IS convergence since there could be some segments carried over from the
         // last step to this one that are yet to converge. This can especially occur if bestEfforts=true
         progressStats._percentageRemainingSegmentsToBeAdded = TableRebalanceProgressStats.calculatePercentageChange(

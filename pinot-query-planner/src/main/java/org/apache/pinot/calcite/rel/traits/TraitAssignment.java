@@ -20,9 +20,7 @@ package org.apache.pinot.calcite.rel.traits;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
-import com.google.common.collect.ImmutableList;
 import java.util.ArrayList;
-import java.util.Collections;
 import java.util.List;
 import java.util.function.Supplier;
 import org.apache.calcite.plan.RelTraitSet;
@@ -31,24 +29,26 @@ import org.apache.calcite.rel.RelCollations;
 import org.apache.calcite.rel.RelDistribution;
 import org.apache.calcite.rel.RelDistributions;
 import org.apache.calcite.rel.RelNode;
+import org.apache.calcite.rel.core.Join;
 import org.apache.calcite.rel.core.JoinInfo;
+import org.apache.calcite.rel.core.JoinRelType;
+import org.apache.calcite.rel.core.SetOp;
+import org.apache.calcite.rel.core.Union;
 import org.apache.calcite.rel.core.Window;
+import org.apache.calcite.util.ImmutableIntList;
 import org.apache.pinot.calcite.rel.hint.PinotHintOptions;
 import org.apache.pinot.query.context.PhysicalPlannerContext;
 import org.apache.pinot.query.planner.physical.v2.PRelNode;
 import org.apache.pinot.query.planner.physical.v2.nodes.PhysicalAggregate;
+import org.apache.pinot.query.planner.physical.v2.nodes.PhysicalAsOfJoin;
 import org.apache.pinot.query.planner.physical.v2.nodes.PhysicalJoin;
-import org.apache.pinot.query.planner.physical.v2.nodes.PhysicalProject;
 import org.apache.pinot.query.planner.physical.v2.nodes.PhysicalSort;
-import org.apache.pinot.query.planner.physical.v2.nodes.PhysicalTableScan;
 import org.apache.pinot.query.planner.physical.v2.nodes.PhysicalWindow;
 
 
-/**
- * Assign trait constraints to the plan. The Physical Planner should ensure that these constraints are met by
- * inserting Exchange wherever required. This operates with Physical RelNodes because Calcite emits Logical RelNodes,
- * many of which drop traits on copy.
- */
+/// Assign trait constraints to the plan. The Physical Planner should ensure that these constraints are met by
+/// inserting Exchange wherever required. This operates with Physical RelNodes because Calcite emits Logical RelNodes,
+/// many of which drop traits on copy.
 public class TraitAssignment {
   private final Supplier<Integer> _planIdGenerator;
 
@@ -75,40 +75,60 @@ public class TraitAssignment {
       return (PRelNode) assignSort((PhysicalSort) relNode);
     } else if (relNode instanceof PhysicalJoin) {
       return (PRelNode) assignJoin((PhysicalJoin) relNode);
+    } else if (relNode instanceof PhysicalAsOfJoin) {
+      return (PRelNode) assignJoin((PhysicalAsOfJoin) relNode);
     } else if (relNode instanceof PhysicalAggregate) {
       return (PRelNode) assignAggregate((PhysicalAggregate) relNode);
     } else if (relNode instanceof PhysicalWindow) {
       return (PRelNode) assignWindow((PhysicalWindow) relNode);
+    } else if (relNode instanceof SetOp) {
+      return (PRelNode) assignSetOp((SetOp) relNode);
     }
     return (PRelNode) relNode;
   }
 
-  /**
-   * Sort is always computed by coalescing to a single stream. Hence, we add a SINGLETON trait to the sort input.
-   */
+  RelNode assignSetOp(SetOp setOp) {
+    if (setOp instanceof Union) {
+      Union union = (Union) setOp;
+      if (union.all) {
+        // UNION ALL means we can return duplicates, so no trait required.
+        return setOp;
+      }
+    }
+    RelDistribution pushedDownDistTrait = RelDistributions.hash(ImmutableIntList.range(0,
+        setOp.getRowType().getFieldCount()));
+    List<RelNode> newInputs = new ArrayList<>();
+    for (RelNode input : setOp.getInputs()) {
+      RelTraitSet newTraitSet = input.getTraitSet().plus(pushedDownDistTrait);
+      RelNode newInput = input.copy(newTraitSet, input.getInputs());
+      newInputs.add(newInput);
+    }
+    return setOp.copy(setOp.getTraitSet(), newInputs);
+  }
+
+  /// Sort is always computed by coalescing to a single stream. Hence, we add a SINGLETON trait to the sort input.
   @VisibleForTesting
   RelNode assignSort(PhysicalSort sort) {
     RelNode input = sort.getInput();
     RelTraitSet newTraitSet = input.getTraitSet().plus(RelDistributions.SINGLETON);
     input = input.copy(newTraitSet, input.getInputs());
-    return sort.copy(sort.getTraitSet(), ImmutableList.of(input));
+    return sort.copy(sort.getTraitSet(), List.of(input));
   }
 
-  /**
-   * Handles lookup and dynamic filter for semi-join case separately.
-   * <p>
-   *   TODO(mse-physical): Support colocated join hint. See
-   *   <a href="https://github.com/apache/pinot/issues/15455">F2</a>).
-   *   <br />
-   *   TODO(mse-physical): Instead of random exchange on the left, we should simply skip exchange.
-   *     See <a href="https://github.com/apache/pinot/issues/15455">F3</a>.
-   * </p>
-   */
+  /// Handles lookup and dynamic filter for semi-join case separately.
+  ///
+  ///   TODO(mse-physical): Support colocated join hint. See
+  ///   [F2](https://github.com/apache/pinot/issues/15455)).
+  ///
+  ///   TODO(mse-physical): Instead of random exchange on the left, we should simply skip exchange.
+  ///     See [F3](https://github.com/apache/pinot/issues/15455).
   @VisibleForTesting
-  RelNode assignJoin(PhysicalJoin join) {
-    // Case-1: Handle lookup joins.
+  RelNode assignJoin(Join join) {
+    // Case-1: Lookup joins — no distribution traits needed. LookupJoinRule (post-pass) handles
+    // fragment isolation by converting the right exchange to LOOKUP_LOCAL_EXCHANGE, ensuring the
+    // left has an exchange, and wrapping the join with IDENTITY_EXCHANGE above.
     if (PinotHintOptions.JoinHintOptions.useLookupJoinStrategy(join)) {
-      return assignLookupJoin(join);
+      return join;
     }
     // Case-2: Handle dynamic filter for semi joins.
     JoinInfo joinInfo = join.analyzeCondition();
@@ -121,13 +141,25 @@ public class TraitAssignment {
         "Always expect left and right keys to be same size. Found: %s and %s",
         joinInfo.leftKeys, joinInfo.rightKeys);
     // Case-3: Default case.
-    RelDistribution rightDistribution = joinInfo.isEqui() && !joinInfo.rightKeys.isEmpty()
-        ? RelDistributions.hash(joinInfo.rightKeys) : RelDistributions.BROADCAST_DISTRIBUTED;
+    JoinRelType joinType = join.getJoinType();
     RelDistribution leftDistribution;
-    if (joinInfo.leftKeys.isEmpty() || rightDistribution == RelDistributions.BROADCAST_DISTRIBUTED) {
-      leftDistribution = RelDistributions.RANDOM_DISTRIBUTED;
-    } else {
+    RelDistribution rightDistribution;
+    if (!joinInfo.leftKeys.isEmpty()) {
       leftDistribution = RelDistributions.hash(joinInfo.leftKeys);
+      rightDistribution = RelDistributions.hash(joinInfo.rightKeys);
+    } else if (joinType == JoinRelType.FULL) {
+      // FULL OUTER JOIN with no equi keys: use SINGLETON to collect all data on one worker. Both sides need
+      // global visibility to correctly determine unmatched rows.
+      leftDistribution = RelDistributions.SINGLETON;
+      rightDistribution = RelDistributions.SINGLETON;
+    } else if (joinType == JoinRelType.RIGHT) {
+      // RIGHT JOIN with no equi keys: broadcast left so each worker has the full left table and can correctly
+      // determine which of its local right rows are unmatched.
+      leftDistribution = RelDistributions.BROADCAST_DISTRIBUTED;
+      rightDistribution = RelDistributions.RANDOM_DISTRIBUTED;
+    } else {
+      leftDistribution = RelDistributions.RANDOM_DISTRIBUTED;
+      rightDistribution = RelDistributions.BROADCAST_DISTRIBUTED;
     }
     // left-input
     RelNode leftInput = join.getInput(0);
@@ -137,13 +169,11 @@ public class TraitAssignment {
     RelNode rightInput = join.getInput(1);
     RelTraitSet rightTraitSet = rightInput.getTraitSet().plus(rightDistribution);
     rightInput = rightInput.copy(rightTraitSet, rightInput.getInputs());
-    return join.copy(join.getTraitSet(), ImmutableList.of(leftInput, rightInput));
+    return join.copy(join.getTraitSet(), List.of(leftInput, rightInput));
   }
 
-  /**
-   * When group-by keys are empty, we can use SINGLETON distribution. Otherwise, we use hash distribution on the
-   * group-by keys.
-   */
+  /// When group-by keys are empty, we can use SINGLETON distribution. Otherwise, we use hash distribution on the
+  /// group-by keys.
   @VisibleForTesting
   RelNode assignAggregate(PhysicalAggregate aggregate) {
     RelNode input = aggregate.getInput(0);
@@ -154,12 +184,10 @@ public class TraitAssignment {
       RelTraitSet newTraitSet = input.getTraitSet().plus(RelDistributions.hash(aggregate.getGroupSet().asList()));
       input = input.copy(newTraitSet, input.getInputs());
     }
-    return aggregate.copy(aggregate.getTraitSet(), ImmutableList.of(input));
+    return aggregate.copy(aggregate.getTraitSet(), List.of(input));
   }
 
-  /**
-   * Assigns traits to the input of window, accounting for partition-by and order-by clauses.
-   */
+  /// Assigns traits to the input of window, accounting for partition-by and order-by clauses.
   @VisibleForTesting
   RelNode assignWindow(PhysicalWindow window) {
     Preconditions.checkState(window.groups.size() <= 1,
@@ -181,7 +209,8 @@ public class TraitAssignment {
                 windowGroupCollation, null /* offset */, null /* fetch */, sort, _planIdGenerator.get(),
                 null /* pinot data distribution */, false /* leaf stage */);
           } else {
-            input = input.copy(input.getTraitSet().plus(RelDistributions.SINGLETON), input.getInputs());
+            input = input.copy(input.getTraitSet().plus(RelDistributions.SINGLETON).plus(windowGroupCollation),
+                input.getInputs());
           }
         } else {
           RelTraitSet newTraitSet = input.getTraitSet().plus(RelDistributions.SINGLETON)
@@ -213,31 +242,9 @@ public class TraitAssignment {
         input = input.copy(input.getTraitSet().plus(newHashDistTrait), input.getInputs());
       }
     }
-    return window.copy(window.getTraitSet(), ImmutableList.of(input));
+    return window.copy(window.getTraitSet(), List.of(input));
   }
 
-  private RelNode assignLookupJoin(PhysicalJoin join) {
-    /*
-     * Lookup join expects right input to have project and table-scan nodes exactly. Moreover, lookup join is used
-     * with Dimension tables only. Given this, we expect the entire right input to be available in all workers
-     * selected for the left input. For now, we will assign broadcast trait to the entire right input. Worker
-     * assignment will have to handle this explicitly regardless.
-     */
-    RelNode leftInput = join.getInputs().get(0);
-    RelNode rightInput = join.getInputs().get(1);
-    Preconditions.checkState(rightInput instanceof PhysicalProject, "Expected project as right input of table scan");
-    Preconditions.checkState(rightInput.getInput(0) instanceof PhysicalTableScan,
-        "Expected table scan under project for right input of lookup join");
-    PhysicalProject oldProject = (PhysicalProject) rightInput;
-    PhysicalTableScan oldTableScan = (PhysicalTableScan) oldProject.getInput(0);
-    PhysicalTableScan newTableScan =
-        (PhysicalTableScan) oldTableScan.copy(oldTableScan.getTraitSet().plus(
-            RelDistributions.BROADCAST_DISTRIBUTED), Collections.emptyList());
-    PhysicalProject newProject =
-        (PhysicalProject) oldProject.copy(oldProject.getTraitSet().plus(RelDistributions.BROADCAST_DISTRIBUTED),
-            ImmutableList.of(newTableScan));
-    return join.copy(join.getTraitSet(), ImmutableList.of(leftInput, newProject));
-  }
 
   @SuppressWarnings("unused")
   private RelNode assignDynamicFilterSemiJoin(PhysicalJoin join) {
@@ -257,6 +264,6 @@ public class TraitAssignment {
     RelTraitSet rightTraitSet = rightInput.getTraitSet().plus(distribution)
         .plus(PinotExecStrategyTrait.PIPELINE_BREAKER);
     rightInput = rightInput.copy(rightTraitSet, rightInput.getInputs());
-    return join.copy(join.getTraitSet(), ImmutableList.of(leftInput, rightInput));
+    return join.copy(join.getTraitSet(), List.of(leftInput, rightInput));
   }
 }

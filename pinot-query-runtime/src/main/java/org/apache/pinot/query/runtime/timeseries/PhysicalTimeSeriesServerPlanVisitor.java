@@ -20,17 +20,20 @@ package org.apache.pinot.query.runtime.timeseries;
 
 import com.google.common.annotations.VisibleForTesting;
 import java.util.ArrayList;
-import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.ExecutorService;
 import java.util.stream.Collectors;
+import org.apache.pinot.common.function.TransformFunctionType;
 import org.apache.pinot.common.metrics.ServerMetrics;
+import org.apache.pinot.common.request.Expression;
 import org.apache.pinot.common.request.context.ExpressionContext;
 import org.apache.pinot.common.request.context.FilterContext;
+import org.apache.pinot.common.request.context.FunctionContext;
 import org.apache.pinot.common.request.context.RequestContextUtils;
+import org.apache.pinot.common.utils.request.RequestUtils;
 import org.apache.pinot.core.query.aggregation.function.TimeSeriesAggregationFunction;
 import org.apache.pinot.core.query.executor.QueryExecutor;
 import org.apache.pinot.core.query.request.ServerQueryRequest;
@@ -83,35 +86,38 @@ public class PhysicalTimeSeriesServerPlanVisitor {
 
   private TimeSeriesPhysicalTableScan convertLeafToPhysicalTableScan(LeafTimeSeriesPlanNode leafNode,
       TimeSeriesExecutionContext context) {
-    List<String> segments = context.getPlanIdToSegmentsMap().getOrDefault(leafNode.getId(), Collections.emptyList());
-    ServerQueryRequest serverQueryRequest = compileLeafServerQueryRequest(leafNode, segments, context);
+    ServerQueryRequest serverQueryRequest = compileLeafServerQueryRequest(leafNode, context);
     return new TimeSeriesPhysicalTableScan(context, leafNode.getId(), serverQueryRequest, _queryExecutor,
         _executorService);
   }
 
-  public ServerQueryRequest compileLeafServerQueryRequest(LeafTimeSeriesPlanNode leafNode, List<String> segments,
+  /// The leaf's request with the required and optional segments the broker assigned this server.
+  @VisibleForTesting
+  ServerQueryRequest compileLeafServerQueryRequest(LeafTimeSeriesPlanNode leafNode,
       TimeSeriesExecutionContext context) {
-    return new ServerQueryRequest(compileQueryContext(leafNode, context),
-        segments, getServerQueryRequestMetadataMap(context), _serverMetrics);
+    List<String> segments = context.getPlanIdToSegmentsMap().getOrDefault(leafNode.getId(), List.of());
+    List<String> optionalSegments = context.getPlanIdToOptionalSegmentsMap().get(leafNode.getId());
+    return new ServerQueryRequest(compileQueryContext(leafNode, context), segments, optionalSegments,
+        getServerQueryRequestMetadataMap(context), _serverMetrics);
   }
 
-  /**
-   * Create a transform expression, and link it with an aggregation function.
-   */
+  /// Create a transform expression, and link it with an aggregation function.
   @VisibleForTesting
   QueryContext compileQueryContext(LeafTimeSeriesPlanNode leafNode, TimeSeriesExecutionContext context) {
-    FilterContext filterContext =
-        RequestContextUtils.getFilter(CalciteSqlParser.compileToExpression(
-            leafNode.getEffectiveFilter(context.getInitialTimeBuckets())));
+    TimeBuckets timeBuckets = context.getInitialTimeBuckets();
+    Expression filter = CalciteSqlParser.compileToExpression(leafNode.getEffectiveFilter(timeBuckets));
+    rejectScriptFunctions(RequestContextUtils.getExpression(filter));
+    FilterContext filterContext = RequestContextUtils.getFilter(filter);
     List<ExpressionContext> groupByExpressions = leafNode.getGroupByExpressions().stream()
         .map(RequestContextUtils::getExpression).collect(Collectors.toList());
-    TimeBuckets timeBuckets = context.getInitialTimeBuckets();
+    groupByExpressions.forEach(PhysicalTimeSeriesServerPlanVisitor::rejectScriptFunctions);
     ExpressionContext rawTimeValuesInLong = RequestContextUtils.getExpression(leafNode.getTimeColumn());
     ExpressionContext aggregation = TimeSeriesAggregationFunction.create(context.getLanguage(),
         leafNode.getValueExpression(), rawTimeValuesInLong, leafNode.getTimeUnit(),
         leafNode.getOffsetSeconds() == null ? 0 : leafNode.getOffsetSeconds(), timeBuckets, leafNode.getAggInfo());
+    rejectScriptFunctions(aggregation);
     Map<String, String> queryOptions = new HashMap<>(Optional.ofNullable(leafNode.getQueryOptions())
-            .orElseGet(Collections::emptyMap));
+            .orElseGet(Map::of));
     queryOptions.put(QueryOptionKey.TIMEOUT_MS, Long.toString(Math.max(0L, context.getRemainingTimeMs())));
     return new QueryContext.Builder()
         .setTableName(leafNode.getTableName())
@@ -119,9 +125,22 @@ public class PhysicalTimeSeriesServerPlanVisitor {
         .setGroupByExpressions(groupByExpressions)
         .setSelectExpressions(List.of(aggregation))
         .setQueryOptions(queryOptions)
-        .setAliasList(Collections.emptyList())
+        .setAliasList(List.of())
         .setLimit(leafNode.getLimit())
         .build();
+  }
+
+  // Worker plans do not pass through the broker's SQL query script checks.
+  private static void rejectScriptFunctions(ExpressionContext expression) {
+    FunctionContext function = expression.getFunction();
+    if (function == null) {
+      return;
+    }
+    String canonicalName = RequestUtils.canonicalizeFunctionName(function.getFunctionName());
+    if (TransformFunctionType.GROOVY.getName().equals(canonicalName)) {
+      throw new IllegalArgumentException("Groovy functions are not supported in time-series worker plans");
+    }
+    function.getArguments().forEach(PhysicalTimeSeriesServerPlanVisitor::rejectScriptFunctions);
   }
 
   Map<String, String> getServerQueryRequestMetadataMap(TimeSeriesExecutionContext context) {

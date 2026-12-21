@@ -37,12 +37,11 @@ import org.apache.pinot.query.planner.physical.v2.opt.PRelOptRuleCall;
 import org.apache.pinot.query.type.TypeFactory;
 
 
-/**
- * <h1>Overview</h1>
- * When a Sort node is on top of an Exchange, it may make sense to add a copy of the Sort under the Exchange too for
- * performance reasons. E.g. if the Sort has a fetch of 50 rows, then it makes sense to trim the amount of rows
- * sent across the Exchange too.
- */
+/// # Overview
+///
+/// When a Sort node is on top of an Exchange, it may make sense to add a copy of the Sort under the Exchange too for
+/// performance reasons. E.g. if the Sort has a fetch of 50 rows, then it makes sense to trim the amount of rows
+/// sent across the Exchange too.
 public class SortPushdownRule extends PRelOptRule {
   private static final TypeFactory TYPE_FACTORY = new TypeFactory();
   private static final RexBuilder REX_BUILDER = new RexBuilder(TYPE_FACTORY);
@@ -78,7 +77,8 @@ public class SortPushdownRule extends PRelOptRule {
     PhysicalSort n2 = new PhysicalSort(sort.getCluster(), RelTraitSet.createEmpty(), List.of(), sort.collation,
         null /* offset */, newSortFetch, o2, nodeId(), o2.getPinotDataDistributionOrThrow(), o2.isLeafStage());
     PhysicalExchange n1 = new PhysicalExchange(nodeId(), n2, o1.getPinotDataDistributionOrThrow(),
-        o1.getDistributionKeys(), o1.getExchangeStrategy(), o1.getRelCollation(), o1.getExecStrategy());
+        o1.getDistributionKeys(), o1.getExchangeStrategy(), o1.getRelCollation(), o1.getExecStrategy(),
+        o1.getHashFunction());
     return new PhysicalSort(sort.getCluster(), sort.getTraitSet(), sort.getHints(), sort.getCollation(),
         sort.offset, sort.fetch, n1, sort.getNodeId(), sort.getPinotDataDistributionOrThrow(), false);
   }

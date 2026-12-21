@@ -1,0 +1,215 @@
+/**
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *   http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+package org.apache.pinot.broker.api.resources;
+
+import java.util.List;
+import java.util.Set;
+import javax.ws.rs.WebApplicationException;
+import javax.ws.rs.container.AsyncResponse;
+import javax.ws.rs.core.HttpHeaders;
+import javax.ws.rs.core.Response;
+import org.apache.pinot.broker.api.AccessControl;
+import org.apache.pinot.broker.broker.AccessControlFactory;
+import org.apache.pinot.common.cursors.AbstractResponseStore;
+import org.apache.pinot.common.response.broker.CursorResponseNative;
+import org.apache.pinot.core.auth.Actions;
+import org.apache.pinot.core.auth.TargetType;
+import org.apache.pinot.spi.auth.TableAuthorizationResult;
+import org.apache.pinot.spi.env.PinotConfiguration;
+import org.apache.pinot.spi.utils.JsonUtils;
+import org.glassfish.grizzly.http.server.Request;
+import org.mockito.InjectMocks;
+import org.mockito.Mock;
+import org.mockito.MockitoAnnotations;
+import org.mockito.Spy;
+import org.testng.annotations.AfterMethod;
+import org.testng.annotations.BeforeMethod;
+import org.testng.annotations.Test;
+
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.ArgumentMatchers.longThat;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
+import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertFalse;
+import static org.testng.Assert.assertSame;
+import static org.testng.Assert.expectThrows;
+import static org.testng.Assert.fail;
+
+
+public class ResponseStoreResourceTest {
+
+  private AutoCloseable _mocks;
+
+  @Mock
+  private AbstractResponseStore _responseStore;
+
+  @Mock
+  private HttpHeaders _httpHeaders;
+
+  @Mock
+  private Request _request;
+
+  @Mock
+  private AccessControlFactory _accessControlFactory;
+
+  @Mock
+  private AccessControl _accessControl;
+
+  @Mock
+  private AsyncResponse _asyncResponse;
+
+  @Spy
+  private PinotConfiguration _brokerConf = new PinotConfiguration();
+
+  @InjectMocks
+  private ResponseStoreResource _resource;
+
+  @BeforeMethod
+  public void setUp() {
+    _mocks = MockitoAnnotations.openMocks(this);
+  }
+
+  @AfterMethod(alwaysRun = true)
+  public void tearDown()
+      throws Exception {
+    _mocks.close();
+  }
+
+  @Test
+  public void testDeleteExpiredResponsesSuccess()
+      throws Exception {
+    long cutoff = 1000000L;
+    when(_responseStore.deleteExpiredResponses(cutoff)).thenReturn(3);
+
+    String result = _resource.deleteExpiredResponses(cutoff, _httpHeaders);
+
+    assertEquals(result, "Deleted 3 expired response(s).");
+  }
+
+  @Test
+  public void testDeleteExpiredResponsesReturnsZeroCount()
+      throws Exception {
+    long cutoff = 1000000L;
+    when(_responseStore.deleteExpiredResponses(cutoff)).thenReturn(0);
+
+    String result = _resource.deleteExpiredResponses(cutoff, _httpHeaders);
+
+    assertEquals(result, "Deleted 0 expired response(s).");
+  }
+
+  @Test
+  public void testDeleteExpiredResponsesReturns500OnException()
+      throws Exception {
+    long cutoff = 1000000L;
+    when(_responseStore.deleteExpiredResponses(cutoff)).thenThrow(new RuntimeException("FS failure"));
+
+    try {
+      _resource.deleteExpiredResponses(cutoff, _httpHeaders);
+      fail("Expected WebApplicationException on store failure");
+    } catch (WebApplicationException e) {
+      assertEquals(e.getResponse().getStatus(), 500);
+    }
+  }
+
+  @Test
+  public void testDeleteExpiredResponsesDefaultsToCurrentTimeWhenParamMissing()
+      throws Exception {
+    when(_responseStore.deleteExpiredResponses(anyLong())).thenReturn(0);
+    String result = _resource.deleteExpiredResponses(null, _httpHeaders);
+    assertEquals(result, "Deleted 0 expired response(s).");
+    // Verify deleteExpiredResponses was called with a timestamp close to now
+    verify(_responseStore).deleteExpiredResponses(longThat(ts -> Math.abs(ts - System.currentTimeMillis()) < 5000));
+  }
+
+  @Test
+  public void testCursorRequiresStoredLookupPermissions()
+      throws Exception {
+    CursorResponseNative response = new CursorResponseNative();
+    response.setTablesQueried(Set.of("analytics.events"));
+    Set<String> lookupTables = Set.of("analytics.categories_OFFLINE");
+    response.setAuthorizedLookupTables(lookupTables);
+    when(_responseStore.exists("cursor")).thenReturn(true);
+    when(_responseStore.readResponse("cursor")).thenReturn(response);
+    when(_request.getHeaderNames()).thenReturn(List.of());
+    when(_request.getRequestURL()).thenReturn(new StringBuilder("http://localhost/responseStore/cursor"));
+    when(_accessControlFactory.create()).thenReturn(_accessControl);
+    when(_accessControl.authorize(any(), eq(Set.of("analytics.events"))))
+        .thenReturn(TableAuthorizationResult.success());
+    when(_accessControl.authorizeLookupTables(any(), eq(lookupTables)))
+        .thenReturn(new TableAuthorizationResult(lookupTables));
+
+    WebApplicationException denied = expectThrows(WebApplicationException.class,
+        () -> _resource.getSqlQueryMetadata("cursor", _request, _httpHeaders));
+    assertEquals(denied.getResponse().getStatus(), Response.Status.FORBIDDEN.getStatusCode());
+    _resource.getSqlQueryResult("cursor", 0, 10, _request, _httpHeaders, _asyncResponse);
+    verify(_asyncResponse).resume(any(WebApplicationException.class));
+    verify(_responseStore, never()).handleCursorRequest("cursor", 0, 10);
+
+    when(_accessControl.authorizeLookupTables(any(), eq(lookupTables))).thenReturn(TableAuthorizationResult.success());
+    when(_accessControl.hasAccess(_httpHeaders, TargetType.TABLE, "analytics.categories_OFFLINE", Actions.Table.QUERY))
+        .thenReturn(true);
+    assertSame(_resource.getSqlQueryMetadata("cursor", _request, _httpHeaders), response);
+    assertFalse(JsonUtils.objectToJsonNode(response).has("authorizedLookupTables"));
+  }
+
+  @Test
+  public void testCursorRequiresStoredSubqueryPermissions()
+      throws Exception {
+    CursorResponseNative response = new CursorResponseNative();
+    Set<String> tables = Set.of("events", "categories");
+    response.setTablesQueried(tables);
+    response.setAuthorizedLookupTables(Set.of());
+    when(_responseStore.exists("cursor")).thenReturn(true);
+    when(_responseStore.readResponse("cursor")).thenReturn(response);
+    when(_request.getHeaderNames()).thenReturn(List.of());
+    when(_request.getRequestURL()).thenReturn(new StringBuilder("http://localhost/responseStore/cursor"));
+    when(_accessControlFactory.create()).thenReturn(_accessControl);
+    when(_accessControl.authorize(any(), eq(tables)))
+        .thenReturn(new TableAuthorizationResult(Set.of("categories")));
+
+    WebApplicationException denied = expectThrows(WebApplicationException.class,
+        () -> _resource.getSqlQueryMetadata("cursor", _request, _httpHeaders));
+    assertEquals(denied.getResponse().getStatus(), Response.Status.FORBIDDEN.getStatusCode());
+    _resource.getSqlQueryResult("cursor", 0, 10, _request, _httpHeaders, _asyncResponse);
+    verify(_asyncResponse).resume(any(WebApplicationException.class));
+    verify(_responseStore, never()).handleCursorRequest("cursor", 0, 10);
+  }
+
+  @Test
+  public void testRejectsCursorWithoutVerifiedLookupScope()
+      throws Exception {
+    CursorResponseNative response = new CursorResponseNative();
+    Set<String> tables = Set.of("analytics.events");
+    response.setTablesQueried(tables);
+    when(_responseStore.exists("cursor")).thenReturn(true);
+    when(_responseStore.readResponse("cursor")).thenReturn(response);
+    when(_request.getHeaderNames()).thenReturn(List.of());
+    when(_request.getRequestURL()).thenReturn(new StringBuilder("http://localhost/responseStore/cursor"));
+    when(_accessControlFactory.create()).thenReturn(_accessControl);
+    when(_accessControl.authorize(any(), eq(tables))).thenReturn(TableAuthorizationResult.success());
+
+    WebApplicationException denied = expectThrows(WebApplicationException.class,
+        () -> _resource.getSqlQueryMetadata("cursor", _request, _httpHeaders));
+    assertEquals(denied.getResponse().getStatus(), Response.Status.FORBIDDEN.getStatusCode());
+  }
+}

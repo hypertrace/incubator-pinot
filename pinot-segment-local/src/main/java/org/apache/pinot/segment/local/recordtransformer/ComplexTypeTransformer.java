@@ -23,215 +23,304 @@ import com.google.common.annotations.VisibleForTesting;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.Comparator;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
 import javax.annotation.Nullable;
 import org.apache.pinot.common.function.scalar.JsonFunctions;
+import org.apache.pinot.common.utils.ThrottledLogger;
 import org.apache.pinot.spi.config.table.TableConfig;
 import org.apache.pinot.spi.config.table.ingestion.ComplexTypeConfig;
+import org.apache.pinot.spi.config.table.ingestion.ComplexTypeConfig.CollectionNotUnnestedToJson;
+import org.apache.pinot.spi.config.table.ingestion.IngestionConfig;
 import org.apache.pinot.spi.data.readers.GenericRow;
 import org.apache.pinot.spi.recordtransformer.RecordTransformer;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 
-/**
- * A transformer to handle the complex types such as Map and Collection, with flattening and unnesting.
- * <p>
- * The map flattening rule will recursively flatten all the map types, except for those under the collection that is
- * not marked as to unnest.
- *
- * For example:
- * <pre>
- * {
- *    "t1":{
- *       "array":[
- *          {
- *             "t2":{
- *                "a":"v1"
- *             }
- *          }
- *       ]
- *    }
- * }
- * </pre>
- *
- * flattens to
- * <pre>
- * {
- *    "t1.array":[
- *       {
- *          "t2.a":"v1"
- *       }
- *    ]
- * }
- * </pre>
- *
- * </p>
- * The unnesting rule will flatten all the collections provided, which are the paths navigating to the collections. For
- * the same example above. If the the collectionToUnnest is provided as "t1.array", then the rule will unnest the
- * previous output to:
- *
- * <pre>
- * [
- *    {
- *       "t1.arrayt2.a": "v1",
- *    }
- * ]
- * </pre>
- *
- *  Note the unnest rule will output a collection of generic rows under the field
- *  {@link GenericRow#MULTIPLE_RECORDS_KEY}.
- *  TODO: support multi-dimensional array handling
- *
- */
+/// A transformer to handle the complex types such as Map and Collection, with flattening and unnesting.
+///
+/// The map flattening rule will recursively flatten all the map types, except for those under the collection that is
+/// not marked as to unnest.
+///
+/// For example:
+///
+/// ```
+/// {
+///    "t1":{
+///       "array":[
+///          {
+///             "t2":{
+///                "a":"v1"
+///             }
+///          }
+///       ]
+///    }
+/// }
+/// ```
+///
+/// flattens to
+///
+/// ```
+/// {
+///    "t1.array":[
+///       {
+///          "t2.a":"v1"
+///       }
+///    ]
+/// }
+/// ```
+///
+/// Two values flatten to the same name when a key contains the delimiter: with delimiter `_`, both `{"a": {"b_c": 1}}`
+/// and `{"a_b": {"c": 2}}` give `a_b_c`. At every level, the keys are flattened by descending name, so the value under
+/// the shorter key is kept whatever the iteration order of the map.
+///
+/// The unnesting rule will flatten all the collections provided, which are the paths navigating to the collections. For
+/// the same example above. If the collectionToUnnest is provided as "t1.array", then the rule will unnest the
+/// previous output to:
+///
+/// ```
+/// [
+///    {
+///       "t1.arrayt2.a": "v1",
+///    }
+/// ]
+/// ```
+///
+/// TODO: support multi-dimensional array handling
+@SuppressWarnings({"rawtypes", "unchecked"})
 public class ComplexTypeTransformer implements RecordTransformer {
   private static final Logger LOGGER = LoggerFactory.getLogger(ComplexTypeTransformer.class);
 
   public static final String DEFAULT_DELIMITER = ".";
-  public static final ComplexTypeConfig.CollectionNotUnnestedToJson DEFAULT_COLLECTION_TO_JSON_MODE =
-      ComplexTypeConfig.CollectionNotUnnestedToJson.NON_PRIMITIVE;
+  public static final CollectionNotUnnestedToJson DEFAULT_COLLECTION_TO_JSON_MODE =
+      CollectionNotUnnestedToJson.NON_PRIMITIVE;
   private final List<String> _fieldsToUnnest;
   private final String _delimiter;
-  private final ComplexTypeConfig.CollectionNotUnnestedToJson _collectionNotUnnestedToJson;
+  private final CollectionNotUnnestedToJson _collectionNotUnnestedToJson;
   private final Map<String, String> _prefixesToRename;
   private final boolean _continueOnError;
+  private final ThrottledLogger _throttledLogger;
+  private final List<String> _fieldsToUnnestAndKeepOriginalValue;
+  private Set<String> _inputColumns;
 
-  public ComplexTypeTransformer(TableConfig tableConfig) {
-    this(parseFieldsToUnnest(tableConfig), parseDelimiter(tableConfig), parseCollectionNotUnnestedToJson(tableConfig),
-        parsePrefixesToRename(tableConfig), tableConfig);
-  }
+  private ComplexTypeTransformer(TableConfig tableConfig) {
+    IngestionConfig ingestionConfig = tableConfig.getIngestionConfig();
+    assert ingestionConfig != null;
+    ComplexTypeConfig complexTypeConfig = ingestionConfig.getComplexTypeConfig();
+    assert complexTypeConfig != null;
 
-  @VisibleForTesting
-  ComplexTypeTransformer(List<String> fieldsToUnnest, String delimiter) {
-    this(fieldsToUnnest, delimiter, DEFAULT_COLLECTION_TO_JSON_MODE, Collections.emptyMap(), null);
-  }
-
-  @VisibleForTesting
-  ComplexTypeTransformer(List<String> fieldsToUnnest, String delimiter,
-      ComplexTypeConfig.CollectionNotUnnestedToJson collectionNotUnnestedToJson, Map<String, String> prefixesToRename,
-      TableConfig tableConfig) {
-    _fieldsToUnnest = new ArrayList<>(fieldsToUnnest);
-    _delimiter = delimiter;
-    _collectionNotUnnestedToJson = collectionNotUnnestedToJson;
-    // the unnest fields are sorted to achieve the topological sort of the collections, so that the parent collection
-    // (e.g. foo) is unnested before the child collection (e.g. foo.bar)
-    Collections.sort(_fieldsToUnnest);
-    _prefixesToRename = prefixesToRename;
-    _continueOnError =
-        tableConfig != null && tableConfig.getIngestionConfig() != null && tableConfig.getIngestionConfig()
-            .isContinueOnError();
-  }
-
-  private static List<String> parseFieldsToUnnest(TableConfig tableConfig) {
-    if (tableConfig.getIngestionConfig() != null && tableConfig.getIngestionConfig().getComplexTypeConfig() != null
-        && tableConfig.getIngestionConfig().getComplexTypeConfig().getFieldsToUnnest() != null) {
-      return tableConfig.getIngestionConfig().getComplexTypeConfig().getFieldsToUnnest();
+    List<String> fieldsToUnnestFromConfig = complexTypeConfig.getFieldsToUnnest();
+    if (fieldsToUnnestFromConfig != null) {
+      _fieldsToUnnest = new ArrayList<>(fieldsToUnnestFromConfig);
+      // NOTE: Sort the unnest fields to achieve topological sort of the collections, so that the parent collection
+      // (e.g. foo) is unnested before the child collection (e.g. foo.bar).
+      Collections.sort(_fieldsToUnnest);
     } else {
-      return new ArrayList<>();
+      _fieldsToUnnest = List.of();
     }
+    _fieldsToUnnestAndKeepOriginalValue = new ArrayList<>(_fieldsToUnnest);
+
+    _delimiter = Objects.requireNonNullElse(complexTypeConfig.getDelimiter(), DEFAULT_DELIMITER);
+    _collectionNotUnnestedToJson =
+        Objects.requireNonNullElse(complexTypeConfig.getCollectionNotUnnestedToJson(), DEFAULT_COLLECTION_TO_JSON_MODE);
+    _prefixesToRename = Objects.requireNonNullElse(complexTypeConfig.getPrefixesToRename(), Map.of());
+    _continueOnError = ingestionConfig.isContinueOnError();
+    _throttledLogger = new ThrottledLogger(LOGGER, ingestionConfig);
+    _inputColumns = getSourceFields(Set.of());
   }
 
-  private static String parseDelimiter(TableConfig tableConfig) {
-    if (tableConfig.getIngestionConfig() != null && tableConfig.getIngestionConfig().getComplexTypeConfig() != null
-        && tableConfig.getIngestionConfig().getComplexTypeConfig().getDelimiter() != null) {
-      return tableConfig.getIngestionConfig().getComplexTypeConfig().getDelimiter();
-    } else {
-      return DEFAULT_DELIMITER;
-    }
-  }
-
-  /**
-   * @return the complex type transformer defined table config, null if the table config does not have the config
-   */
+  /// Returns a [ComplexTypeTransformer] if it is defined in the table config, `null` otherwise.
   @Nullable
-  public static ComplexTypeTransformer getComplexTypeTransformer(TableConfig tableConfig) {
-    if (tableConfig.getIngestionConfig() != null && tableConfig.getIngestionConfig().getComplexTypeConfig() != null) {
+  public static ComplexTypeTransformer create(TableConfig tableConfig) {
+    IngestionConfig ingestionConfig = tableConfig.getIngestionConfig();
+    if (ingestionConfig != null && ingestionConfig.getComplexTypeConfig() != null) {
       return new ComplexTypeTransformer(tableConfig);
     }
     return null;
   }
 
-  private static ComplexTypeConfig.CollectionNotUnnestedToJson parseCollectionNotUnnestedToJson(
-      TableConfig tableConfig) {
-    if (tableConfig.getIngestionConfig() != null && tableConfig.getIngestionConfig().getComplexTypeConfig() != null
-        && tableConfig.getIngestionConfig().getComplexTypeConfig().getCollectionNotUnnestedToJson() != null) {
-      return tableConfig.getIngestionConfig().getComplexTypeConfig().getCollectionNotUnnestedToJson();
-    } else {
-      return DEFAULT_COLLECTION_TO_JSON_MODE;
-    }
+  private ComplexTypeTransformer(List<String> fieldsToUnnest, String delimiter,
+      CollectionNotUnnestedToJson collectionNotUnnestedToJson, Map<String, String> prefixesToRename,
+      boolean continueOnError) {
+    _fieldsToUnnest = fieldsToUnnest;
+    _fieldsToUnnestAndKeepOriginalValue = new ArrayList<>(_fieldsToUnnest);
+    _delimiter = delimiter;
+    _collectionNotUnnestedToJson = collectionNotUnnestedToJson;
+    _prefixesToRename = prefixesToRename;
+    _continueOnError = continueOnError;
+    _throttledLogger = new ThrottledLogger(LOGGER, 0.0);
+    _inputColumns = getSourceFields(Set.of());
   }
 
-  private static Map<String, String> parsePrefixesToRename(TableConfig tableConfig) {
-    if (tableConfig.getIngestionConfig() != null && tableConfig.getIngestionConfig().getComplexTypeConfig() != null
-        && tableConfig.getIngestionConfig().getComplexTypeConfig().getPrefixesToRename() != null) {
-      return tableConfig.getIngestionConfig().getComplexTypeConfig().getPrefixesToRename();
-    } else {
-      return Collections.emptyMap();
+  @VisibleForTesting
+  static class Builder {
+    private List<String> _fieldsToUnnest = List.of();
+    private String _delimiter = DEFAULT_DELIMITER;
+    private CollectionNotUnnestedToJson _collectionNotUnnestedToJson = DEFAULT_COLLECTION_TO_JSON_MODE;
+    private Map<String, String> _prefixesToRename = Map.of();
+    private boolean _continueOnError = false;
+
+    public Builder setFieldsToUnnest(List<String> fieldsToUnnest) {
+      _fieldsToUnnest = fieldsToUnnest;
+      return this;
+    }
+
+    public Builder setDelimiter(String delimiter) {
+      _delimiter = delimiter;
+      return this;
+    }
+
+    public Builder setCollectionNotUnnestedToJson(CollectionNotUnnestedToJson collectionNotUnnestedToJson) {
+      _collectionNotUnnestedToJson = collectionNotUnnestedToJson;
+      return this;
+    }
+
+    public Builder setPrefixesToRename(Map<String, String> prefixesToRename) {
+      _prefixesToRename = prefixesToRename;
+      return this;
+    }
+
+    public Builder setContinueOnError(boolean continueOnError) {
+      _continueOnError = continueOnError;
+      return this;
+    }
+
+    public ComplexTypeTransformer build() {
+      return new ComplexTypeTransformer(_fieldsToUnnest, _delimiter, _collectionNotUnnestedToJson, _prefixesToRename,
+          _continueOnError);
     }
   }
 
   @Override
-  public List<String> getInputColumns() {
-    return _fieldsToUnnest;
+  public void withInputColumnsForDownstreamTransformers(Set<String> columns) {
+    // The input columns passed in from the downstream transformers have their name in the context of names after
+    // prefix-renaming, while the fields to unnest are before prefix-renaming.
+    _fieldsToUnnestAndKeepOriginalValue.removeIf(field -> {
+      String renamedField = renamePrefix(field);
+      return !columns.contains(renamedField == null ? field : renamedField);
+    });
+    _inputColumns = getSourceFields(columns);
   }
 
   @Override
-  public GenericRow transform(GenericRow record) {
-    try {
-      GenericRow originalRow = _fieldsToUnnest.isEmpty() ? null : record.copy(_fieldsToUnnest);
-      flattenMap(record, new ArrayList<>(record.getFieldToValueMap().keySet()));
-      for (String field : _fieldsToUnnest) {
-        unnestCollection(record, field);
-      }
-      Object unnestedRows = record.getValue(GenericRow.MULTIPLE_RECORDS_KEY);
-      if (originalRow != null && unnestedRows instanceof Collection) {
-        for (GenericRow unnestedRow : (Collection<GenericRow>) unnestedRows) {
-          for (String field : _fieldsToUnnest) {
-            unnestedRow.putValue(field, originalRow.getValue(field));
-          }
+  public Set<String> getInputColumns() {
+    return _inputColumns;
+  }
+
+  /// Returns the source fields that the fields to unnest and the given columns read downstream can come from.
+  ///
+  /// - Flattening names a nested value by joining the keys on its path with the delimiter, and a key can contain the
+  ///   delimiter itself: with delimiter `_`, the field `a_b_c` can come from the source field `a`, `a_b` or `a_b_c`.
+  /// - The columns read downstream are named after renaming: renaming the prefix `x` to `y` turns the field `xb` into
+  ///   `yb`, so the column `yb` can come from `xb`. The fields to unnest are named before renaming.
+  ///
+  /// The result holds the fields to unnest, the columns and their names before every rename whose replacement they
+  /// start with, along with every prefix of these names that ends right before an occurrence of the delimiter.
+  private Set<String> getSourceFields(Set<String> downstreamColumns) {
+    Set<String> sourceFields = new HashSet<>();
+    for (String field : _fieldsToUnnest) {
+      addFieldAndPrefixes(sourceFields, field);
+    }
+    for (String column : downstreamColumns) {
+      addFieldAndPrefixes(sourceFields, column);
+      for (Map.Entry<String, String> entry : _prefixesToRename.entrySet()) {
+        String replacement = entry.getValue();
+        if (column.startsWith(replacement)) {
+          addFieldAndPrefixes(sourceFields, entry.getKey() + column.substring(replacement.length()));
         }
       }
-
-      renamePrefixes(record);
-    } catch (Exception e) {
-      if (!_continueOnError) {
-        throw new RuntimeException("Caught exception while transforming complex types", e);
-      } else {
-        LOGGER.debug("Caught exception while transforming complex types for record: {}", record.toString(), e);
-        record.putValue(GenericRow.INCOMPLETE_RECORD_KEY, true);
-      }
     }
-    return record;
+    return sourceFields;
   }
 
-  private GenericRow unnestCollection(GenericRow record, String column) {
-    Object value = record.getValue(GenericRow.MULTIPLE_RECORDS_KEY);
-    if (value == null) {
-      List<GenericRow> list = new ArrayList<>();
-      unnestCollection(record, column, list);
-      record.putValue(GenericRow.MULTIPLE_RECORDS_KEY, list);
-    } else {
-      Collection<GenericRow> records = (Collection) value;
-      List<GenericRow> list = new ArrayList<>();
-      for (GenericRow innerRecord : records) {
-        unnestCollection(innerRecord, column, list);
-      }
-      record.putValue(GenericRow.MULTIPLE_RECORDS_KEY, list);
+  /// Adds the field and every prefix of it that ends right before an occurrence of the delimiter.
+  private void addFieldAndPrefixes(Set<String> sourceFields, String field) {
+    sourceFields.add(field);
+    // Starting at index 1 skips the empty prefix. The length bound ends the loop for an empty delimiter, which matches
+    // at every index.
+    int index = field.indexOf(_delimiter, 1);
+    while (index > 0 && index < field.length()) {
+      sourceFields.add(field.substring(0, index));
+      index = field.indexOf(_delimiter, index + 1);
     }
-    return record;
+  }
+
+  @Override
+  public List<GenericRow> transform(List<GenericRow> records) {
+    List<GenericRow> transformedRecords = new ArrayList<>();
+    for (GenericRow record : records) {
+      try {
+        List<String> columns = getKeysToFlatten(record.getFieldToValueMap());
+        if (_fieldsToUnnest.isEmpty()) {
+          flattenMap(record, columns);
+          transformedRecords.add(record);
+        } else {
+          Map<String, Object> originalValues = _fieldsToUnnestAndKeepOriginalValue.isEmpty() ? null
+              : record.copy(_fieldsToUnnestAndKeepOriginalValue).getFieldToValueMap();
+          flattenMap(record, columns);
+          List<GenericRow> unnestedRecords = List.of(record);
+          for (String field : _fieldsToUnnest) {
+            unnestedRecords = unnestCollection(unnestedRecords, field);
+          }
+          if (originalValues != null) {
+            unnestedRecords.forEach(unnestedRecord -> {
+              Map<String, Object> values = unnestedRecord.getFieldToValueMap();
+              for (Map.Entry<String, Object> entry : originalValues.entrySet()) {
+                values.putIfAbsent(entry.getKey(), entry.getValue());
+              }
+            });
+          }
+          if (record.isIncomplete()) {
+            unnestedRecords.forEach(GenericRow::markIncomplete);
+          }
+          transformedRecords.addAll(unnestedRecords);
+        }
+      } catch (Exception e) {
+        if (!_continueOnError) {
+          throw new RuntimeException("Caught exception while transforming complex types", e);
+        }
+        _throttledLogger.warn("Caught exception while transforming complex types", e);
+        record.markIncomplete();
+      }
+    }
+    if (!_prefixesToRename.isEmpty()) {
+      for (GenericRow record : transformedRecords) {
+        try {
+          renamePrefixes(record);
+        } catch (Exception e) {
+          if (!_continueOnError) {
+            throw new RuntimeException("Caught exception while renaming prefixes", e);
+          }
+          _throttledLogger.warn("Caught exception while renaming prefixes", e);
+          record.markIncomplete();
+        }
+      }
+    }
+    return transformedRecords;
+  }
+
+  private List<GenericRow> unnestCollection(List<GenericRow> records, String column) {
+    List<GenericRow> unnestedRecords = new ArrayList<>();
+    for (GenericRow record : records) {
+      unnestCollection(record, column, unnestedRecords);
+    }
+    return unnestedRecords;
   }
 
   private void unnestCollection(GenericRow record, String column, List<GenericRow> list) {
     Object value = record.getValue(column);
-    if (value == null) {
-      // use the record itself
-      list.add(record);
-    } else if (value instanceof Collection) {
+    if (value instanceof Collection) {
       if (((Collection) value).isEmpty()) {
         // use the record itself
         list.add(record);
       } else {
+        // Remove the value before flattening since we are going to add the flattened items
+        record.removeValue(column);
         for (Object obj : (Collection) value) {
           GenericRow copy = flattenCollectionItem(record, obj, column);
           list.add(copy);
@@ -242,15 +331,22 @@ public class ComplexTypeTransformer implements RecordTransformer {
         // use the record itself
         list.add(record);
       } else {
+        // Remove the value before flattening since we are going to add the flattened items
+        record.removeValue(column);
         for (Object obj : (Object[]) value) {
           GenericRow copy = flattenCollectionItem(record, obj, column);
           list.add(copy);
         }
       }
+    } else {
+      list.add(record);
     }
   }
 
   private GenericRow flattenCollectionItem(GenericRow record, Object obj, String column) {
+    // TODO: During the unnesting, there are columns added to the record which are not needed in downstream
+    //  transformers. We should avoid adding those columns to the record to save memory. All columns needed in
+    //  downstream are passed in through the `withInputColumnsForDownstreamTransformers` method.
     GenericRow copy = record.copy();
     if (obj instanceof Map) {
       Map<String, Object> map = (Map<String, Object>) obj;
@@ -264,12 +360,29 @@ public class ComplexTypeTransformer implements RecordTransformer {
     return copy;
   }
 
-  /**
-   * Recursively flatten all the Maps in the record. It will also navigate into the collections marked as "unnest" and
-   * flatten the nested maps.
-   */
+  /// Returns the keys of the map whose values flattening can expand, sorted by descending name.
+  ///
+  /// Two keys can be flattened to the same name only when one is a prefix of the other, and the shorter key sorts
+  /// last, so its value is flattened last and kept.
+  private static List<String> getKeysToFlatten(Map<String, Object> map) {
+    List<String> keys = new ArrayList<>();
+    for (Map.Entry<String, Object> entry : map.entrySet()) {
+      Object value = entry.getValue();
+      if (value instanceof Map || value instanceof Collection || isNonPrimitiveArray(value)) {
+        keys.add(entry.getKey());
+      }
+    }
+    keys.sort(Comparator.reverseOrder());
+    return keys;
+  }
+
+  /// Recursively flatten all the Maps in the record. It will also navigate into the collections marked as "unnest" and
+  /// flatten the nested maps.
   @VisibleForTesting
   protected void flattenMap(GenericRow record, List<String> columns) {
+    // TODO: During the flattening, there are columns added to the record which are not needed in downstream
+    //  transformers. We should avoid adding those columns to the record to save memory. All columns needed in
+    //  downstream are passed in through the `withInputColumnsForDownstreamTransformers` method.
     for (String column : columns) {
       Object value = record.getValue(column);
       if (value instanceof Map) {
@@ -283,6 +396,7 @@ public class ComplexTypeTransformer implements RecordTransformer {
             mapColumns.add(flattenName);
           }
         }
+        mapColumns.sort(Comparator.reverseOrder());
         flattenMap(record, mapColumns);
       } else if (value instanceof Collection) {
         Collection collection = (Collection) value;
@@ -290,7 +404,7 @@ public class ComplexTypeTransformer implements RecordTransformer {
           for (Object inner : collection) {
             if (inner instanceof Map) {
               Map<String, Object> innerMap = (Map<String, Object>) inner;
-              flattenMap(column, innerMap, new ArrayList<>(innerMap.keySet()));
+              flattenMap(column, innerMap, getKeysToFlatten(innerMap));
             }
           }
         } else if (shallConvertToJson(collection)) {
@@ -309,7 +423,7 @@ public class ComplexTypeTransformer implements RecordTransformer {
           for (Object inner : array) {
             if (inner instanceof Map) {
               Map<String, Object> innerMap = (Map<String, Object>) inner;
-              flattenMap(column, innerMap, new ArrayList<>(innerMap.keySet()));
+              flattenMap(column, innerMap, getKeysToFlatten(innerMap));
             }
           }
         } else if (shallConvertToJson(array)) {
@@ -326,31 +440,54 @@ public class ComplexTypeTransformer implements RecordTransformer {
     }
   }
 
-  /**
-   * Loops through all columns and renames the column's prefix with the corresponding replacement if the prefix matches.
-   */
+  /// Renames the prefix of every column that matches a prefix to rename with the corresponding replacement.
+  ///
+  /// Every matching column is removed before any is put under its new name, so a column is renamed once, from the name
+  /// it has before this method, even when another column is renamed into that name. A matching column without a value
+  /// is removed, and leaves the column under the new name as it is.
   @VisibleForTesting
-  protected void renamePrefixes(GenericRow record) {
-    if (_prefixesToRename.isEmpty()) {
-      return;
-    }
-    List<String> fields = new ArrayList<>(record.getFieldToValueMap().keySet());
-    for (Map.Entry<String, String> entry : _prefixesToRename.entrySet()) {
-      for (String field : fields) {
-        String prefix = entry.getKey();
-        String replacementPrefix = entry.getValue();
-        if (field.startsWith(prefix)) {
-          Object value = record.removeValue(field);
-          String remainingColumnName = field.substring(prefix.length());
-          String newName = replacementPrefix + remainingColumnName;
-          if (newName.isEmpty() || record.getValue(newName) != null) {
-            throw new RuntimeException(
-                String.format("Name conflict after attempting to rename field %s to %s", field, newName));
-          }
-          record.putValue(newName, value);
-        }
+  void renamePrefixes(GenericRow record) {
+    assert !_prefixesToRename.isEmpty();
+    List<String> fields = new ArrayList<>();
+    List<String> newNames = new ArrayList<>();
+    for (String field : record.getFieldToValueMap().keySet()) {
+      String newName = renamePrefix(field);
+      if (newName != null) {
+        fields.add(field);
+        newNames.add(newName);
       }
     }
+    int numFields = fields.size();
+    Object[] values = new Object[numFields];
+    for (int i = 0; i < numFields; i++) {
+      values[i] = record.removeValue(fields.get(i));
+    }
+    for (int i = 0; i < numFields; i++) {
+      Object value = values[i];
+      if (value == null) {
+        continue;
+      }
+      String newName = newNames.get(i);
+      if (newName.isEmpty() || record.getValue(newName) != null) {
+        throw new RuntimeException(
+            String.format("Name conflict after attempting to rename field %s to %s", fields.get(i), newName));
+      }
+      record.putValue(newName, value);
+    }
+  }
+
+  /// Returns the name of the field after its prefix is renamed, or `null` when no prefix to rename matches.
+  @Nullable
+  String renamePrefix(String field) {
+    for (Map.Entry<String, String> entry : _prefixesToRename.entrySet()) {
+      String prefix = entry.getKey();
+      if (field.startsWith(prefix)) {
+        String replacementPrefix = entry.getValue();
+        String remainingColumnName = field.substring(prefix.length());
+        return replacementPrefix + remainingColumnName;
+      }
+    }
+    return null;
   }
 
   private boolean containPrimitives(Object[] value) {
@@ -361,10 +498,8 @@ public class ComplexTypeTransformer implements RecordTransformer {
     return !(element instanceof Map || element instanceof Collection || isNonPrimitiveArray(element));
   }
 
-  /**
-   * This function assumes the collection is a homogeneous data structure that elements have same data type.
-   * So it checks the first element only.
-   */
+  /// This function assumes the collection is a homogeneous data structure that elements have same data type.
+  /// So it checks the first element only.
   private boolean containPrimitives(Collection value) {
     if (value.isEmpty()) {
       return true;
@@ -393,15 +528,16 @@ public class ComplexTypeTransformer implements RecordTransformer {
           }
         }
         if (!innerMapFields.isEmpty()) {
+          innerMapFields.sort(Comparator.reverseOrder());
           flattenMap(path, map, innerMapFields);
         }
       } else if (value instanceof Collection && _fieldsToUnnest.contains(concatName)) {
         Collection collection = (Collection) value;
         if (_fieldsToUnnest.contains(concatName)) {
-          for (Object inner : (Collection) value) {
+          for (Object inner : collection) {
             if (inner instanceof Map) {
               Map<String, Object> innerMap = (Map<String, Object>) inner;
-              flattenMap(concatName, innerMap, new ArrayList<>(innerMap.keySet()));
+              flattenMap(concatName, innerMap, getKeysToFlatten(innerMap));
             }
           }
         } else if (shallConvertToJson(collection)) {
@@ -417,10 +553,10 @@ public class ComplexTypeTransformer implements RecordTransformer {
       } else if (isNonPrimitiveArray(value)) {
         Object[] array = (Object[]) value;
         if (_fieldsToUnnest.contains(concatName)) {
-          for (Object inner : (Object[]) value) {
+          for (Object inner : array) {
             if (inner instanceof Map) {
               Map<String, Object> innerMap = (Map<String, Object>) inner;
-              flattenMap(concatName, innerMap, new ArrayList<>(innerMap.keySet()));
+              flattenMap(concatName, innerMap, getKeysToFlatten(innerMap));
             }
           }
         } else if (shallConvertToJson(array)) {
@@ -466,6 +602,6 @@ public class ComplexTypeTransformer implements RecordTransformer {
   }
 
   private String concat(String left, String right) {
-    return String.join(_delimiter, left, right);
+    return left + _delimiter + right;
   }
 }

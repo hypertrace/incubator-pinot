@@ -22,21 +22,24 @@ import it.unimi.dsi.fastutil.objects.ObjectArrayList;
 import it.unimi.dsi.fastutil.objects.ObjectCollection;
 import java.util.Arrays;
 import java.util.Map;
+import javax.annotation.Nullable;
+import org.apache.commons.collections4.CollectionUtils;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.pinot.common.CustomObject;
 import org.apache.pinot.common.request.context.ExpressionContext;
 import org.apache.pinot.common.utils.DataSchema.ColumnDataType;
 import org.apache.pinot.core.common.BlockValSet;
-import org.apache.pinot.core.common.ObjectSerDeUtils;
 import org.apache.pinot.core.query.aggregation.AggregationResultHolder;
 import org.apache.pinot.core.query.aggregation.ObjectAggregationResultHolder;
-import org.apache.pinot.core.query.aggregation.function.NullableSingleInputAggregationFunction;
+import org.apache.pinot.core.query.aggregation.function.BaseSingleInputAggregationFunction;
 import org.apache.pinot.core.query.aggregation.groupby.GroupByResultHolder;
 import org.apache.pinot.core.query.aggregation.groupby.ObjectGroupByResultHolder;
+import org.apache.pinot.segment.local.utils.ObjectSerDeUtils;
 import org.apache.pinot.segment.spi.AggregationFunctionType;
 
 
-public class ListAggFunction extends NullableSingleInputAggregationFunction<ObjectCollection<String>, String> {
+public class ListAggFunction extends BaseSingleInputAggregationFunction<ObjectCollection<String>, String> {
+  private static final int STRING_ARRAY_LIST_TYPE = 45;
 
   private final String _separator;
 
@@ -65,10 +68,21 @@ public class ListAggFunction extends NullableSingleInputAggregationFunction<Obje
       Map<ExpressionContext, BlockValSet> blockValSetMap) {
     ObjectCollection<String> valueSet = getObjectCollection(aggregationResultHolder);
     BlockValSet blockValSet = blockValSetMap.get(_expression);
-    String[] values = blockValSet.getStringValuesSV();
-    forEachNotNull(length, blockValSet, (from, to) -> {
-      valueSet.addAll(Arrays.asList(values).subList(from, to));
-    });
+    if (blockValSet.isSingleValue()) {
+      String[] values = blockValSet.getStringValuesSV();
+      forEachNotNull(length, blockValSet, (from, to) -> {
+        valueSet.addAll(Arrays.asList(values).subList(from, to));
+      });
+    } else {
+      String[][] valuesArray = blockValSet.getStringValuesMV();
+      forEachNotNull(length, blockValSet, (from, to) -> {
+        for (int i = from; i < to; i++) {
+          for (String v : valuesArray[i]) {
+            valueSet.add(v);
+          }
+        }
+      });
+    }
   }
 
   protected ObjectCollection<String> getObjectCollection(AggregationResultHolder aggregationResultHolder) {
@@ -94,35 +108,64 @@ public class ListAggFunction extends NullableSingleInputAggregationFunction<Obje
   public void aggregateGroupBySV(int length, int[] groupKeyArray, GroupByResultHolder groupByResultHolder,
       Map<ExpressionContext, BlockValSet> blockValSetMap) {
     BlockValSet blockValSet = blockValSetMap.get(_expression);
-    String[] values = blockValSet.getStringValuesSV();
-    forEachNotNull(length, blockValSet, (from, to) -> {
-      for (int i = from; i < to; i++) {
-        ObjectCollection<String> groupValueList = getObjectCollection(groupByResultHolder, groupKeyArray[i]);
-        groupValueList.add(values[i]);
-      }
-    });
+    if (blockValSet.isSingleValue()) {
+      String[] values = blockValSet.getStringValuesSV();
+      forEachNotNull(length, blockValSet, (from, to) -> {
+        for (int i = from; i < to; i++) {
+          ObjectCollection<String> groupValueList = getObjectCollection(groupByResultHolder, groupKeyArray[i]);
+          groupValueList.add(values[i]);
+        }
+      });
+    } else {
+      String[][] valuesArray = blockValSet.getStringValuesMV();
+      forEachNotNull(length, blockValSet, (from, to) -> {
+        for (int i = from; i < to; i++) {
+          ObjectCollection<String> groupValueList = getObjectCollection(groupByResultHolder, groupKeyArray[i]);
+          for (String v : valuesArray[i]) {
+            groupValueList.add(v);
+          }
+        }
+      });
+    }
   }
 
   @Override
   public void aggregateGroupByMV(int length, int[][] groupKeysArray, GroupByResultHolder groupByResultHolder,
       Map<ExpressionContext, BlockValSet> blockValSetMap) {
     BlockValSet blockValSet = blockValSetMap.get(_expression);
-    String[] values = blockValSet.getStringValuesSV();
-    forEachNotNull(length, blockValSet, (from, to) -> {
-      for (int i = from; i < to; i++) {
-        for (int groupKey : groupKeysArray[i]) {
-          ObjectCollection<String> groupValueList = getObjectCollection(groupByResultHolder, groupKey);
-          groupValueList.add(values[i]);
+    if (blockValSet.isSingleValue()) {
+      String[] values = blockValSet.getStringValuesSV();
+      forEachNotNull(length, blockValSet, (from, to) -> {
+        for (int i = from; i < to; i++) {
+          for (int groupKey : groupKeysArray[i]) {
+            ObjectCollection<String> groupValueList = getObjectCollection(groupByResultHolder, groupKey);
+            groupValueList.add(values[i]);
+          }
         }
-      }
-    });
+      });
+    } else {
+      String[][] valuesArray = blockValSet.getStringValuesMV();
+      forEachNotNull(length, blockValSet, (from, to) -> {
+        for (int i = from; i < to; i++) {
+          int[] groupKeys = groupKeysArray[i];
+          for (int groupKey : groupKeys) {
+            ObjectCollection<String> groupValueList = getObjectCollection(groupByResultHolder, groupKey);
+            for (String v : valuesArray[i]) {
+              groupValueList.add(v);
+            }
+          }
+        }
+      });
+    }
   }
 
+  @Nullable
   @Override
   public ObjectCollection<String> extractAggregationResult(AggregationResultHolder aggregationResultHolder) {
     return aggregationResultHolder.getResult();
   }
 
+  @Nullable
   @Override
   public ObjectCollection<String> extractGroupByResult(GroupByResultHolder groupByResultHolder, int groupKey) {
     return groupByResultHolder.getResult(groupKey);
@@ -131,12 +174,6 @@ public class ListAggFunction extends NullableSingleInputAggregationFunction<Obje
   @Override
   public ObjectCollection<String> merge(ObjectCollection<String> intermediateResult1,
       ObjectCollection<String> intermediateResult2) {
-    if (intermediateResult1 == null) {
-      return intermediateResult2;
-    }
-    if (intermediateResult2 == null) {
-      return intermediateResult1;
-    }
     intermediateResult1.addAll(intermediateResult2);
     return intermediateResult1;
   }
@@ -147,14 +184,13 @@ public class ListAggFunction extends NullableSingleInputAggregationFunction<Obje
   }
 
   @Override
-  public SerializedIntermediateResult serializeIntermediateResult(ObjectCollection<String> strings) {
-    return new SerializedIntermediateResult(ObjectSerDeUtils.ObjectType.StringArrayList.getValue(),
-        ObjectSerDeUtils.STRING_ARRAY_LIST_SER_DE.serialize((ObjectArrayList<String>) strings));
+  public SerializedResult serializeIntermediateResult(ObjectCollection<String> strings) {
+    return new SerializedValue<>(STRING_ARRAY_LIST_TYPE, (ObjectArrayList<String>) strings,
+        ObjectSerDeUtils.STRING_ARRAY_LIST_SER_DE);
   }
 
   @Override
   public ObjectCollection<String> deserializeIntermediateResult(CustomObject customObject) {
-    //noinspection unchecked
     return ObjectSerDeUtils.STRING_ARRAY_LIST_SER_DE.deserialize(customObject.getBuffer());
   }
 
@@ -163,11 +199,18 @@ public class ListAggFunction extends NullableSingleInputAggregationFunction<Obje
     return ColumnDataType.STRING;
   }
 
+  /// Joins the values with the separator. Returns `null` when there are no values, which keeps them apart from a
+  /// single empty-string value.
+  @Nullable
   @Override
-  public String extractFinalResult(ObjectCollection<String> strings) {
-    if (strings == null) {
-      return null;
-    }
-    return StringUtils.join(strings, _separator);
+  public String extractFinalResult(@Nullable ObjectCollection<String> strings) {
+    return CollectionUtils.isNotEmpty(strings) ? StringUtils.join(strings, _separator) : null;
+  }
+
+  /// Merges two final results by joining them with the separator. Final results are only merged across partitions of
+  /// the aggregated values, so the values of the distinct variant do not overlap.
+  @Override
+  public String mergeFinalResult(String finalResult1, String finalResult2) {
+    return finalResult1 + _separator + finalResult2;
   }
 }

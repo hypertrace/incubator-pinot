@@ -18,22 +18,21 @@
  */
 package org.apache.pinot.spi.stream;
 
+import com.fasterxml.jackson.databind.JsonNode;
 import com.google.common.base.Preconditions;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Objects;
-import java.util.Optional;
 import java.util.concurrent.TimeUnit;
 import javax.annotation.Nullable;
 import org.apache.pinot.spi.utils.DataSizeUtils;
+import org.apache.pinot.spi.utils.Obfuscator;
 import org.apache.pinot.spi.utils.TimeUtils;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 
-/**
- * Provides all the configs related to the stream as configured in the table config
- */
+/// Provides all the configs related to the stream as configured in the table config
 public class StreamConfig {
   private static final Logger LOGGER = LoggerFactory.getLogger(StreamConfig.class);
 
@@ -44,13 +43,18 @@ public class StreamConfig {
   public static final int DEFAULT_FLUSH_AUTOTUNE_INITIAL_ROWS = 100_000;
 
   public static final String DEFAULT_CONSUMER_FACTORY_CLASS_NAME_STRING =
-      "org.apache.pinot.plugin.stream.kafka20.KafkaConsumerFactory";
+      "org.apache.pinot.plugin.stream.kafka40.KafkaConsumerFactory";
 
   public static final long DEFAULT_STREAM_CONNECTION_TIMEOUT_MILLIS = 30_000;
   public static final int DEFAULT_STREAM_FETCH_TIMEOUT_MILLIS = 5_000;
   public static final int DEFAULT_IDLE_TIMEOUT_MILLIS = 3 * 60 * 1000;
+  /// First decode retry backoff; it doubles on every retry up to [#getDecodeRetryMaxBackoffMillis()].
+  public static final long INITIAL_DECODE_RETRY_BACKOFF_MILLIS = 100;
+  public static final long DEFAULT_DECODE_RETRY_MAX_BACKOFF_MILLIS = 10_000;
+  /// No limit: a message is retried until it decodes.
+  public static final long DEFAULT_DECODE_RETRY_MAX_DURATION_MILLIS = Long.MAX_VALUE;
 
-  private static final double CONSUMPTION_RATE_LIMIT_NOT_SPECIFIED = -1;
+  public static final double CONSUMPTION_RATE_LIMIT_NOT_SPECIFIED = -1;
 
   private final String _type;
   private final String _topicName;
@@ -64,6 +68,9 @@ public class StreamConfig {
 
   private final long _idleTimeoutMillis;
 
+  private final long _decodeRetryMaxBackoffMillis;
+  private final long _decodeRetryMaxDurationMillis;
+
   private final int _flushThresholdRows;
   private final int _flushThresholdSegmentRows;
   private final long _flushThresholdTimeMillis;
@@ -71,9 +78,13 @@ public class StreamConfig {
   private final double _flushThresholdVarianceFraction;
   private final int _flushAutotuneInitialRows; // initial num rows to use for SegmentSizeBasedFlushThresholdUpdater
 
-  private final String _groupId;
-
+  private final double _partitionConsumptionRateLimit;
   private final double _topicConsumptionRateLimit;
+
+  private final boolean _enableOffsetAutoReset;
+  private final int _offsetAutoResetOffsetThreshold;
+  private final long _offsetAutoResetTimeSecThreshold;
+  private final Boolean _backfillTopic;
 
   private final Map<String, String> _streamConfigMap = new HashMap<>();
 
@@ -86,9 +97,7 @@ public class StreamConfig {
   // level config
   private final Boolean _serverUploadToDeepStore;
 
-  /**
-   * Initializes a StreamConfig using the map of stream configs from the table config
-   */
+  /// Initializes a StreamConfig using the map of stream configs from the table config
   public StreamConfig(String tableNameWithType, Map<String, String> streamConfigMap) {
     _type = streamConfigMap.get(StreamConfigProperties.STREAM_TYPE);
     Preconditions.checkNotNull(_type, StreamConfigProperties.STREAM_TYPE + " cannot be null");
@@ -171,6 +180,9 @@ public class StreamConfig {
     }
     _idleTimeoutMillis = idleTimeoutMillis;
 
+    _decodeRetryMaxBackoffMillis = extractDecodeRetryMaxBackoffMillis(streamConfigMap);
+    _decodeRetryMaxDurationMillis = extractDecodeRetryMaxDurationMillis(streamConfigMap);
+
     _flushThresholdRows = extractFlushThresholdRows(streamConfigMap);
     _flushThresholdSegmentRows = extractFlushThresholdSegmentRows(streamConfigMap);
     _flushThresholdTimeMillis = extractFlushThresholdTimeMillis(streamConfigMap);
@@ -193,18 +205,64 @@ public class StreamConfig {
     }
     _flushAutotuneInitialRows = autotuneInitialRows > 0 ? autotuneInitialRows : DEFAULT_FLUSH_AUTOTUNE_INITIAL_ROWS;
 
-    String groupIdKey = StreamConfigProperties.constructStreamProperty(_type, StreamConfigProperties.GROUP_ID);
-    _groupId = streamConfigMap.get(groupIdKey);
+    String partitionRate = streamConfigMap.get(StreamConfigProperties.PARTITION_CONSUMPTION_RATE_LIMIT);
+    _partitionConsumptionRateLimit =
+        partitionRate != null ? Double.parseDouble(partitionRate) : CONSUMPTION_RATE_LIMIT_NOT_SPECIFIED;
 
-    String rate = streamConfigMap.get(StreamConfigProperties.TOPIC_CONSUMPTION_RATE_LIMIT);
-    _topicConsumptionRateLimit = rate != null ? Double.parseDouble(rate) : CONSUMPTION_RATE_LIMIT_NOT_SPECIFIED;
+    String topicRate = streamConfigMap.get(StreamConfigProperties.TOPIC_CONSUMPTION_RATE_LIMIT);
+    _topicConsumptionRateLimit =
+        topicRate != null ? Double.parseDouble(topicRate) : CONSUMPTION_RATE_LIMIT_NOT_SPECIFIED;
 
+    _enableOffsetAutoReset = Boolean.parseBoolean(streamConfigMap.get(StreamConfigProperties.ENABLE_OFFSET_AUTO_RESET));
+    _offsetAutoResetOffsetThreshold = parseOffsetAutoResetOffsetThreshold(streamConfigMap);
+    _offsetAutoResetTimeSecThreshold = parseOffsetAutoResetTimeSecThreshold(streamConfigMap);
+    _backfillTopic = streamConfigMap.containsKey(StreamConfigProperties.BACKFILL_TOPIC)
+        ? Boolean.valueOf(streamConfigMap.get(StreamConfigProperties.BACKFILL_TOPIC))
+        : null;
     _streamConfigMap.putAll(streamConfigMap);
   }
 
   @Nullable
   public Boolean isServerUploadToDeepStore() {
     return _serverUploadToDeepStore;
+  }
+
+  public static long extractDecodeRetryMaxBackoffMillis(Map<String, String> streamConfigMap) {
+    String key = StreamConfigProperties.DECODE_RETRY_MAX_BACKOFF_MILLIS;
+    String value = streamConfigMap.get(key);
+    if (value == null) {
+      return DEFAULT_DECODE_RETRY_MAX_BACKOFF_MILLIS;
+    }
+    try {
+      long decodeRetryMaxBackoffMillis = Long.parseLong(value);
+      if (decodeRetryMaxBackoffMillis > 0) {
+        return decodeRetryMaxBackoffMillis;
+      }
+    } catch (NumberFormatException e) {
+      // Handled below
+    }
+    LOGGER.warn("Invalid config {}: {}, must be a positive number of milliseconds, defaulting to: {}", key, value,
+        DEFAULT_DECODE_RETRY_MAX_BACKOFF_MILLIS);
+    return DEFAULT_DECODE_RETRY_MAX_BACKOFF_MILLIS;
+  }
+
+  public static long extractDecodeRetryMaxDurationMillis(Map<String, String> streamConfigMap) {
+    String key = StreamConfigProperties.DECODE_RETRY_MAX_DURATION_MILLIS;
+    String value = streamConfigMap.get(key);
+    if (value == null) {
+      return DEFAULT_DECODE_RETRY_MAX_DURATION_MILLIS;
+    }
+    try {
+      long decodeRetryMaxDurationMillis = Long.parseLong(value);
+      if (decodeRetryMaxDurationMillis >= 0) {
+        return decodeRetryMaxDurationMillis;
+      }
+    } catch (NumberFormatException e) {
+      // Handled below
+    }
+    LOGGER.warn("Invalid config {}: {}, must be a non-negative number of milliseconds, defaulting to no limit", key,
+        value);
+    return DEFAULT_DECODE_RETRY_MAX_DURATION_MILLIS;
   }
 
   public static double extractFlushThresholdVarianceFraction(Map<String, String> streamConfigMap) {
@@ -310,6 +368,34 @@ public class StreamConfig {
     }
   }
 
+  public static int parseOffsetAutoResetOffsetThreshold(Map<String, String> streamConfigMap) {
+    String key = StreamConfigProperties.OFFSET_AUTO_RESET_OFFSET_THRESHOLD_KEY;
+    String offsetAutoResetOffsetThresholdStr = streamConfigMap.get(key);
+    if (offsetAutoResetOffsetThresholdStr != null) {
+      try {
+        return Integer.parseInt(offsetAutoResetOffsetThresholdStr);
+      } catch (Exception e) {
+        throw new IllegalArgumentException("Invalid config " + key + ": " + offsetAutoResetOffsetThresholdStr);
+      }
+    } else {
+      return -1; // Default value indicating disabled
+    }
+  }
+
+  public static long parseOffsetAutoResetTimeSecThreshold(Map<String, String> streamConfigMap) {
+    String key = StreamConfigProperties.OFFSET_AUTO_RESET_TIMESEC_THRESHOLD_KEY;
+    String offsetAutoResetTimeSecThresholdStr = streamConfigMap.get(key);
+    if (offsetAutoResetTimeSecThresholdStr != null) {
+      try {
+        return Long.parseLong(offsetAutoResetTimeSecThresholdStr);
+      } catch (Exception e) {
+        throw new IllegalArgumentException("Invalid config " + key + ": " + offsetAutoResetTimeSecThresholdStr);
+      }
+    } else {
+      return -1; // Default value indicating disabled
+    }
+  }
+
   public String getType() {
     return _type;
   }
@@ -350,6 +436,15 @@ public class StreamConfig {
     return _idleTimeoutMillis;
   }
 
+  public long getDecodeRetryMaxBackoffMillis() {
+    return _decodeRetryMaxBackoffMillis;
+  }
+
+  /// See [StreamConfigProperties#DECODE_RETRY_MAX_DURATION_MILLIS]; [Long#MAX_VALUE] means no limit.
+  public long getDecodeRetryMaxDurationMillis() {
+    return _decodeRetryMaxDurationMillis;
+  }
+
   public int getFlushThresholdRows() {
     return _flushThresholdRows;
   }
@@ -374,13 +469,30 @@ public class StreamConfig {
     return _flushAutotuneInitialRows;
   }
 
-  public String getGroupId() {
-    return _groupId;
+  /// Returns the partition level consumption rate limit. Non-positive value means consumption is not throttled.
+  public double getPartitionConsumptionRateLimit() {
+    return _partitionConsumptionRateLimit;
   }
 
-  public Optional<Double> getTopicConsumptionRateLimit() {
-    return _topicConsumptionRateLimit == CONSUMPTION_RATE_LIMIT_NOT_SPECIFIED ? Optional.empty()
-        : Optional.of(_topicConsumptionRateLimit);
+  /// Returns the topic level consumption rate limit. Non-positive value means consumption is not throttled.
+  public double getTopicConsumptionRateLimit() {
+    return _topicConsumptionRateLimit;
+  }
+
+  public boolean isEnableOffsetAutoReset() {
+    return _enableOffsetAutoReset;
+  }
+
+  public int getOffsetAutoResetOffsetThreshold() {
+    return _offsetAutoResetOffsetThreshold;
+  }
+
+  public long getOffsetAutoResetTimeSecThreshold() {
+    return _offsetAutoResetTimeSecThreshold;
+  }
+
+  public boolean isBackfillTopic() {
+    return Boolean.TRUE.equals(_backfillTopic);
   }
 
   public String getTableNameWithType() {
@@ -391,19 +503,47 @@ public class StreamConfig {
     return _streamConfigMap;
   }
 
+  /// Returns a copy of the given config map with the values of sensitive keys masked (see [Obfuscator]), suitable
+  /// for logging. The original map is left untouched because its values are handed to the stream consumers.
+  private static Map<String, String> redactSensitiveValues(Map<String, String> configMap) {
+    JsonNode masked = Obfuscator.DEFAULT.toJson(configMap);
+    Map<String, String> redacted = new HashMap<>();
+    for (String key : configMap.keySet()) {
+      redacted.put(key, masked.get(key).asText());
+    }
+    return redacted;
+  }
+
   @Override
   public String toString() {
-    return "StreamConfig{" + "_type='" + _type + '\'' + ", _topicName='" + _topicName + '\'' + ", _tableNameWithType='"
-        + _tableNameWithType + '\'' + ", _consumerFactoryClassName='" + _consumerFactoryClassName + '\''
-        + ", _decoderClass='" + _decoderClass + '\'' + ", _decoderProperties=" + _decoderProperties
-        + ", _connectionTimeoutMillis=" + _connectionTimeoutMillis + ", _fetchTimeoutMillis=" + _fetchTimeoutMillis
-        + ", _idleTimeoutMillis=" + _idleTimeoutMillis + ", _flushThresholdRows=" + _flushThresholdRows
-        + ", _flushThresholdSegmentRows=" + _flushThresholdSegmentRows + ", _flushThresholdTimeMillis="
-        + _flushThresholdTimeMillis + ", _flushThresholdSegmentSizeBytes=" + _flushThresholdSegmentSizeBytes
+    return "StreamConfig{"
+        + "_type='" + _type + '\''
+        + ", _topicName='" + _topicName + '\''
+        + ", _tableNameWithType='" + _tableNameWithType + '\''
+        + ", _consumerFactoryClassName='" + _consumerFactoryClassName + '\''
+        + ", _decoderClass='" + _decoderClass + '\''
+        + ", _decoderProperties=" + redactSensitiveValues(_decoderProperties)
+        + ", _connectionTimeoutMillis=" + _connectionTimeoutMillis
+        + ", _fetchTimeoutMillis=" + _fetchTimeoutMillis
+        + ", _idleTimeoutMillis=" + _idleTimeoutMillis
+        + ", _decodeRetryMaxBackoffMillis=" + _decodeRetryMaxBackoffMillis
+        + ", _decodeRetryMaxDurationMillis=" + _decodeRetryMaxDurationMillis
+        + ", _flushThresholdRows=" + _flushThresholdRows
+        + ", _flushThresholdSegmentRows=" + _flushThresholdSegmentRows
+        + ", _flushThresholdTimeMillis=" + _flushThresholdTimeMillis
+        + ", _flushThresholdSegmentSizeBytes=" + _flushThresholdSegmentSizeBytes
         + ", _flushThresholdVarianceFraction=" + _flushThresholdVarianceFraction
-        + ", _flushAutotuneInitialRows=" + _flushAutotuneInitialRows + ", _groupId='" + _groupId + '\''
-        + ", _topicConsumptionRateLimit=" + _topicConsumptionRateLimit + ", _streamConfigMap=" + _streamConfigMap
-        + ", _offsetCriteria=" + _offsetCriteria + ", _serverUploadToDeepStore=" + _serverUploadToDeepStore + '}';
+        + ", _flushAutotuneInitialRows=" + _flushAutotuneInitialRows
+        + ", _partitionConsumptionRateLimit=" + _partitionConsumptionRateLimit
+        + ", _topicConsumptionRateLimit=" + _topicConsumptionRateLimit
+        + ", _enableOffsetAutoReset=" + _enableOffsetAutoReset
+        + ", _offsetAutoResetOffsetThreshold=" + _offsetAutoResetOffsetThreshold
+        + ", _offsetAutoResetTimeSecThreshold=" + _offsetAutoResetTimeSecThreshold
+        + ", _backfillTopic=" + _backfillTopic
+        + ", _streamConfigMap=" + redactSensitiveValues(_streamConfigMap)
+        + ", _offsetCriteria=" + _offsetCriteria
+        + ", _serverUploadToDeepStore=" + _serverUploadToDeepStore
+        + '}';
   }
 
   @Override
@@ -415,27 +555,42 @@ public class StreamConfig {
       return false;
     }
     StreamConfig that = (StreamConfig) o;
-    return _connectionTimeoutMillis == that._connectionTimeoutMillis && _fetchTimeoutMillis == that._fetchTimeoutMillis
-        && _idleTimeoutMillis == that._idleTimeoutMillis && _flushThresholdRows == that._flushThresholdRows
+    return Objects.equals(_type, that._type)
+        && Objects.equals(_topicName, that._topicName)
+        && Objects.equals(_tableNameWithType, that._tableNameWithType)
+        && Objects.equals(_consumerFactoryClassName, that._consumerFactoryClassName)
+        && Objects.equals(_decoderClass, that._decoderClass)
+        && Objects.equals(_decoderProperties, that._decoderProperties)
+        && _connectionTimeoutMillis == that._connectionTimeoutMillis
+        && _fetchTimeoutMillis == that._fetchTimeoutMillis
+        && _idleTimeoutMillis == that._idleTimeoutMillis
+        && _decodeRetryMaxBackoffMillis == that._decodeRetryMaxBackoffMillis
+        && _decodeRetryMaxDurationMillis == that._decodeRetryMaxDurationMillis
+        && _flushThresholdRows == that._flushThresholdRows
         && _flushThresholdSegmentRows == that._flushThresholdSegmentRows
         && _flushThresholdTimeMillis == that._flushThresholdTimeMillis
         && _flushThresholdSegmentSizeBytes == that._flushThresholdSegmentSizeBytes
+        && Double.compare(_flushThresholdVarianceFraction, that._flushThresholdVarianceFraction) == 0
         && _flushAutotuneInitialRows == that._flushAutotuneInitialRows
+        && Double.compare(_partitionConsumptionRateLimit, that._partitionConsumptionRateLimit) == 0
         && Double.compare(_topicConsumptionRateLimit, that._topicConsumptionRateLimit) == 0
-        && Objects.equals(_serverUploadToDeepStore, that._serverUploadToDeepStore) && Objects.equals(_type, that._type)
-        && Objects.equals(_topicName, that._topicName) && Objects.equals(_tableNameWithType, that._tableNameWithType)
-        && Objects.equals(_consumerFactoryClassName, that._consumerFactoryClassName) && Objects.equals(_decoderClass,
-        that._decoderClass) && Objects.equals(_decoderProperties, that._decoderProperties) && Objects.equals(_groupId,
-        that._groupId) && Objects.equals(_streamConfigMap, that._streamConfigMap) && Objects.equals(_offsetCriteria,
-        that._offsetCriteria) && Objects.equals(_flushThresholdVarianceFraction, that._flushThresholdVarianceFraction);
+        && _enableOffsetAutoReset == that._enableOffsetAutoReset
+        && _offsetAutoResetOffsetThreshold == that._offsetAutoResetOffsetThreshold
+        && _offsetAutoResetTimeSecThreshold == that._offsetAutoResetTimeSecThreshold
+        && Objects.equals(_backfillTopic, that._backfillTopic)
+        && Objects.equals(_streamConfigMap, that._streamConfigMap)
+        && Objects.equals(_offsetCriteria, that._offsetCriteria)
+        && Objects.equals(_serverUploadToDeepStore, that._serverUploadToDeepStore);
   }
 
   @Override
   public int hashCode() {
     return Objects.hash(_type, _topicName, _tableNameWithType, _consumerFactoryClassName, _decoderClass,
-        _decoderProperties, _connectionTimeoutMillis, _fetchTimeoutMillis, _idleTimeoutMillis, _flushThresholdRows,
-        _flushThresholdSegmentRows, _flushThresholdTimeMillis, _flushThresholdSegmentSizeBytes,
-        _flushAutotuneInitialRows, _groupId, _topicConsumptionRateLimit, _streamConfigMap, _offsetCriteria,
-        _serverUploadToDeepStore, _flushThresholdVarianceFraction);
+        _decoderProperties, _connectionTimeoutMillis, _fetchTimeoutMillis, _idleTimeoutMillis,
+        _decodeRetryMaxBackoffMillis, _decodeRetryMaxDurationMillis, _flushThresholdRows, _flushThresholdSegmentRows,
+        _flushThresholdTimeMillis, _flushThresholdSegmentSizeBytes,
+        _flushThresholdVarianceFraction, _flushAutotuneInitialRows, _partitionConsumptionRateLimit,
+        _topicConsumptionRateLimit, _enableOffsetAutoReset, _offsetAutoResetOffsetThreshold,
+        _offsetAutoResetTimeSecThreshold, _backfillTopic, _streamConfigMap, _offsetCriteria, _serverUploadToDeepStore);
   }
 }

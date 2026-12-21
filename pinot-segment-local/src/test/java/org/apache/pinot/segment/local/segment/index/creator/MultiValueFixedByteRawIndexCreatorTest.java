@@ -59,7 +59,8 @@ public class MultiValueFixedByteRawIndexCreatorTest implements PinotBuffersAfter
   @DataProvider(name = "compressionTypes")
   public Object[][] compressionTypes() {
     return Arrays.stream(ChunkCompressionType.values())
-        .flatMap(ct -> IntStream.rangeClosed(2, 5).boxed().map(writerVersion -> new Object[]{ct, writerVersion}))
+        .filter(t -> t != ChunkCompressionType.DELTA && t != ChunkCompressionType.DELTADELTA)
+        .flatMap(ct -> IntStream.rangeClosed(2, 6).boxed().map(writerVersion -> new Object[]{ct, writerVersion}))
         .toArray(Object[][]::new);
   }
 
@@ -70,9 +71,7 @@ public class MultiValueFixedByteRawIndexCreatorTest implements PinotBuffersAfter
     FileUtils.forceMkdir(new File(_outputDir));
   }
 
-  /**
-   * Clean up after test
-   */
+  /// Clean up after test
   @AfterClass
   public void cleanup() {
     FileUtils.deleteQuietly(new File(_outputDir));
@@ -171,7 +170,8 @@ public class MultiValueFixedByteRawIndexCreatorTest implements PinotBuffersAfter
     }
 
     try (PinotDataBuffer buffer = PinotDataBuffer.mapFile(file, true, 0, file.length(), ByteOrder.BIG_ENDIAN, "");
-        ForwardIndexReader reader = ForwardIndexReaderFactory.createRawIndexReader(buffer, dataType, false);
+        ForwardIndexReader reader = ForwardIndexReaderFactory.getInstance()
+            .createRawIndexReader(buffer, dataType, false);
         ForwardIndexReaderContext context = reader.createContext()) {
       T valueBuffer = constructor.apply(maxElements);
       for (int i = 0; i < numDocs; i++) {
@@ -243,5 +243,35 @@ public class MultiValueFixedByteRawIndexCreatorTest implements PinotBuffersAfter
           }
         })
         .collect(Collectors.toList());
+  }
+
+  @Test
+  public void testUncompressedValueSizeTrackingEnabled()
+      throws IOException {
+    try (MultiValueFixedByteRawIndexCreator creator = new MultiValueFixedByteRawIndexCreator(
+        new File(_outputDir), ChunkCompressionType.LZ4, "mvFixedTrackingEnabled",
+        100, DataType.INT, 3, false, 4, 1024 * 1024, 1000)) {
+      creator.enableRawForwardIndexUncompressedValueSizeTracking();
+      for (int i = 0; i < 100; i++) {
+        creator.putIntMV(new int[]{i, i + 1, i + 2});
+      }
+      assertTrue(creator.getRawForwardIndexUncompressedValueSizeInBytes() > 0,
+          "MV fixed-byte creator should report > 0 uncompressed size when tracking enabled");
+    }
+  }
+
+  @Test
+  public void testUncompressedValueSizeTrackingDisabled()
+      throws IOException {
+    try (MultiValueFixedByteRawIndexCreator creator = new MultiValueFixedByteRawIndexCreator(
+        new File(_outputDir), ChunkCompressionType.LZ4, "mvFixedTrackingDisabled",
+        100, DataType.INT, 3, false, 4, 1024 * 1024, 1000)) {
+      // tracking off by default
+      for (int i = 0; i < 100; i++) {
+        creator.putIntMV(new int[]{i, i + 1});
+      }
+      assertEquals(creator.getRawForwardIndexUncompressedValueSizeInBytes(), -1L,
+          "MV fixed-byte creator should report unavailable when tracking is disabled");
+    }
   }
 }

@@ -18,30 +18,56 @@
  */
 package org.apache.pinot.controller.api.resources;
 
+import com.google.common.collect.BiMap;
+import com.google.common.collect.HashBiMap;
+import com.sun.net.httpserver.HttpServer;
+import java.io.IOException;
+import java.io.OutputStream;
+import java.net.InetSocketAddress;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.stream.Collectors;
+import javax.annotation.Nullable;
+import javax.ws.rs.core.HttpHeaders;
+import javax.ws.rs.core.Response;
+import org.apache.hc.client5.http.impl.io.PoolingHttpClientConnectionManager;
 import org.apache.helix.model.IdealState;
 import org.apache.helix.zookeeper.datamodel.ZNRecord;
+import org.apache.pinot.common.exception.TableNotFoundException;
+import org.apache.pinot.common.metadata.segment.SegmentZKMetadata;
 import org.apache.pinot.common.utils.LLCSegmentName;
+import org.apache.pinot.controller.ControllerConf;
+import org.apache.pinot.controller.api.exception.ControllerApplicationException;
 import org.apache.pinot.controller.helix.core.PinotHelixResourceManager;
+import org.apache.pinot.spi.utils.CommonConstants;
+import org.apache.pinot.spi.utils.JsonUtils;
 import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.MockitoAnnotations;
 import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.Test;
 
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anySet;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertTrue;
+import static org.testng.Assert.expectThrows;
 
 
 public class PinotSegmentRestletResourceTest {
+
   @Mock
   PinotHelixResourceManager _pinotHelixResourceManager;
 
@@ -51,45 +77,6 @@ public class PinotSegmentRestletResourceTest {
   @BeforeMethod
   public void setup() {
     MockitoAnnotations.openMocks(this);
-  }
-
-  @Test
-  public void testGetServerToSegments() {
-    String tableName = "testTable";
-    Map<String, List<String>> fullServerToSegmentsMap = new HashMap<>();
-    fullServerToSegmentsMap.put("svr01", new ArrayList<>(List.of("seg01", "seg02")));
-    fullServerToSegmentsMap.put("svr02", new ArrayList<>(List.of("seg02", "seg03")));
-    fullServerToSegmentsMap.put("svr03", new ArrayList<>(List.of("seg03", "seg01")));
-    when(_pinotHelixResourceManager.getServerToSegmentsMap(tableName, null, true)).thenReturn(fullServerToSegmentsMap);
-    when(_pinotHelixResourceManager.getServerToSegmentsMap(tableName, "svr02", true)).thenReturn(
-        Map.of("svr02", new ArrayList<>(List.of("seg02", "seg03"))));
-    when(_pinotHelixResourceManager.getServers(tableName, "seg01")).thenReturn(Set.of("svr01", "svr03"));
-
-    // Get all servers and all their segments.
-    Map<String, List<String>> serverToSegmentsMap =
-        _pinotSegmentRestletResource.getServerToSegments(tableName, null, null);
-    assertEquals(serverToSegmentsMap, fullServerToSegmentsMap);
-
-    // Get all segments on svr02.
-    serverToSegmentsMap = _pinotSegmentRestletResource.getServerToSegments(tableName, null, "svr02");
-    assertEquals(serverToSegmentsMap, Map.of("svr02", List.of("seg02", "seg03")));
-
-    // Get all servers with seg01.
-    serverToSegmentsMap = _pinotSegmentRestletResource.getServerToSegments(tableName, "seg01", null);
-    assertEquals(serverToSegmentsMap, Map.of("svr01", List.of("seg01"), "svr03", List.of("seg01")));
-
-    // Simply map the provided server to the provided segments.
-    serverToSegmentsMap = _pinotSegmentRestletResource.getServerToSegments(tableName, "seg01", "svr01");
-    assertEquals(serverToSegmentsMap, Map.of("svr01", List.of("seg01")));
-    serverToSegmentsMap = _pinotSegmentRestletResource.getServerToSegments(tableName, "anySegment", "anyServer");
-    assertEquals(serverToSegmentsMap, Map.of("anyServer", List.of("anySegment")));
-    serverToSegmentsMap = _pinotSegmentRestletResource.getServerToSegments(tableName, "seg01|seg02", "svr02");
-    assertEquals(serverToSegmentsMap, Map.of("svr02", List.of("seg01", "seg02")));
-    try {
-      _pinotSegmentRestletResource.getServerToSegments(tableName, "seg01,seg02", null);
-    } catch (Exception e) {
-      assertTrue(e.getMessage().contains("Only one segment is expected but got: [seg01, seg02]"));
-    }
   }
 
   @Test
@@ -174,6 +161,166 @@ public class PinotSegmentRestletResourceTest {
         _pinotSegmentRestletResource.getPartitionIDToOldestSegment(segments, idealStateSegmentSet);
 
     assertEquals(expectedResult, result);
+  }
+
+  @Test
+  public void testGetSegmentsWithInvalidPartitionMetadata()
+      throws TableNotFoundException {
+    String tableName = "testTable";
+    String tableNameWithType = "testTable_OFFLINE";
+    when(_pinotHelixResourceManager.getExistingTableNamesWithType(eq(tableName), any()))
+        .thenReturn(List.of(tableNameWithType));
+
+    // seg0: null partition metadata, no column filter → valid
+    SegmentZKMetadata seg0 = new SegmentZKMetadata("seg0");
+
+    // seg1: single partition per column, no column filter → valid
+    SegmentZKMetadata seg1 = new SegmentZKMetadata("seg1");
+    seg1.getSimpleFields().put(CommonConstants.Segment.PARTITION_METADATA,
+        "{\"columnPartitionMap\":{\"col\":{\"functionName\":\"Modulo\",\"numPartitions\":4,\"partitions\":[0]}}}");
+
+    // seg2: multiple partitions for a column, no column filter → invalid
+    SegmentZKMetadata seg2 = new SegmentZKMetadata("seg2");
+    seg2.getSimpleFields().put(CommonConstants.Segment.PARTITION_METADATA,
+        "{\"columnPartitionMap\":{\"col\":{\"functionName\":\"Modulo\",\"numPartitions\":4,\"partitions\":[0,1]}}}");
+
+    // seg3: malformed JSON → invalid
+    SegmentZKMetadata seg3 = new SegmentZKMetadata("seg3");
+    seg3.getSimpleFields().put(CommonConstants.Segment.PARTITION_METADATA, "not-valid-json");
+
+    when(_pinotHelixResourceManager.getSegmentsZKMetadata(tableNameWithType))
+        .thenReturn(List.of(seg0, seg1, seg2, seg3));
+
+    // no column filter: seg0 (null) is valid, seg1 is valid, seg2 (multi-partition) and seg3 (malformed) are invalid
+    Map<String, String> result =
+        _pinotSegmentRestletResource.getSegmentsWithInvalidPartitionMetadata(tableName, "OFFLINE", null, null);
+    assertEquals(result.size(), 2);
+    assertTrue(result.containsKey("seg2"));
+    assertTrue(result.containsKey("seg3"));
+  }
+
+  @Test
+  public void testGetSegmentsWithInvalidPartitionMetadataWithColumnFilter()
+      throws TableNotFoundException {
+    String tableName = "testTable2";
+    String tableNameWithType = "testTable2_OFFLINE";
+    when(_pinotHelixResourceManager.getExistingTableNamesWithType(eq(tableName), any()))
+        .thenReturn(List.of(tableNameWithType));
+
+    // seg0: null partition metadata, column specified → invalid
+    SegmentZKMetadata seg0 = new SegmentZKMetadata("seg0");
+
+    // seg1: single partition for the specified column → valid
+    SegmentZKMetadata seg1 = new SegmentZKMetadata("seg1");
+    seg1.getSimpleFields().put(CommonConstants.Segment.PARTITION_METADATA,
+        "{\"columnPartitionMap\":{\"col\":{\"functionName\":\"Modulo\",\"numPartitions\":4,\"partitions\":[2]}}}");
+
+    // seg2: multiple partitions for the specified column → invalid
+    SegmentZKMetadata seg2 = new SegmentZKMetadata("seg2");
+    seg2.getSimpleFields().put(CommonConstants.Segment.PARTITION_METADATA,
+        "{\"columnPartitionMap\":{\"col\":{\"functionName\":\"Modulo\",\"numPartitions\":4,\"partitions\":[0,1]}}}");
+
+    // seg3: specified column not present in partition metadata → invalid
+    SegmentZKMetadata seg3 = new SegmentZKMetadata("seg3");
+    seg3.getSimpleFields().put(CommonConstants.Segment.PARTITION_METADATA,
+        "{\"columnPartitionMap\":{\"otherCol\":{\"functionName\":\"Modulo\",\"numPartitions\":4,\"partitions\":[0]}}}");
+
+    when(_pinotHelixResourceManager.getSegmentsZKMetadata(tableNameWithType))
+        .thenReturn(List.of(seg0, seg1, seg2, seg3));
+
+    // with column filter "col": seg0 (null metadata), seg2 (multi-partition), seg3 (column absent) are invalid
+    Map<String, String> result =
+        _pinotSegmentRestletResource.getSegmentsWithInvalidPartitionMetadata(tableName, "OFFLINE", "col", null);
+    assertEquals(result.size(), 3);
+    assertTrue(result.containsKey("seg0"));
+    assertTrue(result.containsKey("seg2"));
+    assertTrue(result.containsKey("seg3"));
+  }
+
+  /// 1 segment x 3 replicas without columns is 3 entries. Every case is rejected before any server is contacted.
+  @Test
+  public void testGetServerMetadataEntryLimits()
+      throws Exception {
+    ControllerConf controllerConf = new ControllerConf();
+    controllerConf.setProperty(ControllerConf.SEGMENT_METADATA_DEFAULT_ENTRY_LIMIT, 2);
+    controllerConf.setProperty(ControllerConf.SEGMENT_METADATA_MAX_ENTRY_LIMIT, 10);
+    _pinotSegmentRestletResource._controllerConf = controllerConf;
+    when(_pinotHelixResourceManager.getExistingTableNamesWithType(eq("testTable"), any()))
+        .thenReturn(List.of("testTable_OFFLINE"));
+    when(_pinotHelixResourceManager.getServerToSegmentsMap("testTable_OFFLINE"))
+        .thenReturn(Map.of("server0", List.of("seg0"), "server1", List.of("seg0"), "server2", List.of("seg0")));
+
+    // Omitted: the configured default applies
+    assertServerMetadataRejected(null, "above the limit of 2");
+    // Explicit: overrides the default, so a smaller value applies too
+    assertServerMetadataRejected(1, "above the limit of 1");
+    // Explicit: must be positive and at most the configured max
+    assertServerMetadataRejected(0, ControllerConf.SEGMENT_METADATA_MAX_ENTRY_LIMIT);
+    assertServerMetadataRejected(11, ControllerConf.SEGMENT_METADATA_MAX_ENTRY_LIMIT);
+    verify(_pinotHelixResourceManager, never()).getDataInstanceAdminEndpoints(anySet());
+  }
+
+  /// 1 segment x 3 replicas without columns is 3 entries. An explicit maxEntries above the configured default and
+  /// equal to the configured max is accepted, so the max is inclusive.
+  @Test
+  public void testGetServerMetadataAtMaxEntryLimit()
+      throws Exception {
+    ControllerConf controllerConf = new ControllerConf();
+    controllerConf.setProperty(ControllerConf.SEGMENT_METADATA_DEFAULT_ENTRY_LIMIT, 2);
+    controllerConf.setProperty(ControllerConf.SEGMENT_METADATA_MAX_ENTRY_LIMIT, 3);
+    _pinotSegmentRestletResource._controllerConf = controllerConf;
+    ExecutorService executor = Executors.newFixedThreadPool(3);
+    PoolingHttpClientConnectionManager connectionManager = new PoolingHttpClientConnectionManager();
+    _pinotSegmentRestletResource._executor = executor;
+    _pinotSegmentRestletResource._connectionManager = connectionManager;
+    List<HttpServer> httpServers = new ArrayList<>();
+    try {
+      BiMap<String, String> serverToEndpoint = HashBiMap.create();
+      for (String server : List.of("server0", "server1", "server2")) {
+        HttpServer httpServer = startServer("seg0");
+        httpServers.add(httpServer);
+        serverToEndpoint.put(server, "http://localhost:" + httpServer.getAddress().getPort());
+      }
+      when(_pinotHelixResourceManager.getExistingTableNamesWithType(eq("testTable"), any()))
+          .thenReturn(List.of("testTable_OFFLINE"));
+      when(_pinotHelixResourceManager.getServerToSegmentsMap("testTable_OFFLINE"))
+          .thenReturn(Map.of("server0", List.of("seg0"), "server1", List.of("seg0"), "server2", List.of("seg0")));
+      when(_pinotHelixResourceManager.getDataInstanceAdminEndpoints(anySet())).thenReturn(serverToEndpoint);
+
+      String metadata = _pinotSegmentRestletResource.getServerMetadata("testTable", "OFFLINE", List.of(), List.of(),
+          3, mock(HttpHeaders.class));
+
+      assertEquals(JsonUtils.stringToJsonNode(metadata).get("seg0").get("segmentName").asText(), "seg0");
+    } finally {
+      httpServers.forEach(server -> server.stop(0));
+      executor.shutdownNow();
+      connectionManager.close();
+    }
+  }
+
+  /// Starts a fake server whose table-level metadata endpoint returns metadata for the given segment.
+  private static HttpServer startServer(String segment)
+      throws IOException {
+    byte[] body = JsonUtils.objectToString(
+            JsonUtils.newObjectNode().set(segment, JsonUtils.newObjectNode().put("segmentName", segment)))
+        .getBytes(StandardCharsets.UTF_8);
+    HttpServer httpServer = HttpServer.create(new InetSocketAddress("localhost", 0), 0);
+    httpServer.createContext("/tables/testTable_OFFLINE/segments/metadata", exchange -> {
+      exchange.sendResponseHeaders(200, body.length);
+      try (OutputStream out = exchange.getResponseBody()) {
+        out.write(body);
+      }
+    });
+    httpServer.start();
+    return httpServer;
+  }
+
+  private void assertServerMetadataRejected(@Nullable Integer maxEntries, String expectedMessage) {
+    ControllerApplicationException e = expectThrows(ControllerApplicationException.class,
+        () -> _pinotSegmentRestletResource.getServerMetadata("testTable", "OFFLINE", List.of(), List.of(), maxEntries,
+            mock(HttpHeaders.class)));
+    assertEquals(e.getResponse().getStatus(), Response.Status.BAD_REQUEST.getStatusCode());
+    assertTrue(e.getMessage().contains(expectedMessage), e.getMessage());
   }
 
   private List<String> getSegmentForPartition(String tableName, int partitionID, int sequenceNumberOffset,

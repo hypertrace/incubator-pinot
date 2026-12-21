@@ -20,9 +20,9 @@ package org.apache.pinot.core.operator.query;
 
 import com.google.common.base.CaseFormat;
 import java.util.ArrayList;
-import java.util.Collections;
 import java.util.List;
 import java.util.stream.Collectors;
+import javax.annotation.Nullable;
 import org.apache.pinot.common.request.context.ExpressionContext;
 import org.apache.pinot.common.utils.DataSchema;
 import org.apache.pinot.core.common.BlockValSet;
@@ -31,6 +31,7 @@ import org.apache.pinot.core.common.RowBasedBlockValueFetcher;
 import org.apache.pinot.core.operator.BaseOperator;
 import org.apache.pinot.core.operator.BaseProjectOperator;
 import org.apache.pinot.core.operator.ColumnContext;
+import org.apache.pinot.core.operator.DocIdSetOperator;
 import org.apache.pinot.core.operator.ExecutionStatistics;
 import org.apache.pinot.core.operator.ExplainAttributeBuilder;
 import org.apache.pinot.core.operator.blocks.ValueBlock;
@@ -38,6 +39,7 @@ import org.apache.pinot.core.operator.blocks.results.SelectionResultsBlock;
 import org.apache.pinot.core.query.request.context.QueryContext;
 import org.apache.pinot.core.query.selection.SelectionOperatorUtils;
 import org.apache.pinot.segment.spi.IndexSegment;
+import org.apache.pinot.spi.query.QueryScanCostContext;
 import org.roaringbitmap.RoaringBitmap;
 
 
@@ -48,6 +50,8 @@ public class SelectionOnlyOperator extends BaseOperator<SelectionResultsBlock> {
   private final QueryContext _queryContext;
   private final boolean _nullHandlingEnabled;
   private final BaseProjectOperator<?> _projectOperator;
+  @Nullable
+  private final DocIdSetOperator _docIdSetOperator;
   private final List<ExpressionContext> _expressions;
   private final BlockValSet[] _blockValSets;
   private final DataSchema _dataSchema;
@@ -59,10 +63,20 @@ public class SelectionOnlyOperator extends BaseOperator<SelectionResultsBlock> {
 
   public SelectionOnlyOperator(IndexSegment indexSegment, QueryContext queryContext,
       List<ExpressionContext> expressions, BaseProjectOperator<?> projectOperator) {
+    this(indexSegment, queryContext, expressions, projectOperator, null);
+  }
+
+  /// @param docIdSetOperator the operator that reads the matching documents under `projectOperator`. This operator
+  ///                         closes it once it has its rows, so that a lazy filter releases its scan readers when the
+  ///                         LIMIT stops the selection early. `null` when the caller closes it.
+  public SelectionOnlyOperator(IndexSegment indexSegment, QueryContext queryContext,
+      List<ExpressionContext> expressions, BaseProjectOperator<?> projectOperator,
+      @Nullable DocIdSetOperator docIdSetOperator) {
     _indexSegment = indexSegment;
     _queryContext = queryContext;
     _nullHandlingEnabled = queryContext.isNullHandlingEnabled();
     _projectOperator = projectOperator;
+    _docIdSetOperator = docIdSetOperator;
     _expressions = expressions;
 
     int numExpressions = expressions.size();
@@ -113,6 +127,12 @@ public class SelectionOnlyOperator extends BaseOperator<SelectionResultsBlock> {
 
   @Override
   protected SelectionResultsBlock getNextBlock() {
+    try (DocIdSetOperator ignored = _docIdSetOperator) {
+      return collectRows();
+    }
+  }
+
+  private SelectionResultsBlock collectRows() {
     ValueBlock valueBlock;
     while ((valueBlock = _projectOperator.nextBlock()) != null) {
       int numExpressions = _expressions.size();
@@ -124,6 +144,12 @@ public class SelectionOnlyOperator extends BaseOperator<SelectionResultsBlock> {
       int numDocsToAdd = Math.min(_numRowsToKeep - _rows.size(), valueBlock.getNumDocs());
       _rows.ensureCapacity(_rows.size() + numDocsToAdd);
       _numDocsScanned += numDocsToAdd;
+      QueryScanCostContext scanCost = getScanCostContext();
+      if (scanCost != null) {
+        scanCost.addDocsScanned(numDocsToAdd);
+        scanCost.addEntriesScannedPostFilter(
+            (long) numDocsToAdd * _projectOperator.getNumColumnsProjected());
+      }
       if (_nullHandlingEnabled) {
         for (int i = 0; i < numExpressions; i++) {
           _nullBitmaps[i] = _blockValSets[i].getNullBitmap();
@@ -152,7 +178,7 @@ public class SelectionOnlyOperator extends BaseOperator<SelectionResultsBlock> {
 
   @Override
   public List<Operator> getChildOperators() {
-    return Collections.singletonList(_projectOperator);
+    return List.of(_projectOperator);
   }
 
   @Override

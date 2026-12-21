@@ -29,29 +29,30 @@ import java.util.stream.Stream;
 import org.apache.pinot.query.planner.physical.DispatchablePlanFragment;
 import org.apache.pinot.query.planner.physical.DispatchableSubPlan;
 import org.apache.pinot.query.planner.plannode.AggregateNode;
+import org.apache.pinot.query.planner.plannode.EnrichedJoinNode;
 import org.apache.pinot.query.planner.plannode.ExchangeNode;
 import org.apache.pinot.query.planner.plannode.ExplainedNode;
 import org.apache.pinot.query.planner.plannode.FilterNode;
 import org.apache.pinot.query.planner.plannode.JoinNode;
 import org.apache.pinot.query.planner.plannode.MailboxReceiveNode;
 import org.apache.pinot.query.planner.plannode.MailboxSendNode;
+import org.apache.pinot.query.planner.plannode.MvAggregateNode;
 import org.apache.pinot.query.planner.plannode.PlanNode;
 import org.apache.pinot.query.planner.plannode.PlanNodeVisitor;
 import org.apache.pinot.query.planner.plannode.ProjectNode;
 import org.apache.pinot.query.planner.plannode.SetOpNode;
 import org.apache.pinot.query.planner.plannode.SortNode;
 import org.apache.pinot.query.planner.plannode.TableScanNode;
+import org.apache.pinot.query.planner.plannode.UnnestNode;
 import org.apache.pinot.query.planner.plannode.ValueNode;
 import org.apache.pinot.query.planner.plannode.WindowNode;
 import org.apache.pinot.query.routing.MailboxInfo;
 import org.apache.pinot.query.routing.QueryServerInstance;
 
 
-/**
- * A visitor that converts a {@code QueryPlan} into a human-readable string representation.
- *
- * <p>It is getting used for getting the physical plan of the query.</p>
- */
+/// A visitor that converts a `QueryPlan` into a human-readable string representation.
+///
+/// It is getting used for getting the physical plan of the query.
 public class PhysicalExplainPlanVisitor implements PlanNodeVisitor<StringBuilder, PhysicalExplainPlanVisitor.Context> {
 
   private final DispatchableSubPlan _dispatchableSubPlan;
@@ -60,12 +61,10 @@ public class PhysicalExplainPlanVisitor implements PlanNodeVisitor<StringBuilder
     _dispatchableSubPlan = dispatchableSubPlan;
   }
 
-  /**
-   * Explains the query plan.
-   *
-   * @param dispatchableSubPlan the queryPlan to explain
-   * @return a String representation of the query plan tree
-   */
+  /// Explains the query plan.
+  ///
+  /// @param dispatchableSubPlan the queryPlan to explain
+  /// @return a String representation of the query plan tree
   public static String explain(DispatchableSubPlan dispatchableSubPlan) {
     if (dispatchableSubPlan.getQueryStageMap().isEmpty()) {
       return "EMPTY";
@@ -79,18 +78,16 @@ public class PhysicalExplainPlanVisitor implements PlanNodeVisitor<StringBuilder
         dispatchableSubPlan.getQueryStageMap().get(0).getPlanFragment().getFragmentRoot(), rootServer);
   }
 
-  /**
-   * Explains the query plan from a specific point in the subtree, taking {@code rootServer}
-   * as the node that is executing this sub-tree. This is helpful for debugging what is happening
-   * at a given point in time (for example, printing the tree that will be executed on a
-   * local node right before it is executed).
-   *
-   * @param dispatchableSubPlan the entire query plan, including non-executed portions
-   * @param node the node to begin traversal
-   * @param rootServer the server instance that is executing this plan (should execute {@code node})
-   *
-   * @return a query plan associated with
-   */
+  /// Explains the query plan from a specific point in the subtree, taking `rootServer`
+  /// as the node that is executing this sub-tree. This is helpful for debugging what is happening
+  /// at a given point in time (for example, printing the tree that will be executed on a
+  /// local node right before it is executed).
+  ///
+  /// @param dispatchableSubPlan the entire query plan, including non-executed portions
+  /// @param node the node to begin traversal
+  /// @param rootServer the server instance that is executing this plan (should execute `node`)
+  ///
+  /// @return a query plan associated with
   public static String explainFrom(DispatchableSubPlan dispatchableSubPlan, PlanNode node,
       QueryServerInstance rootServer) {
     final PhysicalExplainPlanVisitor visitor = new PhysicalExplainPlanVisitor(dispatchableSubPlan);
@@ -99,15 +96,13 @@ public class PhysicalExplainPlanVisitor implements PlanNodeVisitor<StringBuilder
         .toString();
   }
 
-  /**
-   * This wrapper prints out contextual info from {@link Context} before invoking {@link PlanNode#explain()}.
-   * The format of the contextual info is always:
-   *   "`PREFIX`[`FRAGMENT_ID`]@`HOSTNAME`:`PORT`|[`WORKER_ID`(s)] `EXPLAIN`"
-   *
-   * @param node the {@link PlanNode} to be explained
-   * @param context the {@link Context} to be wrapped in front ot plan node explain.
-   * @return stringify format of the explained result wrapped with contextual info.
-   */
+  /// This wrapper prints out contextual info from [Context] before invoking [PlanNode#explain()].
+  /// The format of the contextual info is always:
+  ///   "`PREFIX`\[`FRAGMENT_ID`\]@`HOSTNAME`:`PORT`|\[`WORKER_ID`(s)\] `EXPLAIN`"
+  ///
+  /// @param node the [PlanNode] to be explained
+  /// @param context the [Context] to be wrapped in front ot plan node explain.
+  /// @return stringify format of the explained result wrapped with contextual info.
   private StringBuilder appendInfo(PlanNode node, Context context) {
     int stageId = node.getStageId();
     context._builder
@@ -167,6 +162,15 @@ public class PhysicalExplainPlanVisitor implements PlanNodeVisitor<StringBuilder
     return context._builder;
   }
 
+  @Deprecated(forRemoval = true, since = "1.6.0")
+  @Override
+  public StringBuilder visitEnrichedJoin(EnrichedJoinNode node, Context context) {
+    appendInfo(node, context).append('\n');
+    node.getInputs().get(0).visit(this, context.next(true, context._host, context._workerId));
+    node.getInputs().get(1).visit(this, context.next(false, context._host, context._workerId));
+    return context._builder;
+  }
+
   @Override
   public StringBuilder visitMailboxReceive(MailboxReceiveNode node, Context context) {
     appendInfo(node, context).append('\n');
@@ -203,15 +207,13 @@ public class PhysicalExplainPlanVisitor implements PlanNodeVisitor<StringBuilder
     return node.getInputs().get(0).visit(this, context.next(false, context._host, context._workerId));
   }
 
-  /**
-   * Print out mailbox sending info.
-   *
-   * Noted that when print out mailbox sending info. the receiving side follows the contextual info format defined in
-   * {@link PhysicalExplainPlanVisitor#appendInfo(PlanNode, Context)}.
-   *
-   * e.g. the RECEIVERs are printed as:
-   *   "{[`FRAGMENT_ID`]@`HOSTNAME`:`PORT`|[`WORKER_ID`(s)]}" and are comma-separated.
-   */
+  /// Print out mailbox sending info.
+  ///
+  /// Noted that when print out mailbox sending info. the receiving side follows the contextual info format defined in
+  /// [PhysicalExplainPlanVisitor#appendInfo(PlanNode, Context)].
+  ///
+  /// e.g. the RECEIVERs are printed as:
+  ///   "{\[`FRAGMENT_ID`\]@`HOSTNAME`:`PORT`|\[`WORKER_ID`(s)\]}" and are comma-separated.
   private StringBuilder appendMailboxSend(MailboxSendNode node, Context context) {
     appendInfo(node, context);
 
@@ -263,6 +265,16 @@ public class PhysicalExplainPlanVisitor implements PlanNodeVisitor<StringBuilder
   @Override
   public StringBuilder visitExplained(ExplainedNode node, Context context) {
     return appendInfo(node, context);
+  }
+
+  @Override
+  public StringBuilder visitUnnest(UnnestNode node, Context context) {
+    return visitSimpleNode(node, context);
+  }
+
+  @Override
+  public StringBuilder visitMvAggregate(MvAggregateNode node, Context context) {
+    return visitSimpleNode(node, context);
   }
 
   static class Context {

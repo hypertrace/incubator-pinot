@@ -19,11 +19,12 @@
 package org.apache.pinot.segment.local.aggregator;
 
 import com.google.common.annotations.VisibleForTesting;
+import java.lang.foreign.MemorySegment;
 import java.util.List;
+import javax.annotation.Nullable;
 import org.apache.datasketches.cpc.CpcSketch;
 import org.apache.datasketches.cpc.CpcUnion;
 import org.apache.pinot.common.request.context.ExpressionContext;
-import org.apache.pinot.segment.local.utils.CustomSerDeUtils;
 import org.apache.pinot.segment.spi.AggregationFunctionType;
 import org.apache.pinot.spi.data.FieldSpec.DataType;
 import org.apache.pinot.spi.utils.CommonConstants;
@@ -54,15 +55,22 @@ public class DistinctCountCPCSketchValueAggregator implements ValueAggregator<Ob
   }
 
   @Override
-  public Object getInitialAggregatedValue(Object rawValue) {
+  public Object getInitialAggregatedValue(@Nullable Object rawValue) {
     CpcUnion cpcUnion = new CpcUnion(_lgK);
+    if (rawValue == null) {
+      return cpcUnion;
+    }
     if (rawValue instanceof byte[]) { // Serialized Sketch
       byte[] bytes = (byte[]) rawValue;
-      cpcUnion.update(deserializeAggregatedValue(bytes));
+      if (bytes.length > 0) {
+        cpcUnion.update(deserializeAggregatedValue(bytes));
+      }
     } else if (rawValue instanceof byte[][]) { // Multiple Serialized Sketches
       byte[][] serializedSketches = (byte[][]) rawValue;
       for (byte[] bytes : serializedSketches) {
-        cpcUnion.update(deserializeAggregatedValue(bytes));
+        if (bytes.length > 0) {
+          cpcUnion.update(deserializeAggregatedValue(bytes));
+        }
       }
     } else {
       CpcSketch pristineSketch = empty();
@@ -77,8 +85,10 @@ public class DistinctCountCPCSketchValueAggregator implements ValueAggregator<Ob
     CpcUnion cpcUnion = extractUnion(aggregatedValue);
     if (rawValue instanceof byte[]) {
       byte[] bytes = (byte[]) rawValue;
-      CpcSketch sketch = deserializeAggregatedValue(bytes);
-      cpcUnion.update(sketch);
+      if (bytes.length > 0) {
+        CpcSketch sketch = deserializeAggregatedValue(bytes);
+        cpcUnion.update(sketch);
+      }
     } else {
       CpcSketch pristineSketch = empty();
       addObjectToSketch(rawValue, pristineSketch);
@@ -101,6 +111,11 @@ public class DistinctCountCPCSketchValueAggregator implements ValueAggregator<Ob
   }
 
   @Override
+  public boolean isAggregatedValueFixedSize() {
+    return true;
+  }
+
+  @Override
   public int getMaxAggregatedValueByteSize() {
     return CpcSketch.getMaxSerializedBytes(_lgK);
   }
@@ -108,32 +123,17 @@ public class DistinctCountCPCSketchValueAggregator implements ValueAggregator<Ob
   @Override
   public byte[] serializeAggregatedValue(Object value) {
     CpcSketch sketch = extractSketch(value);
-    return CustomSerDeUtils.DATA_SKETCH_CPC_SER_DE.serialize(sketch);
+    return sketch.toByteArray();
   }
 
   @Override
   public CpcSketch deserializeAggregatedValue(byte[] bytes) {
-    return CustomSerDeUtils.DATA_SKETCH_CPC_SER_DE.deserialize(bytes);
+    return CpcSketch.heapify(MemorySegment.ofArray(bytes));
   }
 
   @VisibleForTesting
   public int getLgK() {
     return _lgK;
-  }
-
-  private CpcSketch union(CpcSketch left, CpcSketch right) {
-    if (left == null && right == null) {
-      return empty();
-    } else if (left == null) {
-      return right;
-    } else if (right == null) {
-      return left;
-    }
-
-    CpcUnion union = new CpcUnion(_lgK);
-    union.update(left);
-    union.update(right);
-    return union.getResult();
   }
 
   private void addObjectToSketch(Object rawValue, CpcSketch sketch) {

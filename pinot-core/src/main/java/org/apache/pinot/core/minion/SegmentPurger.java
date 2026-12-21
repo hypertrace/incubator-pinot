@@ -23,13 +23,17 @@ import com.google.common.base.Preconditions;
 import java.io.File;
 import java.io.IOException;
 import java.util.Set;
+import java.util.function.Supplier;
 import javax.annotation.Nullable;
 import org.apache.commons.lang3.StringUtils;
-import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriverImpl;
+import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriver;
 import org.apache.pinot.segment.local.segment.readers.PinotSegmentRecordReader;
 import org.apache.pinot.segment.spi.creator.SegmentGeneratorConfig;
 import org.apache.pinot.segment.spi.creator.SegmentGeneratorCustomConfigs;
 import org.apache.pinot.segment.spi.index.metadata.SegmentMetadataImpl;
+import org.apache.pinot.segment.spi.utils.SegmentMetadataUtils;
+import org.apache.pinot.spi.config.instance.InstanceType;
+import org.apache.pinot.spi.config.table.SegmentZKPropsConfig;
 import org.apache.pinot.spi.config.table.TableConfig;
 import org.apache.pinot.spi.data.Schema;
 import org.apache.pinot.spi.data.readers.GenericRow;
@@ -40,10 +44,8 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 
-/**
- * The <code>SegmentPurger</code> class takes a segment and purges/modifies its records and generate a new segment with
- * the remaining modified records.
- */
+/// The `SegmentPurger` class takes a segment and purges/modifies its records and generate a new segment with
+/// the remaining modified records.
 public class SegmentPurger {
   private static final Logger LOGGER = LoggerFactory.getLogger(SegmentPurger.class);
 
@@ -54,6 +56,7 @@ public class SegmentPurger {
   private final RecordPurger _recordPurger;
   private final RecordModifier _recordModifier;
   private final SegmentGeneratorCustomConfigs _segmentGeneratorCustomConfigs;
+  private final Supplier<SegmentZKPropsConfig> _streamOffsetsSupplier;
   private SegmentGeneratorConfig _segmentGeneratorConfig;
   private int _numRecordsPurged;
   private int _numRecordsModified;
@@ -61,6 +64,21 @@ public class SegmentPurger {
   public SegmentPurger(File indexDir, File workingDir, TableConfig tableConfig, Schema schema,
       @Nullable RecordPurger recordPurger, @Nullable RecordModifier recordModifier,
       @Nullable SegmentGeneratorCustomConfigs segmentGeneratorCustomConfigs) {
+    this(indexDir, workingDir, tableConfig, schema, recordPurger, recordModifier, segmentGeneratorCustomConfigs, null);
+  }
+
+  /// Creates a purger that can be given the stream offsets to keep in the purged segment.
+  ///
+  /// @param streamOffsetsSupplier Supplies the stream start/end offsets to keep in the purged segment, which are
+  ///                              preferred over the ones recorded in the original segment. `null` if there are
+  ///                              none, in which case the ones recorded in the original segment are kept, same as
+  ///                              when it supplies `null` or only one of the offsets. It is only asked when a
+  ///                              segment is rebuilt under the same name, so that an expensive lookup is not paid
+  ///                              for a segment that is left as is.
+  public SegmentPurger(File indexDir, File workingDir, TableConfig tableConfig, Schema schema,
+      @Nullable RecordPurger recordPurger, @Nullable RecordModifier recordModifier,
+      @Nullable SegmentGeneratorCustomConfigs segmentGeneratorCustomConfigs,
+      @Nullable Supplier<SegmentZKPropsConfig> streamOffsetsSupplier) {
     Preconditions.checkArgument(recordPurger != null || recordModifier != null,
         "At least one of record purger and modifier should be non-null");
     _indexDir = indexDir;
@@ -70,6 +88,7 @@ public class SegmentPurger {
     _recordPurger = recordPurger;
     _recordModifier = recordModifier;
     _segmentGeneratorCustomConfigs = segmentGeneratorCustomConfigs;
+    _streamOffsetsSupplier = streamOffsetsSupplier;
   }
 
   public File purgeSegment()
@@ -106,9 +125,24 @@ public class SegmentPurger {
         _segmentGeneratorConfig.setSegmentTimeUnit(segmentMetadata.getTimeUnit());
       }
 
-      SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
+      // The stream start/end offsets are not derived from the data, so they are lost unless carried over to the
+      // rebuilt segment. Keep them when the segment name is kept, so that the rebuilt segment still describes the
+      // stream range it was consumed from, which a segment with LLC segment name needs in order to be uploaded as a
+      // new segment (e.g. to another table). A renamed segment is a different segment, so it does not inherit them.
+      // The offsets supplied by the caller are preferred over the ones recorded in the original segment, and the
+      // purge fails before the purged segment is uploaded if it would change them, see
+      // SegmentMetadataUtils.resolveStreamOffsetsForRewrite().
+      if (segmentName.equals(_segmentGeneratorConfig.getSegmentName())) {
+        SegmentZKPropsConfig preferredOffsets = _streamOffsetsSupplier != null ? _streamOffsetsSupplier.get() : null;
+        SegmentZKPropsConfig streamOffsets =
+            SegmentMetadataUtils.resolveStreamOffsetsForRewrite(segmentMetadata, preferredOffsets);
+        if (streamOffsets != null) {
+          _segmentGeneratorConfig.setSegmentZKPropsConfig(streamOffsets);
+        }
+      }
+
       purgeRecordReader.rewind();
-      driver.init(_segmentGeneratorConfig, purgeRecordReader);
+      SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(_segmentGeneratorConfig, purgeRecordReader);
       driver.build();
     }
 
@@ -121,6 +155,7 @@ public class SegmentPurger {
   @VisibleForTesting
   void initSegmentGeneratorConfig(String segmentName) {
     _segmentGeneratorConfig = new SegmentGeneratorConfig(_tableConfig, _schema);
+    _segmentGeneratorConfig.setInstanceType(InstanceType.MINION);
     _segmentGeneratorConfig.setOutDir(_workingDir.getPath());
 
     if (_segmentGeneratorCustomConfigs != null && StringUtils.isNotEmpty(
@@ -240,54 +275,36 @@ public class SegmentPurger {
     }
   }
 
-  /**
-   * Factory for {@link RecordPurger}
-   */
+  /// Factory for [RecordPurger]
   public interface RecordPurgerFactory {
 
-    /**
-     * Get the {@link RecordPurger} for the given table.
-     */
+    /// Get the [RecordPurger] for the given table.
     RecordPurger getRecordPurger(String rawTableName);
 
-    /**
-     * Get the {@link RecordPurger} associated with the given taskConfig, tableConfig and tableSchema
-     */
+    /// Get the [RecordPurger] associated with the given taskConfig, tableConfig and tableSchema
     default RecordPurger getRecordPurger(PinotTaskConfig taskConfig, TableConfig tableConfig, Schema tableSchema) {
       return getRecordPurger(TableNameBuilder.extractRawTableName(tableConfig.getTableName()));
     }
   }
 
-  /**
-   * Purger for each {@link GenericRow} record.
-   */
+  /// Purger for each [GenericRow] record.
   public interface RecordPurger {
 
-    /**
-     * Return <code>true</code> if the record should be purged.
-     */
+    /// Return `true` if the record should be purged.
     boolean shouldPurge(GenericRow row);
   }
 
-  /**
-   * Factory for {@link RecordModifier}
-   */
+  /// Factory for [RecordModifier]
   public interface RecordModifierFactory {
 
-    /**
-     * Get the {@link RecordModifier} for the given table.
-     */
+    /// Get the [RecordModifier] for the given table.
     RecordModifier getRecordModifier(String rawTableName);
   }
 
-  /**
-   * Modifier for each {@link GenericRow} record.
-   */
+  /// Modifier for each [GenericRow] record.
   public interface RecordModifier {
 
-    /**
-     * Modify the record inplace, and return <code>true</code> if the record get modified.
-     */
+    /// Modify the record inplace, and return `true` if the record get modified.
     boolean modifyRecord(GenericRow row);
   }
 }

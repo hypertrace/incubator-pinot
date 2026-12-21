@@ -46,6 +46,7 @@ import org.apache.helix.tools.ClusterVerifiers.StrictMatchExternalViewVerifier;
 import org.apache.pinot.broker.broker.helix.HelixBrokerStarter;
 import org.apache.pinot.common.auth.AuthProviderUtils;
 import org.apache.pinot.common.utils.ZkStarter;
+import org.apache.pinot.common.utils.tls.ZooKeeperSslContextSupplier;
 import org.apache.pinot.controller.ControllerConf;
 import org.apache.pinot.controller.ControllerStarter;
 import org.apache.pinot.controller.helix.core.PinotHelixResourceManager;
@@ -71,6 +72,10 @@ public class PerfBenchmarkDriver {
   private static final long BROKER_TIMEOUT_MS = 60_000L;
   private static final String BROKER_QUERY_PATH = "/query/sql";
 
+  static {
+    ZooKeeperSslContextSupplier.initialize();
+  }
+
   private final PerfBenchmarkDriverConf _conf;
   private final String _zkAddress;
   private final String _clusterName;
@@ -93,7 +98,6 @@ public class PerfBenchmarkDriver {
 
   // TODO: read from configuration.
   private final int _numReplicas = 1;
-  private final String _segmentAssignmentStrategy = "BalanceNumSegmentAssignmentStrategy";
   private final String _brokerTenantName = "DefaultTenant";
   private final String _serverTenantName = "DefaultTenant";
 
@@ -212,7 +216,7 @@ public class PerfBenchmarkDriver {
   private Map<String, Object> getControllerProperties() {
     Map<String, Object> properties = new HashMap<>();
     properties.put(CommonConstants.Helix.CONFIG_OF_CLUSTER_NAME, _clusterName);
-    properties.put(CommonConstants.Helix.CONFIG_OF_ZOOKEEPR_SERVER, _zkAddress);
+    properties.put(CommonConstants.Helix.CONFIG_OF_ZOOKEEPER_SERVER, _zkAddress);
     properties.put(ControllerConf.CONTROLLER_HOST, _controllerHost);
     properties.put(ControllerConf.CONTROLLER_PORT, String.valueOf(_controllerPort));
     properties.put(ControllerConf.DATA_DIR, _controllerDataDir);
@@ -247,7 +251,7 @@ public class PerfBenchmarkDriver {
     properties.put(CommonConstants.Broker.CONFIG_OF_BROKER_ID, brokerInstanceName);
     properties.put(CommonConstants.Broker.CONFIG_OF_BROKER_TIMEOUT_MS, BROKER_TIMEOUT_MS);
     properties.put(CommonConstants.Helix.CONFIG_OF_CLUSTER_NAME, _clusterName);
-    properties.put(CommonConstants.Helix.CONFIG_OF_ZOOKEEPR_SERVER, _zkAddress);
+    properties.put(CommonConstants.Helix.CONFIG_OF_ZOOKEEPER_SERVER, _zkAddress);
 
     LOGGER.info("Starting broker instance: {}", brokerInstanceName);
 
@@ -269,7 +273,7 @@ public class PerfBenchmarkDriver {
     properties.put(CommonConstants.Helix.KEY_OF_SERVER_NETTY_HOST, "localhost");
     properties.put(CommonConstants.Server.CONFIG_OF_INSTANCE_ID, _serverInstanceName);
     properties.put(CommonConstants.Helix.CONFIG_OF_CLUSTER_NAME, _clusterName);
-    properties.put(CommonConstants.Helix.CONFIG_OF_ZOOKEEPR_SERVER, _zkAddress);
+    properties.put(CommonConstants.Helix.CONFIG_OF_ZOOKEEPER_SERVER, _zkAddress);
     if (_segmentFormatVersion != null) {
       properties.put(CommonConstants.Server.CONFIG_OF_SEGMENT_FORMAT_VERSION, _segmentFormatVersion);
     }
@@ -310,9 +314,7 @@ public class PerfBenchmarkDriver {
     }
   }
 
-  /**
-   * Register and connect to Helix cluster as Spectator role.
-   */
+  /// Register and connect to Helix cluster as Spectator role.
   private HelixManager registerAndConnectAsHelixSpectator(String instanceId) {
     HelixManager helixManager =
         HelixManagerFactory.getZKHelixManager(_clusterName, instanceId, InstanceType.SPECTATOR, _zkAddress);
@@ -345,18 +347,16 @@ public class PerfBenchmarkDriver {
   public void configureTable(String tableName, List<String> invertedIndexColumns, List<String> bloomFilterColumns)
       throws Exception {
     TableConfig tableConfig = new TableConfigBuilder(TableType.OFFLINE).setTableName(tableName)
-        .setSegmentAssignmentStrategy(_segmentAssignmentStrategy).setNumReplicas(_numReplicas)
+        .setNumReplicas(_numReplicas)
         .setBrokerTenant(_brokerTenantName).setServerTenant(_serverTenantName).setLoadMode(_loadMode)
         .setSegmentVersion(_segmentFormatVersion).setInvertedIndexColumns(invertedIndexColumns)
         .setBloomFilterColumns(bloomFilterColumns).build();
     _helixResourceManager.addTable(tableConfig);
   }
 
-  /**
-   * Add segment while segment data is already in server data directory.
-   *
-   * @param segmentMetadata segment metadata.
-   */
+  /// Add segment while segment data is already in server data directory.
+  ///
+  /// @param segmentMetadata segment metadata.
   public void addSegment(String tableNameWithType, SegmentMetadata segmentMetadata) {
     _helixResourceManager.addNewSegment(tableNameWithType, segmentMetadata,
         "http://" + _controllerAddress + "/" + segmentMetadata.getName());
@@ -463,16 +463,14 @@ public class PerfBenchmarkDriver {
     }
   }
 
-  /**
-   * Start cluster components with default configuration.
-   *
-   * @param isStartZookeeper whether to start zookeeper.
-   * @param isStartController whether to start controller.
-   * @param isStartBroker whether to start broker.
-   * @param isStartServer whether to start server.
-   * @return perf benchmark driver.
-   * @throws Exception
-   */
+  /// Start cluster components with default configuration.
+  ///
+  /// @param isStartZookeeper whether to start zookeeper.
+  /// @param isStartController whether to start controller.
+  /// @param isStartBroker whether to start broker.
+  /// @param isStartServer whether to start server.
+  /// @return perf benchmark driver.
+  /// @throws Exception
   public static PerfBenchmarkDriver startComponents(boolean isStartZookeeper, boolean isStartController,
       boolean isStartBroker, boolean isStartServer, @Nullable String serverDataDir)
       throws Exception {

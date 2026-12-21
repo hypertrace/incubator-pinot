@@ -22,15 +22,15 @@ import org.apache.pinot.core.common.BlockDocIdIterator;
 import org.apache.pinot.segment.spi.Constants;
 
 
-/**
- * The {@code AndDocIdIterator} is the iterator for AndDocIdSet to perform AND on all child BlockDocIdIterators.
- * <p>It keeps calling {@link BlockDocIdIterator#advance(int)} to gather the common matching document ids from all child
- * BlockDocIdIterators until one of them hits the end.
- */
+/// The `AndDocIdIterator` is the iterator for AndDocIdSet to perform AND on all child BlockDocIdIterators.
+///
+/// It keeps calling [BlockDocIdIterator#advance(int)] to gather the common matching document ids from all child
+/// BlockDocIdIterators until one of them hits the end.
 public final class AndDocIdIterator implements BlockDocIdIterator {
   public final BlockDocIdIterator[] _docIdIterators;
 
   private int _nextDocId = 0;
+  private boolean _closed;
 
   public AndDocIdIterator(BlockDocIdIterator[] docIdIterators) {
     _docIdIterators = docIdIterators;
@@ -38,6 +38,9 @@ public final class AndDocIdIterator implements BlockDocIdIterator {
 
   @Override
   public int next() {
+    if (_closed) {
+      return Constants.EOF;
+    }
     int maxDocId = _nextDocId;
     int maxDocIdIndex = -1;
     int numDocIdIterators = _docIdIterators.length;
@@ -59,7 +62,7 @@ public final class AndDocIdIterator implements BlockDocIdIterator {
           index = 0;
         }
       } else {
-        closeIterators();
+        close();
         return Constants.EOF;
       }
     }
@@ -73,9 +76,12 @@ public final class AndDocIdIterator implements BlockDocIdIterator {
     return next();
   }
 
-  private void closeIterators() {
-    for (BlockDocIdIterator it : _docIdIterators) {
-      it.close();
+  /// Closes every child, for a consumer that stops before the end.
+  @Override
+  public void close() {
+    if (!_closed) {
+      _closed = true;
+      DocIdIteratorUtils.closeAll(_docIdIterators, _docIdIterators.length, null);
     }
   }
 }

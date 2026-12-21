@@ -30,7 +30,7 @@ import org.apache.pinot.core.common.Operator;
 import org.apache.pinot.core.operator.query.FastFilteredCountOperator;
 import org.apache.pinot.core.operator.query.SelectionOnlyOperator;
 import org.apache.pinot.segment.local.indexsegment.immutable.ImmutableSegmentLoader;
-import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriverImpl;
+import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriver;
 import org.apache.pinot.segment.local.segment.index.loader.IndexLoadingConfig;
 import org.apache.pinot.segment.local.segment.readers.GenericRowRecordReader;
 import org.apache.pinot.segment.spi.ImmutableSegment;
@@ -118,8 +118,8 @@ public class RangeQueriesTest extends BaseQueriesTest {
     segmentGeneratorConfig.setSegmentName(SEGMENT_NAME);
     segmentGeneratorConfig.setOutDir(INDEX_DIR.getPath());
 
-    SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
-    driver.init(segmentGeneratorConfig, new GenericRowRecordReader(records));
+    SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(segmentGeneratorConfig,
+        new GenericRowRecordReader(records));
     driver.build();
 
     _noDictionaryColumns = new HashSet<>(Arrays.asList(RAW_INT_COL, RAW_LONG_COL, RAW_FLOAT_COL, RAW_DOUBLE_COL));
@@ -319,9 +319,9 @@ public class RangeQueriesTest extends BaseQueriesTest {
     IndexLoadingConfig indexLoadingConfig = createIndexLoadingConfig();
 
     File indexDir = new File(INDEX_DIR, SEGMENT_NAME);
-    ImmutableSegment immutableSegment = reloadSegment(indexDir, indexLoadingConfig, SCHEMA);
-    _indexSegment = immutableSegment;
-    _indexSegments = Arrays.asList(immutableSegment, immutableSegment);
+    ImmutableSegment segment = ImmutableSegmentLoader.load(indexDir, indexLoadingConfig);
+    _indexSegment = segment;
+    _indexSegments = Arrays.asList(segment, segment);
 
     Operator<?> operator = getOperator(query);
     assertTrue(operator instanceof SelectionOnlyOperator);
@@ -335,9 +335,10 @@ public class RangeQueriesTest extends BaseQueriesTest {
     // Enable dictionary on RAW_DOUBLE_COL and reload the segment.
     indexLoadingConfig = createIndexLoadingConfig();
     indexDir = new File(INDEX_DIR, SEGMENT_NAME);
-    immutableSegment = reloadSegment(indexDir, indexLoadingConfig, SCHEMA);
-    _indexSegment = immutableSegment;
-    _indexSegments = Arrays.asList(immutableSegment, immutableSegment);
+    segment = ImmutableSegmentLoader.load(indexDir, indexLoadingConfig);
+    _indexSegment.destroy();
+    _indexSegment = segment;
+    _indexSegments = Arrays.asList(segment, segment);
 
     operator = getOperator(query);
     assertTrue(operator instanceof SelectionOnlyOperator);
@@ -366,9 +367,9 @@ public class RangeQueriesTest extends BaseQueriesTest {
 
     IndexLoadingConfig indexLoadingConfig = createIndexLoadingConfig();
     File indexDir = new File(INDEX_DIR, SEGMENT_NAME);
-    ImmutableSegment immutableSegment = reloadSegment(indexDir, indexLoadingConfig, SCHEMA);
-    _indexSegment = immutableSegment;
-    _indexSegments = Arrays.asList(immutableSegment, immutableSegment);
+    ImmutableSegment segment = ImmutableSegmentLoader.load(indexDir, indexLoadingConfig);
+    _indexSegment = segment;
+    _indexSegments = Arrays.asList(segment, segment);
 
     Operator<?> operator = getOperator(query);
     assertTrue(operator instanceof FastFilteredCountOperator);
@@ -380,9 +381,10 @@ public class RangeQueriesTest extends BaseQueriesTest {
     // Enable dictionary on RAW_FLOAT_COL and reload the segment.
     _noDictionaryColumns.remove(RAW_FLOAT_COL);
     indexLoadingConfig = createIndexLoadingConfig();
-    immutableSegment = reloadSegment(indexDir, indexLoadingConfig, SCHEMA);
-    _indexSegment = immutableSegment;
-    _indexSegments = Arrays.asList(immutableSegment, immutableSegment);
+    segment = ImmutableSegmentLoader.load(indexDir, indexLoadingConfig);
+    _indexSegment.destroy();
+    _indexSegment = segment;
+    _indexSegments = Arrays.asList(segment, segment);
 
     operator = getOperator(query);
     assertTrue(operator instanceof FastFilteredCountOperator);

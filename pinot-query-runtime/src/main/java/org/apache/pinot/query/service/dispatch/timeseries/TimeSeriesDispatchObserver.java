@@ -23,23 +23,19 @@ import java.util.Map;
 import java.util.concurrent.BlockingQueue;
 import org.apache.pinot.common.proto.Worker;
 import org.apache.pinot.query.runtime.timeseries.serde.TimeSeriesBlockSerde;
-import org.apache.pinot.tsdb.planner.TimeSeriesPlanConstants.WorkerResponseMetadataKeys;
+import org.apache.pinot.spi.utils.CommonConstants.Query.Response.MetadataKeys.TimeSeries;
 import org.apache.pinot.tsdb.spi.series.TimeSeriesBlock;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 
-/**
- * Response observer for a time-series query request.
- * TODO: This shouldn't exist and we should re-use DispatchObserver. TBD as part of multi-stage
- *   engine integration.
- */
+/// Response observer for a time-series query request.
+/// TODO: This shouldn't exist and we should re-use DispatchObserver. TBD as part of multi-stage
+///   engine integration.
 public class TimeSeriesDispatchObserver implements StreamObserver<Worker.TimeSeriesResponse> {
-  /**
-   * Each server should send data for each leaf node once. This capacity controls the size of the queue we use to
-   * buffer the data sent by the sender. This is set large enough that we should never hit this for any practical
-   * use-case, while guarding us against bugs.
-   */
+  /// Each server should send data for each leaf node once. This capacity controls the size of the queue we use to
+  /// buffer the data sent by the sender. This is set large enough that we should never hit this for any practical
+  /// use-case, while guarding us against bugs.
   public static final int MAX_QUEUE_CAPACITY = 4096;
   private static final Logger LOGGER = LoggerFactory.getLogger(TimeSeriesDispatchObserver.class);
   private final Map<String, BlockingQueue<Object>> _exchangeReceiversByPlanId;
@@ -50,24 +46,26 @@ public class TimeSeriesDispatchObserver implements StreamObserver<Worker.TimeSer
 
   @Override
   public void onNext(Worker.TimeSeriesResponse timeSeriesResponse) {
-    if (timeSeriesResponse.containsMetadata(WorkerResponseMetadataKeys.ERROR_TYPE)) {
-      String errorType = timeSeriesResponse.getMetadataOrDefault(WorkerResponseMetadataKeys.ERROR_TYPE, "");
-      String errorMessage = timeSeriesResponse.getMetadataOrDefault(WorkerResponseMetadataKeys.ERROR_MESSAGE, "");
+    if (timeSeriesResponse.containsMetadata(TimeSeries.ERROR_TYPE)) {
+      String errorType = timeSeriesResponse.getMetadataOrDefault(TimeSeries.ERROR_TYPE, "");
+      String errorMessage = timeSeriesResponse.getMetadataOrDefault(TimeSeries.ERROR_MESSAGE, "");
       onError(new Throwable(String.format("Error in server (type: %s): %s", errorType, errorMessage)));
       return;
     }
-    String planId = timeSeriesResponse.getMetadataMap().get(WorkerResponseMetadataKeys.PLAN_ID);
+    String planId = timeSeriesResponse.getMetadataMap().get(TimeSeries.PLAN_ID);
     TimeSeriesBlock block = null;
     Throwable error = null;
     try {
-      block = TimeSeriesBlockSerde.deserializeTimeSeriesBlock(timeSeriesResponse.getPayload().asReadOnlyByteBuffer());
+      block = TimeSeriesBlockSerde.deserializeTimeSeriesBlock(timeSeriesResponse.getPayload().asReadOnlyByteBuffer(),
+          timeSeriesResponse.getMetadataMap());
     } catch (Throwable t) {
       error = t;
     }
     BlockingQueue<Object> receiverForPlanId = _exchangeReceiversByPlanId.get(planId);
     if (receiverForPlanId == null) {
-      String message = String.format("Receiver is not initialized for planId: %s. Receivers exist only for planIds: %s",
-          planId, _exchangeReceiversByPlanId.keySet());
+      String message =
+          String.format("Receiver is not initialized for planId: %s. Receivers exist only for planIds: %s", planId,
+              _exchangeReceiversByPlanId.keySet());
       LOGGER.warn(message);
       onError(new IllegalStateException(message));
     } else {

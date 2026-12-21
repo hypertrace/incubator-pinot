@@ -65,7 +65,6 @@ const defaultTableObj = {
     "server": "DefaultTenant"
   },
   "segmentsConfig": {
-    "schemaName": "",
     "timeColumnName": null,
     "replication": "1",
     "replicasPerPartition": "1",
@@ -322,7 +321,6 @@ const checkFields = (tableObj,fields) => {
                 tableObj={tableObj}
                 setTableObj={setTableObj}
                 dateTimeFieldSpecs={schemaObj.dateTimeFieldSpecs}
-                disable={tableType !== ""}
               />
             </SimpleAccordion>
           </Grid>

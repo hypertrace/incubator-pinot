@@ -23,12 +23,14 @@ import java.util.Map;
 import org.apache.pinot.common.CustomObject;
 import org.apache.pinot.common.request.context.ExpressionContext;
 import org.apache.pinot.core.common.BlockValSet;
-import org.apache.pinot.core.common.ObjectSerDeUtils;
 import org.apache.pinot.core.query.aggregation.AggregationResultHolder;
 import org.apache.pinot.core.query.aggregation.groupby.GroupByResultHolder;
+import org.apache.pinot.segment.local.utils.ObjectSerDeUtils;
 
 
 public class ArrayAggFloatFunction extends BaseArrayAggFloatFunction<FloatArrayList> {
+  private static final int FLOAT_ARRAY_LIST_TYPE = 44;
+
   public ArrayAggFloatFunction(ExpressionContext expression, boolean nullHandlingEnabled) {
     super(expression, nullHandlingEnabled);
   }
@@ -37,15 +39,26 @@ public class ArrayAggFloatFunction extends BaseArrayAggFloatFunction<FloatArrayL
   public void aggregate(int length, AggregationResultHolder aggregationResultHolder,
       Map<ExpressionContext, BlockValSet> blockValSetMap) {
     BlockValSet blockValSet = blockValSetMap.get(_expression);
-    float[] value = blockValSet.getFloatValuesSV();
     FloatArrayList valueArray =
         aggregationResultHolder.getResult() != null ? aggregationResultHolder.getResult() : new FloatArrayList(length);
-
-    forEachNotNull(length, blockValSet, (from, to) -> {
-      for (int i = from; i < to; i++) {
-        valueArray.add(value[i]);
-      }
-    });
+    if (blockValSet.isSingleValue()) {
+      float[] values = blockValSet.getFloatValuesSV();
+      forEachNotNull(length, blockValSet, (from, to) -> {
+        for (int i = from; i < to; i++) {
+          valueArray.add(values[i]);
+        }
+      });
+    } else {
+      float[][] valuesArray = blockValSet.getFloatValuesMV();
+      forEachNotNull(length, blockValSet, (from, to) -> {
+        for (int i = from; i < to; i++) {
+          float[] values = valuesArray[i];
+          for (float v : values) {
+            valueArray.add(v);
+          }
+        }
+      });
+    }
     aggregationResultHolder.setValue(valueArray);
   }
 
@@ -60,9 +73,8 @@ public class ArrayAggFloatFunction extends BaseArrayAggFloatFunction<FloatArrayL
   }
 
   @Override
-  public SerializedIntermediateResult serializeIntermediateResult(FloatArrayList floatArrayList) {
-    return new SerializedIntermediateResult(ObjectSerDeUtils.ObjectType.FloatArrayList.getValue(),
-        ObjectSerDeUtils.FLOAT_ARRAY_LIST_SER_DE.serialize(floatArrayList));
+  public SerializedResult serializeIntermediateResult(FloatArrayList floatArrayList) {
+    return new SerializedValue<>(FLOAT_ARRAY_LIST_TYPE, floatArrayList, ObjectSerDeUtils.FLOAT_ARRAY_LIST_SER_DE);
   }
 
   @Override

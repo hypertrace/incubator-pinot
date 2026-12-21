@@ -38,13 +38,23 @@
       },
       {
         "psql": "4.2.7",
+        "description": "sum and avg of distinct values on int column",
+        "sql": "SELECT sum(distinct(int_col)), avg(distinct(int_col)), sum(int_col), avg(int_col) FROM {tbl}"
+      },
+      {
+        "psql": "4.2.7",
+        "description": "sum and avg of distinct values on int column without reducing the aggregate functions",
+        "sql": "SET plannerRule_skipAggregateReduceFunctions=true; SELECT sum(distinct(int_col)), avg(distinct(int_col)) FROM {tbl}"
+      },
+      {
+        "psql": "4.2.7",
         "description": "aggregations on bool column",
         "sql": "SELECT bool_and(bool_col), bool_or(bool_col), count(bool_col), count(distinct(bool_col)), count(*) FROM {tbl}"
       },
       {
         "psql": "4.2.7",
         "description": "aggregations on string column",
-        "sql": "SELECT count(string_col), count(distinct(string_col)), count(*) FROM {tbl}"
+        "sql": "SET autoRewriteAggregationType=true; SELECT min(string_col), max(string_col), count(string_col), count(distinct(string_col)), count(*) FROM {tbl}"
       },
       {
         "psql": "4.2.7",
@@ -153,17 +163,17 @@
       {
         "psql": "4.2.7",
         "description": "aggregations on string column with filters",
-        "sql": "SELECT count(string_col), count(distinct(string_col)), count(*) FROM {tbl} WHERE string_col='b'"
+        "sql": "SET autoRewriteAggregationType=true; SELECT count(string_col), count(distinct(string_col)), count(*), min(string_col), max(string_col) FROM {tbl} WHERE string_col='b'"
       },
       {
         "psql": "4.2.7",
         "description": "aggregations on string column with filters",
-        "sql": "SELECT count(string_col), count(distinct(string_col)), count(*) FROM {tbl} WHERE int_col > 100"
+        "sql": "SET autoRewriteAggregationType=true; SELECT count(string_col), count(distinct(string_col)), count(*), min(string_col), max(string_col) FROM {tbl} WHERE int_col > 100"
       },
       {
         "psql": "4.2.7",
         "description": "aggregations on string column with filters",
-        "sql": "SELECT count(string_col), count(distinct(string_col)), count(*) FROM {tbl} WHERE int_col > 100 and double_col = 1.75"
+        "sql": "SET autoRewriteAggregationType=true; SELECT count(string_col), count(distinct(string_col)), count(*), min(string_col), max(string_col) FROM {tbl} WHERE int_col > 100 and double_col = 1.75"
       }
     ]
   },
@@ -215,6 +225,11 @@
       },
       {
         "psql": "4.2.7",
+        "description": "group by with sum and avg of distinct values on int column",
+        "sql": "SELECT string_col, sum(distinct(int_col)), avg(distinct(int_col)), sum(int_col), avg(int_col) FROM {tbl} GROUP BY string_col"
+      },
+      {
+        "psql": "4.2.7",
         "description": "group by with aggregations on bool column",
         "sql": "SELECT string_col, bool_and(bool_col), bool_or(bool_col), count(bool_col), count(distinct(bool_col)), count(*) FROM {tbl} GROUP BY string_col"
       },
@@ -226,12 +241,12 @@
       {
         "psql": "4.2.7",
         "description": "group by with aggregations on string column",
-        "sql": "SELECT bool_col, count(string_col), count(distinct(string_col)), count(*) FROM {tbl} GROUP BY bool_col"
+        "sql": "SET autoRewriteAggregationType=true; SELECT bool_col, count(string_col), count(distinct(string_col)), count(*), min(string_col), max(string_col) FROM {tbl} GROUP BY bool_col"
       },
       {
         "psql": "4.2.7",
         "description": "group by with aggregations on string column and order by",
-        "sql": "SELECT bool_col, count(string_col), count(distinct(string_col)), count(*) FROM {tbl} GROUP BY bool_col ORDER BY bool_col"
+        "sql": "SET autoRewriteAggregationType=true; SELECT bool_col, count(string_col), count(distinct(string_col)), count(*), min(string_col), max(string_col) FROM {tbl} GROUP BY bool_col ORDER BY bool_col"
       },
       {
         "psql": "4.2.7",
@@ -324,17 +339,17 @@
       {
         "psql": "4.2.7",
         "description": "aggregations on string column with filters",
-        "sql": "SELECT double_col, count(string_col), count(distinct(string_col)), count(*) FROM {tbl} WHERE string_col='b' GROUP BY double_col"
+        "sql": "SET autoRewriteAggregationType=true; SELECT double_col, count(string_col), count(distinct(string_col)), count(*), min(string_col), max(string_col) FROM {tbl} WHERE string_col='b' GROUP BY double_col"
       },
       {
         "psql": "4.2.7",
         "description": "aggregations on string column with filters",
-        "sql": "SELECT double_col, int_col, count(string_col), count(distinct(string_col)), count(*) FROM {tbl} WHERE int_col > 100 GROUP BY double_col, int_col"
+        "sql": "SET autoRewriteAggregationType=true; SELECT double_col, int_col, count(string_col), count(distinct(string_col)), count(*), min(string_col), max(string_col) FROM {tbl} WHERE int_col > 100 GROUP BY double_col, int_col"
       },
       {
         "psql": "4.2.7",
         "description": "aggregations on string column with filters",
-        "sql": "SELECT double_col, int_col, bool_col, count(string_col), count(distinct(string_col)), count(*) FROM {tbl} WHERE int_col > 100 and double_col = 1.75 GROUP BY double_col, int_col, bool_col"
+        "sql": "SET autoRewriteAggregationType=true; SELECT double_col, int_col, bool_col, count(string_col), count(distinct(string_col)), count(*), min(string_col), max(string_col) FROM {tbl} WHERE int_col > 100 and double_col = 1.75 GROUP BY double_col, int_col, bool_col"
       }
     ]
   },
@@ -438,7 +453,7 @@
       {
         "psql": "9.21.0",
         "description": "JOIN with simple aggregations on string columns",
-        "sql": "SELECT count(string_col), count(string_col2), count(distinct string_col), count(distinct string_col2) from {tbl1} JOIN {tbl2} ON int_col = int_col2"
+        "sql": "SET autoRewriteAggregationType=true; SELECT count(string_col), count(string_col2), count(distinct string_col), count(distinct string_col2), min(string_col), max(string_col) from {tbl1} JOIN {tbl2} ON int_col = int_col2"
       },
       {
         "psql": "9.21.0",
@@ -463,12 +478,12 @@
       {
         "psql": "9.21.0",
         "description": "JOIN with  aggregations on string columns and group by on double",
-        "sql": "SELECT double_col, count(string_col), count(string_col2), count(distinct string_col), count(distinct string_col2) from {tbl1} JOIN {tbl2} ON int_col = int_col2 GROUP BY double_col"
+        "sql": "SET autoRewriteAggregationType=true; SELECT double_col, count(string_col), count(string_col2), count(distinct string_col), count(distinct string_col2), min(string_col2), max(string_col2) from {tbl1} JOIN {tbl2} ON int_col = int_col2 GROUP BY double_col"
       },
       {
         "psql": "9.21.0",
         "description": "JOIN with  aggregations on string columns and group by on double, bool and int",
-        "sql": "SELECT double_col, bool_col, int_col, count(string_col), count(string_col2), count(distinct string_col), count(distinct string_col2) from {tbl1} JOIN {tbl2} ON int_col = int_col2 GROUP BY double_col, bool_col, int_col"
+        "sql": "SET autoRewriteAggregationType=true; SELECT double_col, bool_col, int_col, count(string_col), count(string_col2), count(distinct string_col), count(distinct string_col2), min(string_col2), max(string_col2) from {tbl1} JOIN {tbl2} ON int_col = int_col2 GROUP BY double_col, bool_col, int_col"
       },
       {
         "psql": "9.21.0",
@@ -658,13 +673,6 @@
         "comments": "parsing error:ORDER BY unexpected",
         "description": "aggregate double column followed with order by",
         "sql": "SELECT min(double_col ORDER BY int_col) FROM {tbl}"
-      },
-      {
-        "psql": "4.2.7",
-        "ignored": true,
-        "comments": "NumberFormatException: For input string: \"a\"",
-        "description": "aggregate string column",
-        "sql": "SELECT min(string_col) FROM {tbl}"
       },
       {
         "psql": "4.2.7",
@@ -947,6 +955,78 @@
       { "sql": "SELECT * FROM (SELECT string_col, bool_col, min(int_col) AS m, count(int_col), count(*) AS c FROM {tbl} GROUP BY string_col, bool_col ORDER BY bool_col, string_col) WHERE c < m" },
       { "sql": "SELECT upper(string_col), count(int_col) FROM {tbl} GROUP BY upper(string_col) HAVING sum(int_col) > 0 ORDER BY upper(string_col)" },
       { "sql": "SELECT upper(string_col), count(int_col) FROM {tbl} GROUP BY upper(string_col) HAVING sum(int_col) >= 0 AND count(int_col) >= 0 ORDER BY count(int_col)" }
+    ]
+  },
+  "group_by_select_alias_precedence": {
+    "tables": {
+      "tbl": {
+        "schema": [
+          {"name": "col1", "type": "STRING"},
+          {"name": "col2", "type": "STRING"},
+          {"name": "int_col", "type": "INT"}
+        ],
+        "inputs": [
+          ["foo", "x", 1],
+          ["foo", "y", 2],
+          ["bar", "x", 4],
+          ["baz", "y", 8]
+        ]
+      }
+    },
+    "queries": [
+      {
+        "description": "group by a name that is both a column and a select alias groups by the column by default",
+        "sql": "SELECT CASE WHEN col1 = 'foo' THEN 'bar' ELSE col1 END AS col1, SUM(int_col) FROM {tbl} GROUP BY col1",
+        "outputs": [
+          ["bar", 3],
+          ["bar", 4],
+          ["baz", 8]
+        ]
+      },
+      {
+        "description": "group by a name that is both a column and a select alias groups by the alias with preferSelectAliasInGroupBy",
+        "sql": "SET preferSelectAliasInGroupBy=true; SELECT CASE WHEN col1 = 'foo' THEN 'bar' ELSE col1 END AS col1, SUM(int_col) FROM {tbl} GROUP BY col1",
+        "outputs": [
+          ["bar", 7],
+          ["baz", 8]
+        ]
+      },
+      {
+        "description": "having on a grouped select alias filters on the alias with preferSelectAliasInGroupBy",
+        "sql": "SET preferSelectAliasInGroupBy=true; SELECT CASE WHEN col1 = 'foo' THEN 'bar' ELSE col1 END AS col1, SUM(int_col) FROM {tbl} GROUP BY col1 HAVING col1 <> 'baz'",
+        "outputs": [
+          ["bar", 7]
+        ]
+      },
+      {
+        "description": "group by rollup of a name that is both a column and a select alias groups by the column by default",
+        "ignoreV2Optimizer": true,
+        "sql": "SELECT CASE WHEN col1 = 'foo' THEN 'bar' ELSE col1 END AS col1, SUM(int_col) FROM {tbl} GROUP BY ROLLUP(col1)",
+        "outputs": [
+          ["bar", 3],
+          ["bar", 4],
+          ["baz", 8],
+          [null, 15]
+        ]
+      },
+      {
+        "description": "group by rollup of a name that is both a column and a select alias groups by the alias with preferSelectAliasInGroupBy",
+        "ignoreV2Optimizer": true,
+        "sql": "SET preferSelectAliasInGroupBy=true; SELECT CASE WHEN col1 = 'foo' THEN 'bar' ELSE col1 END AS col1, SUM(int_col) FROM {tbl} GROUP BY ROLLUP(col1)",
+        "outputs": [
+          ["bar", 7],
+          ["baz", 8],
+          [null, 15]
+        ]
+      },
+      {
+        "description": "group by the alias of another column groups by that column with preferSelectAliasInGroupBy",
+        "sql": "SET preferSelectAliasInGroupBy=true; SELECT col2 AS col1, SUM(int_col) FROM {tbl} GROUP BY col1",
+        "outputs": [
+          ["x", 5],
+          ["y", 10]
+        ]
+      }
     ]
   }
 }

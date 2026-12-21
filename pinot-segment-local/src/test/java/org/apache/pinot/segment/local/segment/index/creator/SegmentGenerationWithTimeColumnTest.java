@@ -21,13 +21,12 @@ package org.apache.pinot.segment.local.segment.index.creator;
 import com.google.common.base.Preconditions;
 import java.io.File;
 import java.util.ArrayList;
-import java.util.HashMap;
 import java.util.List;
 import java.util.Random;
 import java.util.concurrent.TimeUnit;
 import org.apache.commons.io.FileUtils;
 import org.apache.pinot.segment.local.PinotBuffersAfterMethodCheckRule;
-import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriverImpl;
+import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriver;
 import org.apache.pinot.segment.local.segment.readers.GenericRowRecordReader;
 import org.apache.pinot.segment.spi.creator.SegmentGeneratorConfig;
 import org.apache.pinot.segment.spi.index.metadata.SegmentMetadataImpl;
@@ -119,9 +118,7 @@ public class SegmentGenerationWithTimeColumnTest implements PinotBuffersAfterMet
     Assert.assertEquals(metadata.getEndTime(), sdfToMillisWithTimeZone(_maxTime + timeZoneSuffix));
   }
 
-  /**
-   * Tests using DateTimeFieldSpec as time column
-   */
+  /// Tests using DateTimeFieldSpec as time column
   @Test
   public void testSimpleDateSegmentGenerationNewNoTimeZone()
       throws Exception {
@@ -180,9 +177,7 @@ public class SegmentGenerationWithTimeColumnTest implements PinotBuffersAfterMet
     testEpochDateSegmentGeneration();
   }
 
-  /**
-   * Tests using DateTimeFieldSpec as time column
-   */
+  /// Tests using DateTimeFieldSpec as time column
   @Test
   public void testEpochDateSegmentGenerationNew()
       throws Exception {
@@ -200,9 +195,7 @@ public class SegmentGenerationWithTimeColumnTest implements PinotBuffersAfterMet
     buildSegment(_tableConfig, schema, false, true, "");
   }
 
-  /**
-   * Tests using DateTimeFieldSpec as time column
-   */
+  /// Tests using DateTimeFieldSpec as time column
   @Test(expectedExceptions = IllegalStateException.class)
   public void testSegmentGenerationWithInvalidTimeNew()
       throws Exception {
@@ -248,22 +241,15 @@ public class SegmentGenerationWithTimeColumnTest implements PinotBuffersAfterMet
 
     List<GenericRow> rows = new ArrayList<>(NUM_ROWS);
     for (int i = 0; i < NUM_ROWS; i++) {
-      HashMap<String, Object> map = new HashMap<>();
-
+      GenericRow row = new GenericRow();
       for (FieldSpec fieldSpec : schema.getAllFieldSpecs()) {
-        Object value;
-
-        value = getRandomValueForColumn(fieldSpec, isSimpleDate, isInvalidDate, timeZoneSuffix);
-        map.put(fieldSpec.getName(), value);
+        row.putValue(fieldSpec.getName(),
+            getRandomValueForColumn(fieldSpec, isSimpleDate, isInvalidDate, timeZoneSuffix));
       }
-
-      GenericRow genericRow = new GenericRow();
-      genericRow.init(map);
-      rows.add(genericRow);
+      rows.add(row);
     }
 
-    SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
-    driver.init(config, new GenericRowRecordReader(rows));
+    SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(config, new GenericRowRecordReader(rows));
     driver.build();
     driver.getOutputDirectory().deleteOnExit();
     return driver.getOutputDirectory();

@@ -24,12 +24,9 @@ import java.nio.ByteOrder;
 import org.apache.pinot.segment.spi.memory.ByteBufferUtil;
 import org.apache.pinot.segment.spi.memory.NonNativePinotDataBuffer;
 import org.apache.pinot.segment.spi.memory.PinotDataBuffer;
-import sun.misc.Unsafe;
 
 
-/**
- * A {@link PinotDataBuffer} that uses {@link Unsafe} and can only read native byte order.
- */
+/// A [PinotDataBuffer] that uses [sun.misc.Unsafe] and can only read native byte order.
 public class UnsafePinotBuffer extends PinotDataBuffer {
 
   private final long _address;
@@ -162,6 +159,11 @@ public class UnsafePinotBuffer extends PinotDataBuffer {
     } else {
       return new NonNativePinotDataBuffer(nativeView);
     }
+  }
+
+  @Override
+  public ByteBuffer tryViewAsByteBuffer(long offset, int size, ByteOrder byteOrder) {
+    return toDirectByteBuffer(offset, size, byteOrder);
   }
 
   @Override

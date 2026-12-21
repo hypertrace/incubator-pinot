@@ -49,9 +49,12 @@ import org.apache.pinot.core.query.request.ServerQueryRequest;
 import org.apache.pinot.core.query.scheduler.resources.PolicyBasedResourceManager;
 import org.apache.pinot.core.query.scheduler.resources.ResourceLimitPolicy;
 import org.apache.pinot.core.query.scheduler.resources.ResourceManager;
+import org.apache.pinot.spi.accounting.ThreadAccountant;
+import org.apache.pinot.spi.accounting.ThreadAccountantUtils;
 import org.apache.pinot.spi.env.PinotConfiguration;
 import org.apache.pinot.spi.exception.QueryErrorCode;
 import org.apache.pinot.spi.metrics.PinotMetricUtils;
+import org.apache.pinot.util.TestUtils;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.Test;
 
@@ -64,6 +67,10 @@ import static org.testng.Assert.assertTrue;
 
 public class PrioritySchedulerTest {
   private static final ServerMetrics METRICS = new ServerMetrics(PinotMetricUtils.getPinotMetricsRegistry());
+
+  static {
+    ServerMetrics.register(METRICS);
+  }
 
   private static boolean _useBarrier = false;
   private static CyclicBarrier _startupBarrier;
@@ -136,27 +143,33 @@ public class PrioritySchedulerTest {
     TestPriorityScheduler scheduler = TestPriorityScheduler.create(new PinotConfiguration(properties));
     int totalPermits = scheduler.getRunningQueriesSemaphore().availablePermits();
     scheduler.start();
-    ListenableFuture<byte[]> result = scheduler.submit(createServerQueryRequest("1", METRICS));
-    _startupBarrier.await();
-    TestSchedulerGroup group = TestPriorityScheduler._groupFactory._groupMap.get("1");
-    assertEquals(group.numRunning(), 1);
-    assertEquals(group.getThreadsInUse(), 1);
-    // The total number of threads allocated for query execution will be dependent on the underlying
-    // platform (number of cores). Scheduler will assign total threads up to but not exceeding total
-    // number of segments. On servers with less cores, this can assign only 1 thread (less than total segments)
-    assertTrue(group.totalReservedThreads() <= 2 /* 2: numSegments in request*/);
-    _validationBarrier.await();
-    byte[] resultData = result.get();
-    DataTable table = DataTableFactory.getDataTable(resultData);
-    assertEquals(table.getMetadata().get(MetadataKey.TABLE.getName()), "1");
-    // verify that accounting is handled right
-    assertEquals(group.numPending(), 0);
-    assertEquals(group.getThreadsInUse(), 0);
-    assertEquals(group.totalReservedThreads(), 0);
-    // -1 because we expect that 1 permit is blocked by the scheduler main thread
-    assertEquals(scheduler.getRunningQueriesSemaphore().availablePermits(), totalPermits - 1);
-    assertTrue(scheduler.getLatestQueryTime() > 0 && scheduler.getLatestQueryTime() <= System.currentTimeMillis());
-    scheduler.stop();
+    try {
+      ListenableFuture<byte[]> result = scheduler.submit(createServerQueryRequest("1", METRICS));
+      _startupBarrier.await();
+      TestSchedulerGroup group = TestPriorityScheduler._groupFactory._groupMap.get("1");
+      assertEquals(group.numRunning(), 1);
+      assertEquals(group.getThreadsInUse(), 1);
+      // The total number of threads allocated for query execution will be dependent on the underlying
+      // platform (number of cores). Scheduler will assign total threads up to but not exceeding total
+      // number of segments. On servers with less cores, this can assign only 1 thread (less than total segments)
+      assertTrue(group.totalReservedThreads() <= 2 /* 2: numSegments in request*/);
+      _validationBarrier.await();
+      byte[] resultData = result.get();
+      DataTable table = DataTableFactory.getDataTable(resultData);
+      assertEquals(table.getMetadata().get(MetadataKey.TABLE.getName()), "1");
+      // verify that accounting is handled right
+      assertEquals(group.numPending(), 0);
+      assertEquals(group.getThreadsInUse(), 0);
+      assertEquals(group.totalReservedThreads(), 0);
+      // Query completion does not guarantee that the scheduler has acquired its next permit to wait for more queries.
+      TestUtils.waitForCondition(
+          ignored -> scheduler.getRunningQueriesSemaphore().availablePermits() == totalPermits - 1,
+          10_000, "Scheduler did not acquire its idle permit");
+      assertTrue(scheduler.getLatestQueryTime() > 0 && scheduler.getLatestQueryTime() <= System.currentTimeMillis());
+    } finally {
+      scheduler.stop();
+      scheduler.getResourceManager().stop();
+    }
   }
 
   @Test
@@ -229,32 +242,60 @@ public class PrioritySchedulerTest {
     scheduler.stop();
   }
 
+  @Test
+  public void testResizeUpdatesSemaphoreIncrease() {
+    Map<String, Object> properties = new HashMap<>();
+    properties.put(ResourceManager.QUERY_RUNNER_CONFIG_KEY, 4);
+    properties.put(ResourceManager.QUERY_WORKER_CONFIG_KEY, 8);
+    TestPriorityScheduler scheduler = TestPriorityScheduler.create(new PinotConfiguration(properties));
+    assertEquals(scheduler.getRunningQueriesSemaphore().availablePermits(), 4);
+
+    scheduler.getResourceManager().resizeThreadPools(8, 16);
+    assertEquals(scheduler.getRunningQueriesSemaphore().availablePermits(), 8);
+    scheduler.stop();
+  }
+
+  @Test
+  public void testResizeUpdatesSemaphoreDecrease() {
+    Map<String, Object> properties = new HashMap<>();
+    properties.put(ResourceManager.QUERY_RUNNER_CONFIG_KEY, 8);
+    properties.put(ResourceManager.QUERY_WORKER_CONFIG_KEY, 16);
+    TestPriorityScheduler scheduler = TestPriorityScheduler.create(new PinotConfiguration(properties));
+    assertEquals(scheduler.getRunningQueriesSemaphore().availablePermits(), 8);
+
+    scheduler.getResourceManager().resizeThreadPools(4, 8);
+    assertEquals(scheduler.getRunningQueriesSemaphore().availablePermits(), 4);
+    scheduler.stop();
+  }
+
   static class TestPriorityScheduler extends PriorityScheduler {
     static TestSchedulerGroupFactory _groupFactory;
     static LongAccumulator _latestQueryTime;
 
     // store locally for easy access
-    public TestPriorityScheduler(PinotConfiguration config, ResourceManager resourceManager,
-        QueryExecutor queryExecutor, SchedulerPriorityQueue queue, ServerMetrics metrics,
-        LongAccumulator latestQueryTime) {
-      super(config, resourceManager, queryExecutor, queue, metrics, latestQueryTime);
+    public TestPriorityScheduler(PinotConfiguration config, QueryExecutor queryExecutor,
+        ThreadAccountant threadAccountant, LongAccumulator latestQueryTime, ResourceManager resourceManager,
+        SchedulerPriorityQueue queue) {
+      super(config, "serverId", queryExecutor, threadAccountant, latestQueryTime, resourceManager, queue);
     }
 
     public static TestPriorityScheduler create(PinotConfiguration config) {
       ResourceManager rm = new PolicyBasedResourceManager(config);
       QueryExecutor qe = new TestQueryExecutor();
+      _latestQueryTime = new LongAccumulator(Long::max, 0);
       _groupFactory = new TestSchedulerGroupFactory();
       MultiLevelPriorityQueue queue =
           new MultiLevelPriorityQueue(config, rm, _groupFactory, new TableBasedGroupMapper());
-      _latestQueryTime = new LongAccumulator(Long::max, 0);
-      return new TestPriorityScheduler(config, rm, qe, queue, METRICS, _latestQueryTime);
+      return new TestPriorityScheduler(config, qe, ThreadAccountantUtils.getNoOpAccountant(), _latestQueryTime, rm,
+          queue);
     }
 
     public static TestPriorityScheduler create() {
       return create(new PinotConfiguration());
     }
 
-    ResourceManager getResourceManager() {
+    @Override
+    public ResourceManager getResourceManager() {
       return _resourceManager;
     }
 

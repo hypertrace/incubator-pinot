@@ -18,23 +18,33 @@
  */
 package org.apache.pinot.segment.local.segment.index.loader;
 
+import com.google.common.base.Preconditions;
 import java.io.File;
-import java.net.URI;
 import java.util.ArrayList;
-import java.util.Collections;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
+import java.util.ServiceLoader;
+import java.util.Set;
 import javax.annotation.Nullable;
 import org.apache.commons.io.FileUtils;
+import org.apache.pinot.common.metrics.ServerMeter;
+import org.apache.pinot.common.metrics.ServerMetrics;
 import org.apache.pinot.segment.local.segment.index.loader.columnminmaxvalue.ColumnMinMaxValueGenerator;
 import org.apache.pinot.segment.local.segment.index.loader.columnminmaxvalue.ColumnMinMaxValueGeneratorMode;
 import org.apache.pinot.segment.local.segment.index.loader.defaultcolumn.DefaultColumnHandler;
 import org.apache.pinot.segment.local.segment.index.loader.defaultcolumn.DefaultColumnHandlerFactory;
-import org.apache.pinot.segment.local.segment.index.loader.invertedindex.InvertedIndexHandler;
+import org.apache.pinot.segment.local.segment.index.loader.invertedindex.LegacyRawValueInvertedIndexCleanup;
+import org.apache.pinot.segment.local.segment.index.loader.invertedindex.MultiColumnTextIndexHandler;
+import org.apache.pinot.segment.local.segment.index.loader.invertedindex.TextIndexHandler;
+import org.apache.pinot.segment.local.segment.index.loader.invertedindex.VectorIndexHandler;
 import org.apache.pinot.segment.local.startree.StarTreeBuilderUtils;
 import org.apache.pinot.segment.local.startree.v2.builder.MultipleTreesBuilder;
 import org.apache.pinot.segment.local.startree.v2.builder.StarTreeV2BuilderConfig;
-import org.apache.pinot.segment.local.utils.SegmentOperationsThrottler;
+import org.apache.pinot.segment.local.utils.SegmentOperationsThrottlerSet;
+import org.apache.pinot.segment.spi.ColumnMetadata;
 import org.apache.pinot.segment.spi.V1Constants;
+import org.apache.pinot.segment.spi.index.FieldIndexConfigs;
 import org.apache.pinot.segment.spi.index.IndexHandler;
 import org.apache.pinot.segment.spi.index.IndexService;
 import org.apache.pinot.segment.spi.index.IndexType;
@@ -42,35 +52,72 @@ import org.apache.pinot.segment.spi.index.StandardIndexes;
 import org.apache.pinot.segment.spi.index.metadata.SegmentMetadataImpl;
 import org.apache.pinot.segment.spi.index.startree.StarTreeV2Metadata;
 import org.apache.pinot.segment.spi.store.SegmentDirectory;
+import org.apache.pinot.spi.config.table.TableConfig;
+import org.apache.pinot.spi.data.FieldSpec;
 import org.apache.pinot.spi.data.Schema;
+import org.apache.pinot.spi.plugin.PluginManager;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 
-/**
- * Use mmap to load the segment and perform all pre-processing steps. (This can be slow)
- * <p>Pre-processing steps include:
- * <ul>
- *   <li>Use {@link InvertedIndexHandler} to create inverted indices</li>
- *   <li>Use {@link DefaultColumnHandler} to update auto-generated default columns</li>
- *   <li>Use {@link ColumnMinMaxValueGenerator} to add min/max value to column metadata</li>
- * </ul>
- */
+/// Use mmap to load the segment and perform all pre-processing steps. (This can be slow)
+///
+/// Pre-processing steps include:
+///
+/// - Use [InvertedIndexHandler] to create inverted indices
+/// - Use [DefaultColumnHandler] to update auto-generated default columns
+/// - Use [MultiValueEntryCountRepair] to correct the stale value count of raw multi-value columns
+/// - Use [ColumnMinMaxValueGenerator] to add min/max value to column metadata
 public class SegmentPreProcessor implements AutoCloseable {
   private static final Logger LOGGER = LoggerFactory.getLogger(SegmentPreProcessor.class);
 
-  private final URI _indexDirURI;
-  private final IndexLoadingConfig _indexLoadingConfig;
-  private final Schema _schema;
-  private final SegmentDirectory _segmentDirectory;
+  // The highest-priority ServiceLoader-registered provider, or null to use this class directly. Resolved once, at
+  // first use (segment loading), by which point PluginManager has loaded the plugin classloaders.
+  @Nullable
+  private static final SegmentPreProcessorProvider PROVIDER = loadProvider();
 
-  // TODO: Use Schema from IndexLoadingConfig
-  public SegmentPreProcessor(SegmentDirectory segmentDirectory, IndexLoadingConfig indexLoadingConfig,
-      @Nullable Schema schema) {
+  @Nullable
+  private static SegmentPreProcessorProvider loadProvider() {
+    // Enumerate this class's own classloader plus every plugin classloader: new-style plugins live in isolated
+    // realms whose services a plain ServiceLoader.load() cannot see (see PluginManager#getPluginClassLoaders).
+    Set<ClassLoader> classLoaders = new LinkedHashSet<>();
+    classLoaders.add(SegmentPreProcessorProvider.class.getClassLoader());
+    classLoaders.addAll(PluginManager.get().getPluginClassLoaders());
+    SegmentPreProcessorProvider best = null;
+    for (ClassLoader classLoader : classLoaders) {
+      for (SegmentPreProcessorProvider provider : ServiceLoader.load(SegmentPreProcessorProvider.class,
+          classLoader)) {
+        if (best == null || provider.getPriority() > best.getPriority()) {
+          best = provider;
+        }
+      }
+    }
+    if (best != null) {
+      LOGGER.info("Using segment pre-processor provider: {}", best.getClass().getName());
+    }
+    return best;
+  }
+
+  /// Creates the segment pre-processor: the highest-priority [SegmentPreProcessorProvider]'s instance, or a plain
+  /// [SegmentPreProcessor] when no provider is registered.
+  public static SegmentPreProcessor create(SegmentDirectory segmentDirectory, IndexLoadingConfig indexLoadingConfig) {
+    return PROVIDER != null
+        ? PROVIDER.create(segmentDirectory, indexLoadingConfig)
+        : new SegmentPreProcessor(segmentDirectory, indexLoadingConfig);
+  }
+
+  private final SegmentDirectory _segmentDirectory;
+  private final IndexLoadingConfig _indexLoadingConfig;
+  private final TableConfig _tableConfig;
+  private final Schema _schema;
+
+  public SegmentPreProcessor(SegmentDirectory segmentDirectory, IndexLoadingConfig indexLoadingConfig) {
     _segmentDirectory = segmentDirectory;
-    _indexDirURI = segmentDirectory.getIndexDir();
     _indexLoadingConfig = indexLoadingConfig;
-    _schema = schema;
+    _tableConfig = indexLoadingConfig.getTableConfig();
+    Preconditions.checkArgument(_tableConfig != null, "Table config must be provided");
+    _schema = indexLoadingConfig.getSchema();
+    Preconditions.checkArgument(_schema != null, "Schema must be provided");
   }
 
   @Override
@@ -85,7 +132,7 @@ public class SegmentPreProcessor implements AutoCloseable {
   }
 
   // TODO: Reduce segment metadata reload, and reload it only if it is modified.
-  public void process(@Nullable SegmentOperationsThrottler segmentOperationsThrottler)
+  public void process(@Nullable SegmentOperationsThrottlerSet segmentOperationsThrottlerSet)
       throws Exception {
     SegmentMetadataImpl segmentMetadata = _segmentDirectory.getSegmentMetadata();
     String segmentName = segmentMetadata.getName();
@@ -95,39 +142,68 @@ public class SegmentPreProcessor implements AutoCloseable {
     }
 
     // Segment processing has to be done with a local directory.
-    File indexDir = new File(_indexDirURI);
+    File indexDir = new File(_segmentDirectory.getIndexDir());
 
     // This fixes the issue of temporary files not getting deleted after creating new inverted indexes.
     removeInvertedIndexTempFiles(indexDir);
 
     try (SegmentDirectory.Writer segmentWriter = _segmentDirectory.createWriter()) {
+      // Recovery must use retained forward values. Other handlers can reconstruct multi-value forward indexes from
+      // dictionary/inverted indexes, losing ordering and duplicates, or drop the original source altogether.
+      Map<String, FieldIndexConfigs> recoveryConfigs = _indexLoadingConfig.getFieldIndexConfigByColName();
+      new TextIndexHandler(_segmentDirectory, recoveryConfigs, _tableConfig, _schema)
+          .validateRecoverySources(segmentWriter);
+      new VectorIndexHandler(_segmentDirectory, recoveryConfigs, _tableConfig, _schema)
+          .validateRecoverySources(segmentWriter);
+      new MultiColumnTextIndexHandler(_segmentDirectory, _indexLoadingConfig,
+          _indexLoadingConfig.getMultiColTextIndexConfig()).validateRecoverySources(segmentWriter);
+
+      // Backward-compat shim: invalidate any legacy raw-value embedded-dictionary inverted indexes left over from
+      // PR #17060 (reverted by PR #18410) so the standard handlers can rebuild them in the dict-id format. Must
+      // run before any handler that may try to read the inverted-index buffer. Safe to delete after Pinot 1.7;
+      // see [LegacyRawValueInvertedIndexCleanup] javadoc for the full sunset checklist.
+      LegacyRawValueInvertedIndexCleanup.removeLegacyRawValueInvertedIndexes(segmentWriter);
+
       // Update default columns according to the schema.
-      if (_schema != null) {
-        DefaultColumnHandler defaultColumnHandler =
-            DefaultColumnHandlerFactory.getDefaultColumnHandler(indexDir, segmentMetadata, _indexLoadingConfig, _schema,
-                segmentWriter);
-        defaultColumnHandler.updateDefaultColumns();
-        _segmentDirectory.reloadMetadata();
-      } else {
-        LOGGER.warn("Skip creating default columns for segment: {} without schema", segmentName);
-      }
+      DefaultColumnHandler defaultColumnHandler =
+          DefaultColumnHandlerFactory.getDefaultColumnHandler(indexDir, segmentMetadata, _indexLoadingConfig,
+              segmentWriter, _segmentDirectory);
+      defaultColumnHandler.updateDefaultColumns();
+      _segmentDirectory.reloadMetadata();
+
+      // Correct the stale value count of raw multi-value columns before any handler sizes an index from it
+      MultiValueEntryCountRepair.repair(_segmentDirectory, segmentWriter);
+
+      // Resolve per-key index configs for OPEN_STRUCT child columns so index handlers don't strip
+      // inverted/range indexes that the OpenStructColumnSplitter wrote during segment creation.
+      _indexLoadingConfig.addOpenStructChildConfigs(
+          (SegmentMetadataImpl) _segmentDirectory.getSegmentMetadata());
 
       // Update single-column indices, like inverted index, json index etc.
       List<IndexHandler> indexHandlers = new ArrayList<>();
 
       // We cannot just create all the index handlers in a random order.
-      // Specifically, ForwardIndexHandler needs to be executed first. This is because it modifies the segment metadata
-      // while rewriting forward index to create a dictionary. Some other handlers (like the range one) assume that
-      // metadata was already been modified by ForwardIndexHandler.
-      IndexHandler forwardHandler = createHandler(StandardIndexes.forward());
+      // Specifically, ForwardIndexHandler MUST run first. It is the only handler that:
+      //   (a) creates the shared dictionary for a RAW forward index column when a secondary index requires one
+      //       (ENABLE_DICTIONARY operation in ForwardIndexHandler.createDictionaryForRawForwardIndex);
+      //   (b) updates the segment metadata's HAS_DICTIONARY / FORWARD_INDEX_ENCODING properties accordingly.
+      // The InvertedIndexHandler / RangeIndexHandler / FSTIndexHandler then read the freshly-reloaded metadata and
+      // build dict-id-based indexes on top of the new shared dictionary. If this order is violated, downstream
+      // handlers fail with an IllegalStateException because the dictionary they require does not yet exist.
+      // Any future change to handler scheduling MUST preserve: ForwardIndexHandler → reloadMetadata → other handlers.
+      Map<String, FieldIndexConfigs> configuredByCol = _indexLoadingConfig.getFieldIndexConfigByColName();
+      IndexHandler forwardHandler = createHandler(StandardIndexes.forward(), configuredByCol);
       indexHandlers.add(forwardHandler);
       forwardHandler.updateIndices(segmentWriter);
       _segmentDirectory.reloadMetadata();
 
-      // Now that ForwardIndexHandler.updateIndices has been updated, we can run all other indexes in any order
+      // Now that ForwardIndexHandler.updateIndices has been updated, we can run all other indexes in any order. They
+      // share one schema and one config map, prepared from the reloaded metadata as needProcess() prepares them.
+      Schema handlerSchema = schemaWithMaterializedChildColumns(configuredByCol);
+      Map<String, FieldIndexConfigs> filledConfigsByCol = fillMissingSegmentColumns(configuredByCol);
       for (IndexType<?, ?, ?> type : IndexService.getInstance().getAllIndexes()) {
         if (type != StandardIndexes.forward()) {
-          IndexHandler handler = createHandler(type);
+          IndexHandler handler = createHandler(type, filledConfigsByCol, handlerSchema);
           indexHandlers.add(handler);
           handler.updateIndices(segmentWriter);
         }
@@ -157,24 +233,72 @@ public class SegmentPreProcessor implements AutoCloseable {
     // Startree creation will load the segment again, so we need to close and re-open the segment writer to make sure
     // that the other required indices (e.g. forward index) are up-to-date.
     try (SegmentDirectory.Writer segmentWriter = _segmentDirectory.createWriter()) {
-      if (processStarTrees(indexDir, segmentOperationsThrottler)) {
+      if (processStarTrees(indexDir, segmentOperationsThrottlerSet)) {
+        _segmentDirectory.reloadMetadata();
+        segmentWriter.save();
+      }
+      // Create/modify/remove multi-col text index if required.
+      if (processMultiColTextIndex(segmentWriter, segmentOperationsThrottlerSet)) {
         // NOTE: When adding new steps after this, un-comment the next line.
-        // _segmentDirectory.reloadMetadata();
+        //_segmentDirectory.reloadMetadata();
         segmentWriter.save();
       }
     }
   }
 
-  private IndexHandler createHandler(IndexType<?, ?, ?> type) {
-    return type.createIndexHandler(_segmentDirectory, _indexLoadingConfig.getFieldIndexConfigByColName(), _schema,
-        _indexLoadingConfig.getTableConfig());
+  /// Creates one handler with its own schema and config map, prepared from the current segment metadata.
+  private IndexHandler createHandler(IndexType<?, ?, ?> type, Map<String, FieldIndexConfigs> configuredByCol) {
+    return createHandler(type, fillMissingSegmentColumns(configuredByCol),
+        schemaWithMaterializedChildColumns(configuredByCol));
   }
 
-  /**
-   * This method checks if there is any discrepancy between the segment and current table config and schema.
-   * If so, it returns true indicating the segment needs to be reprocessed. Right now, the default columns,
-   * all types of indices and column min/max values are checked against what's set in table config and schema.
-   */
+  /// Every index handler of process() and needProcess() is created here, with a config map from
+  /// [#fillMissingSegmentColumns] and a schema from [#schemaWithMaterializedChildColumns] (given the configured map,
+  /// not the filled one). So the check and the reload give every [IndexType] the same input, including types whose
+  /// handler does not extend [BaseIndexHandler].
+  private IndexHandler createHandler(IndexType<?, ?, ?> type, Map<String, FieldIndexConfigs> filledConfigsByCol,
+      Schema schema) {
+    return type.createIndexHandler(_segmentDirectory, filledConfigsByCol, schema, _tableConfig);
+  }
+
+  /// The configured map with [FieldIndexConfigs#EMPTY] for every column of the current segment metadata it lacks.
+  private Map<String, FieldIndexConfigs> fillMissingSegmentColumns(Map<String, FieldIndexConfigs> configuredByCol) {
+    return BaseIndexHandler.fillMissingSegmentColumns(configuredByCol, _segmentDirectory.getSegmentMetadata());
+  }
+
+  /// The table schema plus one entry per OPEN_STRUCT materialized child that has index configs.
+  ///
+  /// A materialized child (`col$key`) is a real column of the segment but not of the table schema, and
+  /// [ForwardIndexHandler] skips a column it cannot find in the schema. That is why a key never got the
+  /// raw-to-dictionary conversion an inverted or range index depends on: its configs were in the config map
+  /// (see [IndexLoadingConfig#withOpenStructChildConfigs]) but the column was invisible to the one handler that
+  /// had to act first. The child's spec comes from segment metadata; the table's own schema is left untouched.
+  private Schema schemaWithMaterializedChildColumns(Map<String, FieldIndexConfigs> configsByCol) {
+    Map<String, ColumnMetadata> columnMetadataMap = _segmentDirectory.getSegmentMetadata().getColumnMetadataMap();
+    Schema augmented = null;
+    for (Map.Entry<String, ColumnMetadata> entry : columnMetadataMap.entrySet()) {
+      String column = entry.getKey();
+      if (_schema.hasColumn(column) || !configsByCol.containsKey(column)) {
+        continue;
+      }
+      if (!entry.getValue().isMaterializedChild()) {
+        continue;
+      }
+      if (augmented == null) {
+        augmented = new Schema();
+        augmented.setSchemaName(_schema.getSchemaName());
+        for (FieldSpec fieldSpec : _schema.getAllFieldSpecs()) {
+          augmented.addField(fieldSpec);
+        }
+      }
+      augmented.addField(entry.getValue().getFieldSpec());
+    }
+    return augmented == null ? _schema : augmented;
+  }
+
+  /// This method checks if there is any discrepancy between the segment and current table config and schema.
+  /// If so, it returns true indicating the segment needs to be reprocessed. Right now, the default columns,
+  /// all types of indices and column min/max values are checked against what's set in table config and schema.
   public boolean needProcess()
       throws Exception {
     SegmentMetadataImpl segmentMetadata = _segmentDirectory.getSegmentMetadata();
@@ -184,18 +308,32 @@ public class SegmentPreProcessor implements AutoCloseable {
     String segmentName = segmentMetadata.getName();
     try (SegmentDirectory.Reader segmentReader = _segmentDirectory.createReader()) {
       // Check if there is need to update default columns according to the schema.
-      if (_schema != null) {
-        DefaultColumnHandler defaultColumnHandler =
-            DefaultColumnHandlerFactory.getDefaultColumnHandler(null, segmentMetadata, _indexLoadingConfig, _schema,
-                null);
-        if (defaultColumnHandler.needUpdateDefaultColumns()) {
-          LOGGER.info("Found default columns need updates in segment: {}", segmentName);
-          return true;
-        }
+      DefaultColumnHandler defaultColumnHandler =
+          DefaultColumnHandlerFactory.getDefaultColumnHandler(null, segmentMetadata, _indexLoadingConfig, null);
+      if (defaultColumnHandler.needUpdateDefaultColumns()) {
+        LOGGER.info("Found default columns need updates in segment: {}", segmentName);
+        return true;
       }
-      // Check if there is need to update single-column indices, like inverted index, json index etc.
+      // Check if there is need to correct the value count of raw multi-value columns
+      List<String> columnsWithStaleEntryCount = MultiValueEntryCountRepair.getColumnsToRepair(segmentMetadata,
+          segmentReader);
+      if (!columnsWithStaleEntryCount.isEmpty()) {
+        LOGGER.info("Found stale total number of entries for columns: {} in segment: {}", columnsWithStaleEntryCount,
+            segmentName);
+        return true;
+      }
+      // Check if there is need to update single-column indices, like inverted index, json index etc. The
+      // OPEN_STRUCT child configs are resolved here for the same reason process() resolves them: without them a
+      // key's index settings are invisible, and a reload that would apply them is never triggered in the first
+      // place. A derived copy is used so a config shared across segments does not pick up this segment's children.
+      // Derive the schema and fill in missing columns once for all handlers, not once per handler. The schema comes
+      // from the configured columns only, so it is derived before the fill-in.
+      Map<String, FieldIndexConfigs> configuredByCol =
+          _indexLoadingConfig.withOpenStructChildConfigs(segmentMetadata).getFieldIndexConfigByColName();
+      Schema handlerSchema = schemaWithMaterializedChildColumns(configuredByCol);
+      Map<String, FieldIndexConfigs> filledConfigsByCol = fillMissingSegmentColumns(configuredByCol);
       for (IndexType<?, ?, ?> type : IndexService.getInstance().getAllIndexes()) {
-        if (createHandler(type).needUpdateIndices(segmentReader)) {
+        if (createHandler(type, filledConfigsByCol, handlerSchema).needUpdateIndices(segmentReader)) {
           LOGGER.info("Found index type: {} needs updates in segment: {}", type, segmentName);
           return true;
         }
@@ -205,6 +343,13 @@ public class SegmentPreProcessor implements AutoCloseable {
         LOGGER.info("Found startree index needs updates in segment: {}", segmentName);
         return true;
       }
+
+      // Check if there is need to create/modify/remove multi-col text index
+      if (needProcessMultiColumnTextIndex(segmentReader)) {
+        LOGGER.info("Found multi-column text index needs updates in segment: {}", segmentName);
+        return true;
+      }
+
       // Check if there is need to update column min max value.
       List<String> columnMinMaxValueUpdates = columnMinMaxValueUpdates();
       if (!columnMinMaxValueUpdates.isEmpty()) {
@@ -220,7 +365,7 @@ public class SegmentPreProcessor implements AutoCloseable {
     ColumnMinMaxValueGeneratorMode columnMinMaxValueGeneratorMode =
         _indexLoadingConfig.getColumnMinMaxValueGeneratorMode();
     if (columnMinMaxValueGeneratorMode == ColumnMinMaxValueGeneratorMode.NONE) {
-      return Collections.emptyList();
+      return List.of();
     }
     ColumnMinMaxValueGenerator columnMinMaxValueGenerator =
         new ColumnMinMaxValueGenerator(_segmentDirectory.getSegmentMetadata(), null, columnMinMaxValueGeneratorMode);
@@ -228,16 +373,18 @@ public class SegmentPreProcessor implements AutoCloseable {
   }
 
   private boolean needProcessStarTrees() {
+    SegmentMetadataImpl segmentMetadata = _segmentDirectory.getSegmentMetadata();
+    List<StarTreeV2Metadata> starTreeMetadataList = segmentMetadata.getStarTreeV2MetadataList();
     // Check if there is need to create/modify/remove star-trees.
     if (!_indexLoadingConfig.isEnableDynamicStarTreeCreation()) {
-      return false;
+      // Star-trees left unreadable by a column encoding change are still removed, see processStarTrees().
+      return starTreeMetadataList != null && !StarTreeBuilderUtils.findUnloadableDimensions(starTreeMetadataList,
+          segmentMetadata).isEmpty();
     }
 
-    SegmentMetadataImpl segmentMetadata = _segmentDirectory.getSegmentMetadata();
     List<StarTreeV2BuilderConfig> starTreeBuilderConfigs =
         StarTreeBuilderUtils.generateBuilderConfigs(_indexLoadingConfig.getStarTreeIndexConfigs(),
             _indexLoadingConfig.isEnableDefaultStarTree(), segmentMetadata);
-    List<StarTreeV2Metadata> starTreeMetadataList = segmentMetadata.getStarTreeV2MetadataList();
     // There are existing star-trees, but if they match the builder configs exactly,
     // then there is no need to generate the star-trees
 
@@ -248,21 +395,65 @@ public class SegmentPreProcessor implements AutoCloseable {
     return !starTreeBuilderConfigs.isEmpty();
   }
 
-  private boolean processStarTrees(File indexDir, @Nullable SegmentOperationsThrottler segmentOperationsThrottler)
+  private boolean needProcessMultiColumnTextIndex(SegmentDirectory.Reader segmentReader) {
+    return new MultiColumnTextIndexHandler(_segmentDirectory, _indexLoadingConfig,
+        _indexLoadingConfig.getMultiColTextIndexConfig()).needUpdateIndices(segmentReader);
+  }
+
+  private boolean processMultiColTextIndex(SegmentDirectory.Writer segmentWriter,
+      @Nullable SegmentOperationsThrottlerSet segmentOperationsThrottlerSet)
       throws Exception {
-    if (!_indexLoadingConfig.isEnableDynamicStarTreeCreation()) {
+    MultiColumnTextIndexHandler handler = new MultiColumnTextIndexHandler(_segmentDirectory, _indexLoadingConfig,
+        _indexLoadingConfig.getMultiColTextIndexConfig());
+    if (!handler.needUpdateIndices(segmentWriter)) {
       return false;
     }
+    if (segmentOperationsThrottlerSet != null) {
+      segmentOperationsThrottlerSet.getSegmentMultiColTextIndexPreprocessThrottler().acquire();
+    }
+    try {
+      handler.updateIndices(segmentWriter);
+      handler.postUpdateIndicesCleanup(segmentWriter);
+    } finally {
+      if (segmentOperationsThrottlerSet != null) {
+        segmentOperationsThrottlerSet.getSegmentMultiColTextIndexPreprocessThrottler().release();
+      }
+    }
+    return true;
+  }
 
+  private boolean processStarTrees(File indexDir,
+      @Nullable SegmentOperationsThrottlerSet segmentOperationsThrottlerSet)
+      throws Exception {
     SegmentMetadataImpl segmentMetadata = _segmentDirectory.getSegmentMetadata();
     String segmentName = segmentMetadata.getName();
+    List<StarTreeV2Metadata> starTreeMetadataList = segmentMetadata.getStarTreeV2MetadataList();
+
+    if (!_indexLoadingConfig.isEnableDynamicStarTreeCreation()) {
+      // A star-tree whose dimension column is no longer dictionary-encoded (e.g. because the column was added to
+      // 'noDictionaryColumns' and re-encoded by the forward index handler above) cannot be read, and fails the whole
+      // segment load. Drop it even here: removing star-trees only deletes files, so unlike rebuilding them it is
+      // cheap enough to do with dynamic star-tree creation disabled. When it is enabled the star-trees are rebuilt by
+      // the regular flow below, because their split order no longer matches the builder configs.
+      Set<String> unloadableDimensions = starTreeMetadataList != null
+          ? StarTreeBuilderUtils.findUnloadableDimensions(starTreeMetadataList, segmentMetadata)
+          : Set.of();
+      if (unloadableDimensions.isEmpty()) {
+        return false;
+      }
+      LOGGER.warn("Removing star-trees from segment: {} because dimension columns: {} are no longer "
+              + "dictionary-encoded. Enable dynamic star-tree creation to have them rebuilt", segmentName,
+          unloadableDimensions);
+      StarTreeBuilderUtils.removeStarTrees(indexDir);
+      return true;
+    }
+
     List<StarTreeV2BuilderConfig> starTreeBuilderConfigs =
         StarTreeBuilderUtils.generateBuilderConfigs(_indexLoadingConfig.getStarTreeIndexConfigs(),
             _indexLoadingConfig.isEnableDefaultStarTree(), segmentMetadata);
 
     boolean shouldGenerateStarTree = !starTreeBuilderConfigs.isEmpty();
     boolean shouldRemoveStarTree = false;
-    List<StarTreeV2Metadata> starTreeMetadataList = segmentMetadata.getStarTreeV2MetadataList();
     if (starTreeMetadataList != null) {
       // There are existing star-trees
       if (!shouldGenerateStarTree) {
@@ -280,8 +471,8 @@ public class SegmentPreProcessor implements AutoCloseable {
       return false;
     }
 
-    if (segmentOperationsThrottler != null) {
-      segmentOperationsThrottler.getSegmentStarTreePreprocessThrottler().acquire();
+    if (segmentOperationsThrottlerSet != null) {
+      segmentOperationsThrottlerSet.getSegmentStarTreePreprocessThrottler().acquire();
     }
     try {
       if (shouldRemoveStarTree) {
@@ -290,23 +481,35 @@ public class SegmentPreProcessor implements AutoCloseable {
         StarTreeBuilderUtils.removeStarTrees(indexDir);
       } else {
         // NOTE: Always use OFF_HEAP mode on server side.
-        try (MultipleTreesBuilder builder = new MultipleTreesBuilder(starTreeBuilderConfigs, indexDir,
-            MultipleTreesBuilder.BuildMode.OFF_HEAP)) {
+        // Pass _indexLoadingConfig so downstream readers can resolve table-level configs we set
+        MultipleTreesBuilder builder = new MultipleTreesBuilder(starTreeBuilderConfigs, indexDir,
+            MultipleTreesBuilder.BuildMode.OFF_HEAP, _indexLoadingConfig);
+        // We don't create the builder using the try-with-resources pattern because builder.close() performs
+        // some clean-up steps to roll back the star-tree index to the previous state if it exists. If this goes wrong
+        // the star-tree index can be in an inconsistent state. To prevent that, when builder.close() throws an
+        // exception we want to propagate that up instead of ignoring it. This can get clunky when using
+        // try-with-resources as in this scenario the close() exception will be added to the suppressed exception list
+        // rather than thrown as the main exception, even though the original exception thrown on build() is ignored.
+        try {
           builder.build();
+        } catch (Exception e) {
+          String tableNameWithType = _tableConfig.getTableName();
+          LOGGER.error("Failed to build star-tree index for table: {}, skipping", tableNameWithType, e);
+          ServerMetrics.get().addMeteredTableValue(tableNameWithType, ServerMeter.STAR_TREE_INDEX_BUILD_FAILURES, 1);
+        } finally {
+          builder.close();
         }
       }
     } finally {
-      if (segmentOperationsThrottler != null) {
-        segmentOperationsThrottler.getSegmentStarTreePreprocessThrottler().release();
+      if (segmentOperationsThrottlerSet != null) {
+        segmentOperationsThrottlerSet.getSegmentStarTreePreprocessThrottler().release();
       }
     }
     return true;
   }
 
-  /**
-   * Remove all the existing inverted index temp files before loading segments, by looking
-   * for all files in the directory and remove the ones with  '.bitmap.inv.tmp' extension.
-   */
+  /// Remove all the existing inverted index temp files before loading segments, by looking
+  /// for all files in the directory and remove the ones with  '.bitmap.inv.tmp' extension.
   private void removeInvertedIndexTempFiles(File indexDir) {
     File[] directoryListing = indexDir.listFiles();
     if (directoryListing == null) {

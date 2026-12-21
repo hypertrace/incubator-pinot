@@ -18,6 +18,7 @@
  */
 package org.apache.pinot.integration.tests.kafka.schemaregistry;
 
+import com.github.dockerjava.api.command.InspectContainerResponse;
 import java.util.HashMap;
 import java.util.Map;
 import org.slf4j.Logger;
@@ -26,6 +27,7 @@ import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.containers.KafkaContainer;
 import org.testcontainers.containers.Network;
 import org.testcontainers.containers.wait.strategy.Wait;
+import org.testcontainers.images.builder.Transferable;
 import org.testcontainers.utility.DockerImageName;
 
 
@@ -41,10 +43,23 @@ public class SchemaRegistryStarter {
   private SchemaRegistryStarter() {
   }
 
+  public static KafkaSchemaRegistryInstance createLocalInstance(int port) {
+    return new KafkaSchemaRegistryInstance(port);
+  }
+
   public static KafkaSchemaRegistryInstance startLocalInstance(int port) {
-    KafkaSchemaRegistryInstance kafkaSchemaRegistry = new KafkaSchemaRegistryInstance(port);
-    kafkaSchemaRegistry.start();
-    return kafkaSchemaRegistry;
+    KafkaSchemaRegistryInstance kafkaSchemaRegistry = createLocalInstance(port);
+    try {
+      kafkaSchemaRegistry.start();
+      return kafkaSchemaRegistry;
+    } catch (RuntimeException | Error startFailure) {
+      try {
+        kafkaSchemaRegistry.stop();
+      } catch (Throwable cleanupFailure) {
+        startFailure.addSuppressed(cleanupFailure);
+      }
+      throw startFailure;
+    }
   }
 
   public static class KafkaSchemaRegistryInstance {
@@ -63,13 +78,14 @@ public class SchemaRegistryStarter {
 
     public void start() {
       LOGGER.info("Starting schema registry");
-      if (_kafkaContainer != null || _schemaRegistryContainer != null) {
+      if (_network != null || _kafkaContainer != null || _schemaRegistryContainer != null) {
         throw new IllegalStateException("Schema registry is already running");
       }
 
       _network = Network.newNetwork();
 
-      _kafkaContainer = new KafkaContainer(KAFKA_DOCKER_IMAGE_NAME).withNetwork(_network).withNetworkAliases("kafka")
+      _kafkaContainer = new KafkaContainerWithStartupBarrier()
+          .withNetwork(_network).withNetworkAliases("kafka")
           .withCreateContainerCmdModifier(it -> it.withHostName("kafka")).waitingFor(Wait.forListeningPort());
       _kafkaContainer.start();
 
@@ -87,19 +103,70 @@ public class SchemaRegistryStarter {
 
     public void stop() {
       LOGGER.info("Stopping schema registry");
+      Throwable cleanupFailure = null;
       if (_schemaRegistryContainer != null) {
-        _schemaRegistryContainer.stop();
-        _schemaRegistryContainer = null;
+        try {
+          _schemaRegistryContainer.stop();
+          _schemaRegistryContainer = null;
+        } catch (Throwable t) {
+          cleanupFailure = t;
+        }
       }
 
       if (_kafkaContainer != null) {
-        _kafkaContainer.stop();
-        _kafkaContainer = null;
+        try {
+          _kafkaContainer.stop();
+          _kafkaContainer = null;
+        } catch (Throwable t) {
+          cleanupFailure = appendCleanupFailure(cleanupFailure, t);
+        }
       }
 
       if (_network != null) {
-        _network.close();
+        try {
+          _network.close();
+          _network = null;
+        } catch (Throwable t) {
+          cleanupFailure = appendCleanupFailure(cleanupFailure, t);
+        }
       }
+      if (cleanupFailure != null) {
+        if (cleanupFailure instanceof Error) {
+          throw (Error) cleanupFailure;
+        }
+        if (cleanupFailure instanceof RuntimeException) {
+          throw (RuntimeException) cleanupFailure;
+        }
+        throw new RuntimeException("Failed to stop schema registry cleanly", cleanupFailure);
+      }
+    }
+
+    private static Throwable appendCleanupFailure(Throwable cleanupFailure, Throwable failure) {
+      if (cleanupFailure == null) {
+        return failure;
+      }
+      cleanupFailure.addSuppressed(failure);
+      return cleanupFailure;
+    }
+  }
+
+  /// Waits for the startup script upload to complete before executing it. Used by a single fixture startup thread.
+  // Keep the existing ZooKeeper-based Confluent fixture while working around Testcontainers' startup race.
+  @SuppressWarnings("deprecation")
+  private static class KafkaContainerWithStartupBarrier extends KafkaContainer {
+    private static final String STARTUP_READY_FILE = "/tmp/pinot_kafka_startup_ready";
+
+    private KafkaContainerWithStartupBarrier() {
+      super(KAFKA_DOCKER_IMAGE_NAME);
+      withCommand("-c", "while [ ! -f " + STARTUP_READY_FILE
+          + " ]; do sleep 0.1; done; exec /tmp/testcontainers_start.sh");
+    }
+
+    @Override
+    protected void containerIsStarting(InspectContainerResponse containerInfo) {
+      // The script becomes visible before Docker closes its write handle. Executing it then can fail with ETXTBSY.
+      super.containerIsStarting(containerInfo);
+      copyFileToContainer(Transferable.of(new byte[0]), STARTUP_READY_FILE);
     }
   }
 }

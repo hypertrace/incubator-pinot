@@ -21,7 +21,7 @@ package org.apache.pinot.queries;
 import java.util.ArrayList;
 import java.util.List;
 import org.apache.datasketches.kll.KllDoublesSketch;
-import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriverImpl;
+import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriver;
 import org.apache.pinot.segment.local.segment.readers.GenericRowRecordReader;
 import org.apache.pinot.segment.spi.creator.SegmentGeneratorConfig;
 import org.apache.pinot.spi.config.table.TableConfig;
@@ -35,9 +35,7 @@ import org.apache.pinot.spi.data.readers.RecordReader;
 import org.apache.pinot.spi.utils.builder.TableConfigBuilder;
 
 
-/**
- * Variation of the PercentileKLLQueriesTest suite which tests PERCENTILE_KLL_MV
- */
+/// Variation of the PercentileKLLQueriesTest suite which tests PERCENTILE_KLL_MV
 public class PercentileKLLMVQueriesTest extends PercentileKLLQueriesTest {
   private static final int MAX_NUM_MULTI_VALUES = 10;
 
@@ -78,9 +76,8 @@ public class PercentileKLLMVQueriesTest extends PercentileKLLQueriesTest {
     config.setTableName(TABLE_NAME);
     config.setSegmentName(SEGMENT_NAME);
 
-    SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
     try (RecordReader recordReader = new GenericRowRecordReader(rows)) {
-      driver.init(config, recordReader);
+      SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(config, recordReader);
       driver.build();
     }
   }

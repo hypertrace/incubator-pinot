@@ -21,43 +21,61 @@ package org.apache.pinot.integration.tests;
 import com.fasterxml.jackson.core.type.TypeReference;
 import java.io.File;
 import java.io.IOException;
-import java.net.URISyntaxException;
-import java.net.URL;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.stream.IntStream;
 import org.apache.commons.io.FileUtils;
 import org.apache.helix.model.IdealState;
 import org.apache.pinot.client.ResultSetGroup;
-import org.apache.pinot.common.exception.HttpErrorStatusException;
+import org.apache.pinot.common.metrics.MetricValueUtils;
+import org.apache.pinot.common.metrics.ServerGauge;
+import org.apache.pinot.common.metrics.ServerMetrics;
+import org.apache.pinot.common.partition.function.MurmurPartitionFunction;
+import org.apache.pinot.common.restlet.resources.PinotTableReloadStatusResponse;
+import org.apache.pinot.common.restlet.resources.RebalanceConfig;
+import org.apache.pinot.common.restlet.resources.RebalanceResult;
+import org.apache.pinot.common.restlet.resources.ServerRebalanceJobStatusResponse;
 import org.apache.pinot.common.utils.LLCSegmentName;
-import org.apache.pinot.common.utils.SimpleHttpResponse;
 import org.apache.pinot.common.utils.helix.HelixHelper;
-import org.apache.pinot.common.utils.http.HttpClient;
-import org.apache.pinot.controller.api.resources.PauseStatusDetails;
-import org.apache.pinot.controller.api.resources.ServerRebalanceJobStatusResponse;
-import org.apache.pinot.controller.api.resources.ServerReloadControllerJobStatusResponse;
 import org.apache.pinot.controller.helix.core.PinotHelixResourceManager;
-import org.apache.pinot.controller.helix.core.rebalance.RebalanceConfig;
-import org.apache.pinot.controller.helix.core.rebalance.RebalanceResult;
 import org.apache.pinot.controller.helix.core.rebalance.TableRebalancer;
+import org.apache.pinot.core.data.manager.offline.ImmutableSegmentDataManager;
+import org.apache.pinot.core.data.manager.realtime.RealtimeSegmentDataManager;
+import org.apache.pinot.core.data.manager.realtime.RealtimeTableDataManager;
+import org.apache.pinot.core.data.manager.realtime.SegmentBuildTimeLeaseExtender;
+import org.apache.pinot.integration.tests.models.DelayedTableUpsertMetadataManager;
+import org.apache.pinot.segment.local.data.manager.SegmentDataManager;
 import org.apache.pinot.server.starter.helix.BaseServerStarter;
 import org.apache.pinot.spi.config.table.TableConfig;
 import org.apache.pinot.spi.config.table.TableType;
+import org.apache.pinot.spi.config.table.TenantConfig;
 import org.apache.pinot.spi.config.table.UpsertConfig;
+import org.apache.pinot.spi.data.FieldSpec.DataType;
 import org.apache.pinot.spi.data.Schema;
+import org.apache.pinot.spi.env.PinotConfiguration;
 import org.apache.pinot.spi.utils.CommonConstants;
+import org.apache.pinot.spi.utils.ConsumingSegmentConsistencyModeListener;
 import org.apache.pinot.spi.utils.JsonUtils;
 import org.apache.pinot.spi.utils.builder.TableNameBuilder;
 import org.apache.pinot.util.TestUtils;
 import org.testng.annotations.AfterClass;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeClass;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertFalse;
+import static org.testng.Assert.assertTrue;
+
 
 public class PartialUpsertTableRebalanceIntegrationTest extends BaseClusterIntegrationTest {
   private static final int NUM_SERVERS = 1;
@@ -83,12 +101,11 @@ public class PartialUpsertTableRebalanceIntegrationTest extends BaseClusterInteg
     TestUtils.ensureDirectoriesExistAndEmpty(_tempDir, _segmentDir, _tarDir);
 
     startZk();
+    // Start Kafka
+    startKafka();
     startController();
     startBroker();
     startServers(NUM_SERVERS);
-
-    // Start Kafka and push data into Kafka
-    startKafka();
 
     _resourceManager = _controllerStarter.getHelixResourceManager();
     _tableRebalancer = new TableRebalancer(_resourceManager.getHelixZkManager());
@@ -96,8 +113,13 @@ public class PartialUpsertTableRebalanceIntegrationTest extends BaseClusterInteg
     createSchemaAndTable();
   }
 
-  @Test
-  public void testRebalance()
+  @DataProvider
+  public Object[][] batchSizesPerServer() {
+    return new Object[][]{{RebalanceConfig.DISABLE_BATCH_SIZE_PER_SERVER}, {1}};
+  }
+
+  @Test(dataProvider = "batchSizesPerServer")
+  public void testRebalance(int batchSizePerServer)
       throws Exception {
     populateTables();
 
@@ -108,6 +130,7 @@ public class PartialUpsertTableRebalanceIntegrationTest extends BaseClusterInteg
     rebalanceConfig.setDryRun(false);
     rebalanceConfig.setMinAvailableReplicas(0);
     rebalanceConfig.setIncludeConsuming(true);
+    rebalanceConfig.setBatchSizePerServer(batchSizePerServer);
 
     // Add a new server
     BaseServerStarter serverStarter1 = startOneServer(NUM_SERVERS);
@@ -131,16 +154,12 @@ public class PartialUpsertTableRebalanceIntegrationTest extends BaseClusterInteg
     BaseServerStarter serverStarter2 = startOneServer(NUM_SERVERS + 1);
     rebalanceResult = _tableRebalancer.rebalance(tableConfig, rebalanceConfig, null);
 
-    // Check the number of servers after rebalancing
-    finalServers = _resourceManager.getServerInstancesForTable(getTableName(), TableType.REALTIME).size();
-
-    // Check that a server has been added
-    assertEquals(finalServers, NUM_SERVERS + 2, "Rebalancing didn't correctly add the new server");
-
     waitForRebalanceToComplete(rebalanceResult, 600_000L);
     waitForAllDocsLoaded(600_000L);
 
     // number of instances assigned can't be more than number of partitions for rf = 1
+    finalServers = _resourceManager.getServerInstancesForTable(getTableName(), TableType.REALTIME).size();
+    assertEquals(finalServers, getNumKafkaPartitions(), "Rebalancing didn't correctly add the new server");
     verifySegmentAssignment(rebalanceResult.getSegmentAssignment(), 5, getNumKafkaPartitions());
 
     _resourceManager.updateInstanceTags(serverStarter1.getInstanceId(), "", false);
@@ -153,82 +172,220 @@ public class PartialUpsertTableRebalanceIntegrationTest extends BaseClusterInteg
 
     verifySegmentAssignment(rebalanceResult.getSegmentAssignment(), 5, NUM_SERVERS);
 
+    // A rebalance with downtime returns once it replaces the IdealState, so wait for the ExternalView to catch up
+    // before checking the data: until then the moved segments are unavailable
     waitForRebalanceToComplete(rebalanceResult, 600_000L);
+    waitForClusterStateSettled(REALTIME_TABLE_NAME, 5, 5, 60_000L);
     waitForAllDocsLoaded(600_000L);
 
     serverStarter1.stop();
     serverStarter2.stop();
+    // Re-init the static executor because stopping servers shuts it down; required for subsequent operations.
+    SegmentBuildTimeLeaseExtender.initExecutor();
     TestUtils.waitForCondition(aVoid -> _resourceManager.dropInstance(serverStarter1.getInstanceId()).isSuccessful()
             && _resourceManager.dropInstance(serverStarter2.getInstanceId()).isSuccessful(), 60_000L,
         "Failed to drop servers");
   }
 
   @Test
-  public void testRebalanceWithBatching()
+  public void testRebalanceWaitsForOlderSegmentBeforeIncrement()
       throws Exception {
-    populateTables();
+    String tableName = "partialUpsertReadiness";
+    String tableNameWithType = TableNameBuilder.REALTIME.tableNameWithType(tableName);
+    String topic = getKafkaTopic() + "-readiness";
+    String tenant = "readinessTenant";
+    List<BaseServerStarter> servers = new ArrayList<>();
+    ExecutorService executor = Executors.newSingleThreadExecutor();
+    Future<RebalanceResult> rebalance = null;
+    DelayedTableUpsertMetadataManager delayedManager = null;
+    boolean tableAdded = false;
+    boolean schemaAdded = false;
+    boolean topicCreated = false;
+    try {
+      BaseServerStarter source = startOneServer(NUM_SERVERS);
+      servers.add(source);
+      _resourceManager.updateInstanceTags(source.getInstanceId(), tenant + "_REALTIME", false);
+      PinotConfiguration destinationConf = getServerConf(NUM_SERVERS + 1);
+      destinationConf.setProperty(CommonConstants.Server.INSTANCE_DATA_MANAGER_CONFIG_PREFIX + "."
+              + CommonConstants.Server.Upsert.CONFIG_PREFIX + "."
+              + CommonConstants.Server.Upsert.DEFAULT_METADATA_MANAGER_CLASS,
+          DelayedTableUpsertMetadataManager.class.getName());
+      BaseServerStarter destination = startOneServer(destinationConf);
+      servers.add(destination);
+      _resourceManager.updateInstanceTags(destination.getInstanceId(), tenant + "_REALTIME", false);
 
-    verifyIdealState(5, NUM_SERVERS);
+      createKafkaTopic(topic);
+      topicCreated = true;
+      Schema schema = new Schema.SchemaBuilder().setSchemaName(tableName)
+          .addSingleValueDimension(PRIMARY_KEY_COL, DataType.INT)
+          .addMetric("salary", DataType.INT)
+          .addDateTime(getTimeColumnName(), DataType.LONG, "1:MILLISECONDS:EPOCH", "1:MILLISECONDS")
+          .setPrimaryKeyColumns(List.of(PRIMARY_KEY_COL)).build();
+      addSchema(schema);
+      schemaAdded = true;
+      UpsertConfig upsert = new UpsertConfig(UpsertConfig.Mode.PARTIAL);
+      upsert.setPartialUpsertStrategies(Map.of("salary", UpsertConfig.Strategy.INCREMENT));
+      TableConfig tableConfig = createCSVUpsertTableConfig(tableName, topic, 2,
+          getCSVDecoderProperties(",", PRIMARY_KEY_COL + ",salary," + getTimeColumnName()), upsert, PRIMARY_KEY_COL);
+      tableConfig.setTenantConfig(new TenantConfig(getBrokerTenant(), tenant, null));
+      addTableConfig(tableConfig);
+      tableAdded = true;
+      waitForClusterStateSettled(tableNameWithType, 2, 1, 60_000L);
 
-    // setup the rebalance config
-    RebalanceConfig rebalanceConfig = new RebalanceConfig();
-    rebalanceConfig.setDryRun(false);
-    rebalanceConfig.setMinAvailableReplicas(0);
-    rebalanceConfig.setIncludeConsuming(true);
-    rebalanceConfig.setBatchSizePerServer(1);
+      Map<String, Map<String, String>> initialAssignment =
+          HelixHelper.getTableIdealState(_helixManager, tableNameWithType).getRecord().getMapFields();
+      assertEquals(initialAssignment.values().stream()
+          .filter(instances -> instances.containsKey(source.getInstanceId())).count(), 1L);
+      assertEquals(initialAssignment.values().stream()
+          .filter(instances -> instances.containsKey(destination.getInstanceId())).count(), 1L);
+      int partition = initialAssignment.entrySet().stream()
+          .filter(entry -> entry.getValue().containsKey(source.getInstanceId()))
+          .mapToInt(entry -> new LLCSegmentName(entry.getKey()).getPartitionGroupId()).findFirst().orElseThrow();
 
-    // Add a new server
-    BaseServerStarter serverStarter1 = startOneServer(NUM_SERVERS);
+      // Warm both servers on this same table, so the old table-wide readiness latch has already passed.
+      // S1 owns the base keys; S2 contains disjoint keys, leaving the target key's history only in S1.
+      MurmurPartitionFunction partitionFunction = new MurmurPartitionFunction(2, null);
+      int[][] keys = new int[2][];
+      for (int p = 0; p < 2; p++) {
+        int partitionId = p;
+        keys[p] = IntStream.range(0, 100)
+            .filter(key -> partitionFunction.getPartition(Integer.toString(key)) == partitionId).limit(2).toArray();
+        assertEquals(keys[p].length, 2);
+      }
+      long timestamp = System.currentTimeMillis();
+      pushCsvIntoKafka(List.of(keys[0][0] + ",100," + timestamp, keys[1][0] + ",100," + timestamp), topic, 0);
+      waitForSalarySum(tableName, 200);
+      getOrCreateAdminClient().getTableClient().forceCommit(tableName);
+      waitForClusterStateSettled(tableNameWithType, 4, 1, 60_000L);
+      pushCsvIntoKafka(List.of(keys[0][1] + ",1," + (timestamp + 1), keys[1][1] + ",1," + (timestamp + 1)), topic, 0);
+      waitForSalarySum(tableName, 202);
+      getOrCreateAdminClient().getTableClient().forceCommit(tableName);
+      waitForClusterStateSettled(tableNameWithType, 6, 1, 60_000L);
 
-    // Now we trigger a rebalance operation
-    TableConfig tableConfig = _resourceManager.getTableConfig(REALTIME_TABLE_NAME);
-    RebalanceResult rebalanceResult = _tableRebalancer.rebalance(tableConfig, rebalanceConfig, null);
+      Map<String, Map<String, String>> assignment =
+          HelixHelper.getTableIdealState(_helixManager, tableNameWithType).getRecord().getMapFields();
+      String baseSegment = findReadinessSegment(assignment, partition, 0);
+      String predecessor = findReadinessSegment(assignment, partition, 1);
+      String consuming = findReadinessSegment(assignment, partition, 2);
+      RealtimeTableDataManager destinationTable = (RealtimeTableDataManager) destination.getServerInstance()
+          .getInstanceDataManager().getTableDataManager(tableNameWithType);
+      delayedManager = (DelayedTableUpsertMetadataManager) destinationTable.getTableUpsertMetadataManager();
+      delayedManager.delaySegment(baseSegment);
 
-    // Check the number of servers after rebalancing
-    int finalServers = _resourceManager.getServerInstancesForTable(getTableName(), TableType.REALTIME).size();
+      // Move the source's partition onto the already-warm destination. Run the synchronous rebalancer separately
+      // so this thread can hold S1 until S2 has loaded and S3 has reached its readiness wait.
+      _resourceManager.updateInstanceTags(source.getInstanceId(), "", false);
+      RebalanceConfig config = new RebalanceConfig();
+      config.setDryRun(false);
+      config.setReassignInstances(true);
+      config.setIncludeConsuming(true);
+      config.setForceCommit(false);
+      config.setMinAvailableReplicas(0);
+      rebalance = executor.submit(() -> _tableRebalancer.rebalance(tableConfig, config, null));
+      assertTrue(delayedManager.awaitDelayedLoad(60, TimeUnit.SECONDS), "S1 never reached the destination");
+      TestUtils.waitForCondition(aVoid -> {
+        SegmentDataManager manager = destinationTable.getSegmentDataManager(predecessor);
+        return manager instanceof ImmutableSegmentDataManager
+            && ((ImmutableSegmentDataManager) manager).isPartitionMetadataInitialized()
+            && destinationTable.getSegmentDataManager(consuming) instanceof RealtimeSegmentDataManager
+            && isWaitingForReadiness(tableNameWithType, partition);
+      }, 100L, 60_000L, "S3 did not wait for S1 after its immediate predecessor S2 was loaded");
+      RealtimeSegmentDataManager consumer =
+          (RealtimeSegmentDataManager) destinationTable.getSegmentDataManager(consuming);
+      String initialOffset = consumer.getCurrentOffset().toString();
+      assertEquals(consumer.getSegment().getNumDocsIndexed(), 0);
 
-    // Check that a server has been added
-    assertEquals(finalServers, NUM_SERVERS + 1, "Rebalancing didn't correctly add the new server");
+      pushCsvIntoKafka(List.of(keys[partition][0] + ",7," + (timestamp + 2),
+          keys[partition][0] + ",11," + (timestamp + 3)), topic, 0);
+      assertTrue(isWaitingForReadiness(tableNameWithType, partition));
+      assertEquals(consumer.getCurrentOffset().toString(), initialOffset);
+      assertEquals(consumer.getSegment().getNumDocsIndexed(), 0);
+      assertFalse(rebalance.isDone(), "Rebalance completed while S1 metadata was still blocked");
 
-    waitForRebalanceToComplete(rebalanceResult, 600_000L);
-    waitForAllDocsLoaded(600_000L);
+      delayedManager.releaseDelayedLoad();
+      assertEquals(rebalance.get(60, TimeUnit.SECONDS).getStatus(), RebalanceResult.Status.DONE);
+      waitForClusterStateSettled(tableNameWithType, 6, 1, 60_000L);
+      waitForSalarySum(tableName, 220);
+      assertEquals(getPinotConnection().execute("SELECT salary FROM " + tableName + " WHERE " + PRIMARY_KEY_COL
+          + " = " + keys[partition][0]).getResultSet(0).getInt(0), 118);
+    } finally {
+      if (delayedManager != null) {
+        delayedManager.releaseDelayedLoad();
+      }
+      if (rebalance != null) {
+        rebalance.cancel(true);
+      }
+      executor.shutdownNow();
+      try {
+        assertTrue(executor.awaitTermination(60, TimeUnit.SECONDS), "Rebalance executor did not stop");
+      } finally {
+        try {
+          if (tableAdded) {
+            dropRealtimeTable(tableName);
+            waitForEVToDisappear(tableNameWithType);
+          }
+        } finally {
+          try {
+            stopReadinessServers(servers);
+          } finally {
+            SegmentBuildTimeLeaseExtender.initExecutor();
+            try {
+              if (schemaAdded) {
+                deleteSchema(tableName);
+              }
+            } finally {
+              if (topicCreated) {
+                deleteKafkaTopic(topic);
+              }
+            }
+          }
+        }
+      }
+    }
+  }
 
-    verifySegmentAssignment(rebalanceResult.getSegmentAssignment(), 5, finalServers);
+  private void stopReadinessServers(List<BaseServerStarter> servers) {
+    AssertionError failure = new AssertionError("Failed to clean up readiness test servers");
+    for (BaseServerStarter server : servers) {
+      try {
+        server.stop();
+      } catch (Exception | AssertionError e) {
+        failure.addSuppressed(e);
+      }
+    }
+    for (BaseServerStarter server : servers) {
+      try {
+        TestUtils.waitForCondition(aVoid -> _resourceManager.dropInstance(server.getInstanceId()).isSuccessful(),
+            60_000L, "Failed to drop readiness test server");
+      } catch (Exception | AssertionError e) {
+        failure.addSuppressed(e);
+      }
+    }
+    if (failure.getSuppressed().length > 0) {
+      throw failure;
+    }
+  }
 
-    // Add a new server
-    BaseServerStarter serverStarter2 = startOneServer(NUM_SERVERS + 1);
-    rebalanceResult = _tableRebalancer.rebalance(tableConfig, rebalanceConfig, null);
+  private static String findReadinessSegment(Map<String, Map<String, String>> assignment, int partition, int sequence) {
+    return assignment.keySet().stream().map(LLCSegmentName::new)
+        .filter(name -> name.getPartitionGroupId() == partition && name.getSequenceNumber() == sequence)
+        .map(LLCSegmentName::getSegmentName).findFirst().orElseThrow();
+  }
 
-    // Check the number of servers after rebalancing
-    finalServers = _resourceManager.getServerInstancesForTable(getTableName(), TableType.REALTIME).size();
+  private void waitForSalarySum(String tableName, int expected) {
+    TestUtils.waitForCondition(aVoid -> {
+      try {
+        return getPinotConnection().execute("SELECT SUM(salary) FROM " + tableName)
+            .getResultSet(0).getDouble(0) == expected;
+      } catch (Exception e) {
+        return false;
+      }
+    }, 100L, 60_000L, "Unexpected salary total for " + tableName + ": expected " + expected);
+  }
 
-    // Check that a server has been added
-    assertEquals(finalServers, NUM_SERVERS + 2, "Rebalancing didn't correctly add the new server");
-
-    waitForRebalanceToComplete(rebalanceResult, 600_000L);
-    waitForAllDocsLoaded(600_000L);
-
-    // number of instances assigned can't be more than number of partitions for rf = 1
-    verifySegmentAssignment(rebalanceResult.getSegmentAssignment(), 5, getNumKafkaPartitions());
-
-    _resourceManager.updateInstanceTags(serverStarter1.getInstanceId(), "", false);
-    _resourceManager.updateInstanceTags(serverStarter2.getInstanceId(), "", false);
-
-    rebalanceConfig.setReassignInstances(true);
-    rebalanceConfig.setDowntime(true);
-
-    rebalanceResult = _tableRebalancer.rebalance(tableConfig, rebalanceConfig, null);
-
-    verifySegmentAssignment(rebalanceResult.getSegmentAssignment(), 5, NUM_SERVERS);
-
-    waitForRebalanceToComplete(rebalanceResult, 600_000L);
-    waitForAllDocsLoaded(600_000L);
-
-    serverStarter1.stop();
-    serverStarter2.stop();
-    TestUtils.waitForCondition(aVoid -> _resourceManager.dropInstance(serverStarter1.getInstanceId()).isSuccessful()
-            && _resourceManager.dropInstance(serverStarter2.getInstanceId()).isSuccessful(), 60_000L,
-        "Failed to drop servers");
+  private static boolean isWaitingForReadiness(String tableNameWithType, int partition) {
+    return MetricValueUtils.getPartitionGaugeValue(ServerMetrics.get(), tableNameWithType, partition,
+        ServerGauge.CONSUMERS_WAITING_FOR_READINESS) > 0;
   }
 
   @Test
@@ -236,56 +393,61 @@ public class PartialUpsertTableRebalanceIntegrationTest extends BaseClusterInteg
       throws Exception {
     pushAvroIntoKafka(_avroFiles);
     waitForAllDocsLoaded(600_000L, 300);
+    assertLatestRowPerClientId();
 
-    String statusResponse = reloadRealtimeTable(getTableName());
-    Map<String, String> statusResponseJson =
-        JsonUtils.stringToObject(statusResponse, new TypeReference<Map<String, String>>() {
-        });
-    String reloadResponse = statusResponseJson.get("status");
-    int jsonStartIndex = reloadResponse.indexOf("{");
-    String trimmedResponse = reloadResponse.substring(jsonStartIndex);
-    Map<String, Map<String, String>> reloadStatus =
-        JsonUtils.stringToObject(trimmedResponse, new TypeReference<Map<String, Map<String, String>>>() {
-        });
-    String reloadJobId = reloadStatus.get(REALTIME_TABLE_NAME).get("reloadJobId");
-    waitForReloadToComplete(reloadJobId, 600_000L);
-    waitForAllDocsLoaded(600_000L, 300);
-    verifyIdealState(4, NUM_SERVERS); // 4 because reload triggers commit of consuming segments
+    // Partial-upsert tables need PROTECTED consuming segment consistency mode for reload to force-commit
+    // consuming segments; RESTRICTED skips force-commit and reload never completes. Set explicitly here
+    // rather than relying on the default so this test doesn't depend on it.
+    try {
+      updateClusterConfig(
+          Map.of(CommonConstants.ConfigChangeListenerConstants.CONSUMING_SEGMENT_CONSISTENCY_MODE,
+              ConsumingSegmentConsistencyModeListener.Mode.PROTECTED.name()));
+      Thread.sleep(5000); // Allow server to pick up cluster config from ZK
+
+      String statusResponse = reloadRealtimeTable(getTableName());
+      Map<String, String> statusResponseJson =
+          JsonUtils.stringToObject(statusResponse, new TypeReference<Map<String, String>>() {
+          });
+      String reloadResponse = statusResponseJson.get("status");
+      int jsonStartIndex = reloadResponse.indexOf("{");
+      String trimmedResponse = reloadResponse.substring(jsonStartIndex);
+      Map<String, Map<String, String>> reloadStatus =
+          JsonUtils.stringToObject(trimmedResponse, new TypeReference<Map<String, Map<String, String>>>() {
+          });
+      String reloadJobId = reloadStatus.get(REALTIME_TABLE_NAME).get("reloadJobId");
+      waitForReloadToComplete(reloadJobId, 600_000L);
+      waitForAllDocsLoaded(600_000L, 300);
+      // Reload job status only tracks per-segment reload completion, not IdealState settlement.
+      // For partial-upsert reload the CONSUMING segment is force-committed and a new CONSUMING
+      // segment is created; wait until IdealState settles (expected count, no OFFLINE) and
+      // ExternalView catches up, sustained across a few samples.
+      waitForClusterStateSettled(REALTIME_TABLE_NAME, 4, 5, 60_000L);
+      verifyIdealState(4, NUM_SERVERS); // 4 because reload triggers commit of consuming segments
+      // The force-committed segments keep the latest row per key
+      assertLatestRowPerClientId();
+    } finally {
+      deleteClusterConfig(CommonConstants.ConfigChangeListenerConstants.CONSUMING_SEGMENT_CONSISTENCY_MODE);
+    }
   }
 
   @AfterMethod
   public void afterMethod()
       throws Exception {
     String realtimeTableName = TableNameBuilder.REALTIME.tableNameWithType(getTableName());
-    getControllerRequestClient().pauseConsumption(realtimeTableName);
-    TestUtils.waitForCondition((aVoid) -> {
-      try {
-        PauseStatusDetails pauseStatusDetails = getControllerRequestClient().getPauseStatusDetails(realtimeTableName);
-        return pauseStatusDetails.getConsumingSegments().isEmpty();
-      } catch (IOException e) {
-        throw new RuntimeException(e);
-      }
-    }, 60_000L, "Failed to drop the segments");
 
-    // Test dropping all segments one by one
-    List<String> segments = listSegments(realtimeTableName);
-    for (String segment : segments) {
-      dropSegment(realtimeTableName, segment);
-    }
+    // Drop the table entirely to clean up all segments and server-side upsert state.
+    // This is more reliable than the pause/drop-segments/restart cycle because it uses
+    // the standard table lifecycle and avoids issues with stale controller/server state.
+    dropRealtimeTable(getTableName());
+    waitForTableDataManagerRemoved(realtimeTableName);
+    waitForEVToDisappear(realtimeTableName);
 
-    // NOTE: There is a delay to remove the segment from property store
-    TestUtils.waitForCondition((aVoid) -> {
-      try {
-        return listSegments(realtimeTableName).isEmpty();
-      } catch (IOException e) {
-        throw new RuntimeException(e);
-      }
-    }, 60_000L, "Failed to drop the segments");
+    // Delete and recreate the Kafka topic for a clean stream
+    deleteKafkaTopic(getKafkaTopic());
+    createKafkaTopic(getKafkaTopic());
 
-    stopKafka(); // to clean up the topic
-    restartServers();
-    startKafka();
-    getControllerRequestClient().resumeConsumption(realtimeTableName);
+    // Recreate the table — this triggers fresh consuming segment creation
+    addTableConfig(_tableConfig);
   }
 
   protected void verifySegmentAssignment(Map<String, Map<String, String>> segmentAssignment, int numSegmentsExpected,
@@ -294,9 +456,8 @@ public class PartialUpsertTableRebalanceIntegrationTest extends BaseClusterInteg
 
     int maxSequenceNumber = 0;
     for (Map.Entry<String, Map<String, String>> entry : segmentAssignment.entrySet()) {
-      String segmentName = entry.getKey();
-      if (LLCSegmentName.isLowLevelConsumerSegmentName(segmentName)) {
-        LLCSegmentName llcSegmentName = new LLCSegmentName(segmentName);
+      LLCSegmentName llcSegmentName = LLCSegmentName.of(entry.getKey());
+      if (llcSegmentName != null) {
         maxSequenceNumber = Math.max(maxSequenceNumber, llcSegmentName.getSequenceNumber());
       }
     }
@@ -308,18 +469,26 @@ public class PartialUpsertTableRebalanceIntegrationTest extends BaseClusterInteg
       Map<String, String> instanceStateMap = entry.getValue();
 
       // Verify that all segments have the correct state
-      assertEquals(instanceStateMap.size(), 1);
+      assertEquals(instanceStateMap.size(), 1,
+          "Segment " + segmentName + " has unexpected replica count. instanceStateMap=" + instanceStateMap
+              + ", assignment=" + segmentAssignment);
       Map.Entry<String, String> instanceIdAndState = instanceStateMap.entrySet().iterator().next();
       String state = instanceIdAndState.getValue();
-      if (LLCSegmentName.isLowLevelConsumerSegmentName(segmentName)) {
-        LLCSegmentName llcSegmentName = new LLCSegmentName(segmentName);
+      LLCSegmentName llcSegmentName = LLCSegmentName.of(segmentName);
+      if (llcSegmentName != null) {
         if (llcSegmentName.getSequenceNumber() < maxSequenceNumber) {
-          assertEquals(state, CommonConstants.Helix.StateModel.SegmentStateModel.ONLINE);
+          assertEquals(state, CommonConstants.Helix.StateModel.SegmentStateModel.ONLINE,
+              "Older segment " + segmentName + " on instance " + instanceIdAndState.getKey()
+                  + " expected ONLINE. maxSeq=" + maxSequenceNumber + ", assignment=" + segmentAssignment);
         } else {
-          assertEquals(state, CommonConstants.Helix.StateModel.SegmentStateModel.CONSUMING);
+          assertEquals(state, CommonConstants.Helix.StateModel.SegmentStateModel.CONSUMING,
+              "Newest segment " + segmentName + " on instance " + instanceIdAndState.getKey()
+                  + " expected CONSUMING. maxSeq=" + maxSequenceNumber + ", assignment=" + segmentAssignment);
         }
       } else {
-        assertEquals(state, CommonConstants.Helix.StateModel.SegmentStateModel.ONLINE);
+        assertEquals(state, CommonConstants.Helix.StateModel.SegmentStateModel.ONLINE,
+            "Uploaded segment " + segmentName + " on instance " + instanceIdAndState.getKey()
+                + " expected ONLINE. assignment=" + segmentAssignment);
       }
 
       // Verify that all segments of the same partition are mapped to the same server
@@ -371,6 +540,7 @@ public class PartialUpsertTableRebalanceIntegrationTest extends BaseClusterInteg
   @AfterClass
   public void tearDown()
       throws IOException {
+    dropRealtimeTable(getTableName());
     stopServer();
     stopBroker();
     stopController();
@@ -404,7 +574,7 @@ public class PartialUpsertTableRebalanceIntegrationTest extends BaseClusterInteg
       throws Exception {
     TestUtils.waitForCondition(aVoid -> {
       try {
-        return getCurrentCountStarResultWithoutUpsert() == expectedCount;
+        return getCurrentRawCountStarResult(getTableName()) == expectedCount;
       } catch (Exception e) {
         return null;
       }
@@ -432,18 +602,10 @@ public class PartialUpsertTableRebalanceIntegrationTest extends BaseClusterInteg
 
     TestUtils.waitForCondition(aVoid -> {
       try {
-        String requestUrl = getControllerRequestURLBuilder().forTableRebalanceStatus(jobId);
-        try {
-          SimpleHttpResponse httpResponse =
-              HttpClient.wrapAndThrowHttpException(getHttpClient().sendGetRequest(new URL(requestUrl).toURI(), null));
-
-          ServerRebalanceJobStatusResponse serverRebalanceJobStatusResponse =
-              JsonUtils.stringToObject(httpResponse.getResponse(), ServerRebalanceJobStatusResponse.class);
-          RebalanceResult.Status status = serverRebalanceJobStatusResponse.getTableRebalanceProgressStats().getStatus();
-          return status != RebalanceResult.Status.IN_PROGRESS;
-        } catch (HttpErrorStatusException | URISyntaxException e) {
-          throw new IOException(e);
-        }
+        ServerRebalanceJobStatusResponse serverRebalanceJobStatusResponse = getOrCreateAdminClient()
+            .getRebalanceClient().getRebalanceStatusObject(jobId);
+        RebalanceResult.Status status = serverRebalanceJobStatusResponse.getTableRebalanceProgressStats().getStatus();
+        return status != RebalanceResult.Status.IN_PROGRESS;
       } catch (Exception e) {
         return null;
       }
@@ -454,16 +616,9 @@ public class PartialUpsertTableRebalanceIntegrationTest extends BaseClusterInteg
       throws Exception {
     TestUtils.waitForCondition(aVoid -> {
       try {
-        String requestUrl = getControllerRequestURLBuilder().forSegmentReloadStatus(reloadJobId);
-        try {
-          SimpleHttpResponse httpResponse =
-              HttpClient.wrapAndThrowHttpException(_httpClient.sendGetRequest(new URL(requestUrl).toURI(), null));
-          ServerReloadControllerJobStatusResponse segmentReloadStatusValue =
-              JsonUtils.stringToObject(httpResponse.getResponse(), ServerReloadControllerJobStatusResponse.class);
-          return segmentReloadStatusValue.getSuccessCount() == segmentReloadStatusValue.getTotalSegmentCount();
-        } catch (HttpErrorStatusException | URISyntaxException e) {
-          throw new IOException(e);
-        }
+        PinotTableReloadStatusResponse segmentReloadStatusValue = getOrCreateAdminClient().getSegmentClient()
+            .getSegmentReloadStatusObject(reloadJobId);
+        return segmentReloadStatusValue.getSuccessCount() == segmentReloadStatusValue.getTotalSegmentCount();
       } catch (Exception e) {
         return null;
       }
@@ -475,7 +630,7 @@ public class PartialUpsertTableRebalanceIntegrationTest extends BaseClusterInteg
       throws Exception {
     TestUtils.waitForCondition(aVoid -> {
       try {
-        boolean c1 = getCurrentCountStarResultWithoutUpsert() == getCountStarResultWithoutUpsert();
+        boolean c1 = getCurrentRawCountStarResult(getTableName()) == getCountStarResultWithoutUpsert();
         boolean c2 = getCurrentCountStarResult() == getCountStarResult();
         // verify there are no null rows
         boolean c3 =
@@ -485,11 +640,15 @@ public class PartialUpsertTableRebalanceIntegrationTest extends BaseClusterInteg
         return null;
       }
     }, 100L, timeoutMs, "Failed to load all documents");
+    assertLatestRowPerClientId();
   }
 
-  private long getCurrentCountStarResultWithoutUpsert() {
-    return getPinotConnection().execute("SELECT COUNT(*) FROM " + getTableName() + " OPTION(skipUpsert=true)")
-        .getResultSet(0).getLong(0);
+  /// Every column is non-null and the default strategy is OVERWRITE, so the table serves, per clientId, the Avro
+  /// record with the largest DaysSinceEpoch. The streaming and the uploaded copies of a record are identical.
+  private void assertLatestRowPerClientId()
+      throws Exception {
+    assertLatestRowPerKey(getTableName(), _avroFiles, PRIMARY_KEY_COL, getTimeColumnName(),
+        List.of(PRIMARY_KEY_COL, "city", "description", "salary", getTimeColumnName()));
   }
 
   private long getCountStarResultWithoutUpsert() {

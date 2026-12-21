@@ -22,12 +22,13 @@ import com.google.common.base.Preconditions;
 import javax.annotation.Nullable;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.pinot.segment.local.data.manager.TableDataManager;
-import org.apache.pinot.segment.local.utils.SegmentOperationsThrottler;
+import org.apache.pinot.segment.local.utils.SegmentOperationsThrottlerSet;
 import org.apache.pinot.spi.config.table.DedupConfig;
 import org.apache.pinot.spi.config.table.TableConfig;
 import org.apache.pinot.spi.data.Schema;
 import org.apache.pinot.spi.env.PinotConfiguration;
 import org.apache.pinot.spi.utils.CommonConstants.Server.Dedup;
+import org.apache.pinot.spi.utils.PinotReflectionUtils;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -40,7 +41,7 @@ public class TableDedupMetadataManagerFactory {
 
   public static TableDedupMetadataManager create(PinotConfiguration instanceDedupConfig, TableConfig tableConfig,
       Schema schema, TableDataManager tableDataManager,
-      @Nullable SegmentOperationsThrottler segmentOperationsThrottler) {
+      @Nullable SegmentOperationsThrottlerSet segmentOperationsThrottlerSet) {
     String tableNameWithType = tableConfig.getTableName();
     Preconditions.checkArgument(tableConfig.isDedupEnabled(), "Dedup must be enabled for table: %s", tableNameWithType);
     DedupConfig dedupConfig = tableConfig.getDedupConfig();
@@ -55,8 +56,9 @@ public class TableDedupMetadataManagerFactory {
       LOGGER.info("Creating TableDedupMetadataManager with class: {} for table: {}", metadataManagerClass,
           tableNameWithType);
       try {
-        metadataManager =
-            (TableDedupMetadataManager) Class.forName(metadataManagerClass).getConstructor().newInstance();
+        metadataManager = PinotReflectionUtils.loadClassWithoutInitializing(metadataManagerClass,
+                TableDedupMetadataManager.class, TableDedupMetadataManagerFactory.class.getClassLoader())
+            .getConstructor().newInstance();
       } catch (Exception e) {
         throw new RuntimeException(
             String.format("Caught exception while constructing TableDedupMetadataManager with class: %s for table: %s",
@@ -66,7 +68,7 @@ public class TableDedupMetadataManagerFactory {
       LOGGER.info("Creating ConcurrentMapTableDedupMetadataManager for table: {}", tableNameWithType);
       metadataManager = new ConcurrentMapTableDedupMetadataManager();
     }
-    metadataManager.init(instanceDedupConfig, tableConfig, schema, tableDataManager, segmentOperationsThrottler);
+    metadataManager.init(instanceDedupConfig, tableConfig, schema, tableDataManager, segmentOperationsThrottlerSet);
     return metadataManager;
   }
 }

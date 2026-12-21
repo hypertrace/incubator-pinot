@@ -22,10 +22,8 @@ import javax.annotation.Nullable;
 import org.apache.pinot.spi.data.readers.GenericRow;
 
 
-/**
- * A container class for holding the result of a decoder
- * At any point in time, only one of Result or exception is set as null.
- */
+/// A container class for holding the result of a decoder
+/// At any point in time, only one of Result or exception is set as null.
 public final class StreamDataDecoderResult {
   private final GenericRow _result;
   private final Exception _exception;
@@ -43,5 +41,10 @@ public final class StreamDataDecoderResult {
   @Nullable
   public Exception getException() {
     return _exception;
+  }
+
+  /// Whether decoding failed with a [RetriableDecodeException]: decode the message again, don't drop it.
+  public boolean isRetriable() {
+    return _exception instanceof RetriableDecodeException;
   }
 }

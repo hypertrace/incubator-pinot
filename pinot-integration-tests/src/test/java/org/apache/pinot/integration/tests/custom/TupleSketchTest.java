@@ -19,21 +19,19 @@
 package org.apache.pinot.integration.tests.custom;
 
 import com.fasterxml.jackson.databind.JsonNode;
-import com.google.common.collect.ImmutableList;
 import java.io.File;
+import java.lang.foreign.MemorySegment;
 import java.nio.ByteBuffer;
 import java.util.Base64;
 import java.util.List;
-import java.util.Random;
 import org.apache.avro.file.DataFileWriter;
 import org.apache.avro.generic.GenericData;
-import org.apache.avro.generic.GenericDatumWriter;
-import org.apache.datasketches.tuple.Intersection;
-import org.apache.datasketches.tuple.Sketch;
-import org.apache.datasketches.tuple.aninteger.IntegerSketch;
+import org.apache.datasketches.tuple.TupleIntersection;
+import org.apache.datasketches.tuple.TupleSketch;
 import org.apache.datasketches.tuple.aninteger.IntegerSummary;
+import org.apache.datasketches.tuple.aninteger.IntegerSummaryDeserializer;
 import org.apache.datasketches.tuple.aninteger.IntegerSummarySetOperations;
-import org.apache.pinot.core.common.ObjectSerDeUtils;
+import org.apache.datasketches.tuple.aninteger.IntegerTupleSketch;
 import org.apache.pinot.spi.data.FieldSpec;
 import org.apache.pinot.spi.data.Schema;
 import org.testng.annotations.Test;
@@ -67,11 +65,27 @@ public class TupleSketchTest extends CustomDataQueryClusterIntegrationTest {
     JsonNode jsonNode = postQuery(query);
     long distinctCount = jsonNode.get("resultTable").get("rows").get(0).get(0).asLong();
     byte[] rawSketchBytes = Base64.getDecoder().decode(jsonNode.get("resultTable").get("rows").get(0).get(1).asText());
-    Sketch<IntegerSummary> deserializedSketch =
-        ObjectSerDeUtils.DATA_SKETCH_INT_TUPLE_SER_DE.deserialize(rawSketchBytes);
+    TupleSketch<IntegerSummary> deserializedSketch =
+        TupleSketch.heapifySketch(MemorySegment.ofArray(rawSketchBytes), new IntegerSummaryDeserializer());
 
     assertTrue(distinctCount > 0);
     assertEquals(Double.valueOf(deserializedSketch.getEstimate()).longValue(), distinctCount);
+    assertTrue(jsonNode.get("resultTable").get("rows").get(0).get(2).asLong() > 0);
+    assertTrue(jsonNode.get("resultTable").get("rows").get(0).get(3).asLong() > 0);
+
+    String parameterizedQuery =
+        String.format(
+            "SELECT DISTINCT_COUNT_TUPLE_SKETCH(%s, 'nominalEntries=16384;accumulatorThreshold=10'), "
+                + "DISTINCT_COUNT_RAW_INTEGER_SUM_TUPLE_SKETCH(%s, 'nominalEntries=16384;accumulatorThreshold=10'), "
+                + "SUM_VALUES_INTEGER_SUM_TUPLE_SKETCH(%s, 'nominalEntries=16384;accumulatorThreshold=10'), "
+                + "AVG_VALUE_INTEGER_SUM_TUPLE_SKETCH(%s, 'nominalEntries=16384;accumulatorThreshold=10') FROM %s",
+            MET_TUPLE_SKETCH_BYTES, MET_TUPLE_SKETCH_BYTES, MET_TUPLE_SKETCH_BYTES, MET_TUPLE_SKETCH_BYTES,
+            getTableName());
+    jsonNode = postQuery(parameterizedQuery);
+    assertTrue(jsonNode.get("resultTable").get("rows").get(0).get(0).asLong() > 0);
+    byte[] sketchBytes = Base64.getDecoder().decode(jsonNode.get("resultTable").get("rows").get(0).get(1).asText());
+    assertTrue(TupleSketch.heapifySketch(MemorySegment.ofArray(sketchBytes), new IntegerSummaryDeserializer())
+        .getEstimate() > 0);
     assertTrue(jsonNode.get("resultTable").get("rows").get(0).get(2).asLong() > 0);
     assertTrue(jsonNode.get("resultTable").get("rows").get(0).get(3).asLong() > 0);
   }
@@ -152,11 +166,13 @@ public class TupleSketchTest extends CustomDataQueryClusterIntegrationTest {
 
       String sketch1 = jsonNode.get("resultTable").get("rows").get(0).get(1).asText();
       String sketch2 = jsonNode.get("resultTable").get("rows").get(0).get(2).asText();
-      Sketch<IntegerSummary> deserializedSketch1 =
-          ObjectSerDeUtils.DATA_SKETCH_INT_TUPLE_SER_DE.deserialize(Base64.getDecoder().decode(sketch1));
-      Sketch<IntegerSummary> deserializedSketch2 =
-          ObjectSerDeUtils.DATA_SKETCH_INT_TUPLE_SER_DE.deserialize(Base64.getDecoder().decode(sketch2));
-      Intersection<IntegerSummary> intersection = new Intersection<>(new IntegerSummarySetOperations(
+      TupleSketch<IntegerSummary> deserializedSketch1 =
+          TupleSketch.heapifySketch(MemorySegment.ofArray(Base64.getDecoder().decode(sketch1)),
+              new IntegerSummaryDeserializer());
+      TupleSketch<IntegerSummary> deserializedSketch2 =
+          TupleSketch.heapifySketch(MemorySegment.ofArray(Base64.getDecoder().decode(sketch2)),
+              new IntegerSummaryDeserializer());
+      TupleIntersection<IntegerSummary> intersection = new TupleIntersection<>(new IntegerSummarySetOperations(
           IntegerSummary.Mode.Sum, IntegerSummary.Mode.Sum));
       intersection.intersect(deserializedSketch1);
       intersection.intersect(deserializedSketch2);
@@ -192,8 +208,8 @@ public class TupleSketchTest extends CustomDataQueryClusterIntegrationTest {
     JsonNode jsonNode = postQuery(query);
     long distinctCount = jsonNode.get("resultTable").get("rows").get(0).get(0).asLong();
     byte[] rawSketchBytes = Base64.getDecoder().decode(jsonNode.get("resultTable").get("rows").get(0).get(1).asText());
-    Sketch<IntegerSummary> deserializedSketch =
-        ObjectSerDeUtils.DATA_SKETCH_INT_TUPLE_SER_DE.deserialize(rawSketchBytes);
+    TupleSketch<IntegerSummary> deserializedSketch =
+        TupleSketch.heapifySketch(MemorySegment.ofArray(rawSketchBytes), new IntegerSummaryDeserializer());
 
     assertTrue(distinctCount > 0);
     assertEquals(Double.valueOf(deserializedSketch.getEstimate()).longValue(), distinctCount);
@@ -227,8 +243,8 @@ public class TupleSketchTest extends CustomDataQueryClusterIntegrationTest {
     JsonNode jsonNode = postQuery(query);
     long distinctCount = jsonNode.get("resultTable").get("rows").get(0).get(0).asLong();
     byte[] rawSketchBytes = Base64.getDecoder().decode(jsonNode.get("resultTable").get("rows").get(0).get(1).asText());
-    Sketch<IntegerSummary> deserializedSketch =
-        ObjectSerDeUtils.DATA_SKETCH_INT_TUPLE_SER_DE.deserialize(rawSketchBytes);
+    TupleSketch<IntegerSummary> deserializedSketch =
+        TupleSketch.heapifySketch(MemorySegment.ofArray(rawSketchBytes), new IntegerSummaryDeserializer());
     assertTrue(distinctCount > 0);
     assertEquals(Double.valueOf(deserializedSketch.getEstimate()).longValue(), distinctCount);
     assertTrue(jsonNode.get("resultTable").get("rows").get(0).get(2).asLong() > 0);
@@ -236,7 +252,8 @@ public class TupleSketchTest extends CustomDataQueryClusterIntegrationTest {
 
     distinctCount = jsonNode.get("resultTable").get("rows").get(0).get(4).asLong();
     rawSketchBytes = Base64.getDecoder().decode(jsonNode.get("resultTable").get("rows").get(0).get(5).asText());
-    deserializedSketch = ObjectSerDeUtils.DATA_SKETCH_INT_TUPLE_SER_DE.deserialize(rawSketchBytes);
+    deserializedSketch = TupleSketch.heapifySketch(MemorySegment.ofArray(rawSketchBytes),
+        new IntegerSummaryDeserializer());
     assertTrue(distinctCount > 0);
     assertEquals(Double.valueOf(deserializedSketch.getEstimate()).longValue(), distinctCount);
     assertTrue(jsonNode.get("resultTable").get("rows").get(0).get(6).asLong() > 0);
@@ -284,32 +301,29 @@ public class TupleSketchTest extends CustomDataQueryClusterIntegrationTest {
       throws Exception {
     // create avro schema
     org.apache.avro.Schema avroSchema = org.apache.avro.Schema.createRecord("myRecord", null, null, false);
-    avroSchema.setFields(ImmutableList.of(
+    avroSchema.setFields(List.of(
         new org.apache.avro.Schema.Field(ID, org.apache.avro.Schema.create(org.apache.avro.Schema.Type.INT), null,
             null),
         new org.apache.avro.Schema.Field(MET_TUPLE_SKETCH_BYTES, org.apache.avro.Schema.create(
             org.apache.avro.Schema.Type.BYTES), null, null)));
 
-    // create avro file
-    File avroFile = new File(_tempDir, "data.avro");
-    try (DataFileWriter<GenericData.Record> fileWriter = new DataFileWriter<>(new GenericDatumWriter<>(avroSchema))) {
-      fileWriter.create(avroSchema, avroFile);
-      Random random = new Random();
+    try (AvroFilesAndWriters avroFilesAndWriters = createAvroFilesAndWriters(avroSchema)) {
+      List<DataFileWriter<GenericData.Record>> writers = avroFilesAndWriters.getWriters();
       for (int i = 0; i < getCountStarResult(); i++) {
         // create avro record
         GenericData.Record record = new GenericData.Record(avroSchema);
-        record.put(ID, random.nextInt(10));
+        record.put(ID, RANDOM.nextInt(10));
         record.put(MET_TUPLE_SKETCH_BYTES, ByteBuffer.wrap(getRandomRawValue()));
         // add avro record to file
-        fileWriter.append(record);
+        writers.get(i % getNumAvroFiles()).append(record);
       }
+      return avroFilesAndWriters.getAvroFiles();
     }
-    return List.of(avroFile);
   }
 
   private byte[] getRandomRawValue() {
-    IntegerSketch is = new IntegerSketch(4, IntegerSummary.Mode.Sum);
+    IntegerTupleSketch is = new IntegerTupleSketch(4, IntegerSummary.Mode.Sum);
     is.update(RANDOM.nextInt(100), RANDOM.nextInt(100));
-    return ObjectSerDeUtils.DATA_SKETCH_INT_TUPLE_SER_DE.serialize(is.compact());
+    return is.compact().toByteArray();
   }
 }

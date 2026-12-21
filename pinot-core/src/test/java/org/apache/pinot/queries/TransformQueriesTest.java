@@ -19,10 +19,10 @@
 
 package org.apache.pinot.queries;
 
-import com.google.common.collect.ImmutableList;
 import java.io.File;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Iterator;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
 import org.apache.commons.io.FileUtils;
@@ -32,7 +32,7 @@ import org.apache.pinot.core.query.aggregation.groupby.AggregationGroupByResult;
 import org.apache.pinot.core.query.aggregation.groupby.GroupKeyGenerator;
 import org.apache.pinot.segment.local.customobject.AvgPair;
 import org.apache.pinot.segment.local.indexsegment.immutable.ImmutableSegmentLoader;
-import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriverImpl;
+import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriver;
 import org.apache.pinot.segment.local.segment.readers.GenericRowRecordReader;
 import org.apache.pinot.segment.spi.ImmutableSegment;
 import org.apache.pinot.segment.spi.IndexSegment;
@@ -56,6 +56,7 @@ import org.testng.annotations.BeforeClass;
 import org.testng.annotations.Test;
 
 import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNotNull;
 
 
@@ -151,9 +152,8 @@ public class TransformQueriesTest extends BaseQueriesTest {
     config.setTableName(TABLE_NAME);
     config.setSegmentName(SEGMENT_NAME);
 
-    SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
     try (RecordReader recordReader = new GenericRowRecordReader(rows)) {
-      driver.init(config, recordReader);
+      SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(config, recordReader);
       driver.build();
     }
   }
@@ -234,7 +234,9 @@ public class TransformQueriesTest extends BaseQueriesTest {
     GroupByOperator groupByOperator = getOperator(query);
     AggregationGroupByResult aggregationGroupByResult = groupByOperator.nextBlock().getAggregationGroupByResult();
     assertNotNull(aggregationGroupByResult);
-    List<GroupKeyGenerator.GroupKey> groupKeys = ImmutableList.copyOf(aggregationGroupByResult.getGroupKeyIterator());
+    Iterator<GroupKeyGenerator.GroupKey> groupKeyIterator = aggregationGroupByResult.getGroupKeyIterator();
+    List<GroupKeyGenerator.GroupKey> groupKeys = List.of(groupKeyIterator.next());
+    assertFalse(groupKeyIterator.hasNext());
     assertEquals(groupKeys.size(), 1);
     assertEquals(groupKeys.get(0)._keys, expectedGroupKey);
     Object resultForKey = aggregationGroupByResult.getResultForGroupId(groupKeys.get(0)._groupId, 0);
@@ -265,10 +267,8 @@ public class TransformQueriesTest extends BaseQueriesTest {
     runAndVerifyInterSegmentQuery(query, 1.0);
   }
 
-  /**
-   * This test checks the groovy transform when generic raw data could have some values that can be used to
-   * ingest values into pinot column with a different name.
-   */
+  /// This test checks the groovy transform when generic raw data could have some values that can be used to
+  /// ingest values into pinot column with a different name.
   @Test
   public void testGroovyTransformQuery() {
     String query = "SELECT INT_COL1, INT_COL1_V2 FROM testTable";

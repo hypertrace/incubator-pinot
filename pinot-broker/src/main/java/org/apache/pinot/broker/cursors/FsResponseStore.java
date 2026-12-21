@@ -29,6 +29,8 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
+import java.util.regex.Pattern;
+import javax.annotation.Nullable;
 import org.apache.pinot.common.cursors.AbstractResponseStore;
 import org.apache.pinot.common.metrics.BrokerMetrics;
 import org.apache.pinot.common.response.BrokerResponse;
@@ -44,15 +46,12 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 
-/**
- * Stores responses in a file system. All storage schemes supported by PinotFS can be used.
- * Responses are stored in "data.dir" directory with the following structure:
- * - A directory is created for every request id.
- * - Response metadata is stored with filename "response"
- * - Results are stored with filename "resultTable"
- * The extension of the file is determined by the config "extension"
- *
- */
+/// Stores responses in a file system. All storage schemes supported by PinotFS can be used.
+/// Responses are stored in "data.dir" directory with the following structure:
+/// - A directory is created for every request id.
+/// - Response metadata is stored with filename "response"
+/// - Results are stored with filename "resultTable"
+/// The extension of the file is determined by the config "extension"
 @AutoService(ResponseStore.class)
 public class FsResponseStore extends AbstractResponseStore {
   private static final Logger LOGGER = LoggerFactory.getLogger(FsResponseStore.class);
@@ -60,6 +59,8 @@ public class FsResponseStore extends AbstractResponseStore {
   private static final String RESULT_TABLE_FILE_NAME_FORMAT = "resultTable.%s";
   private static final String RESPONSE_FILE_NAME_FORMAT = "response.%s";
   private static final String URI_SEPARATOR = "/";
+  // Some filesystems strip trailing dots when resolving a path component.
+  private static final Pattern REQUEST_ID_PATTERN = Pattern.compile("[A-Za-z0-9_.-]*[A-Za-z0-9_-]");
 
   public static final String TEMP_DIR = "temp.dir";
   public static final String DATA_DIR = "data.dir";
@@ -79,6 +80,15 @@ public class FsResponseStore extends AbstractResponseStore {
     String newPath =
         baseUri.getPath().endsWith(URI_SEPARATOR) ? baseUri.getPath() + path : baseUri.getPath() + URI_SEPARATOR + path;
     return new URI(baseUri.getScheme(), baseUri.getHost(), newPath, null);
+  }
+
+  @Nullable
+  private URI resolveResponseDirectory(@Nullable String requestId)
+      throws URISyntaxException {
+    if (requestId == null || !REQUEST_ID_PATTERN.matcher(requestId).matches()) {
+      return null;
+    }
+    return combinePath(_dataDir, requestId);
   }
 
   @Override
@@ -114,8 +124,11 @@ public class FsResponseStore extends AbstractResponseStore {
   @Override
   public boolean exists(String requestId)
       throws Exception {
+    URI queryDir = resolveResponseDirectory(requestId);
+    if (queryDir == null) {
+      return false;
+    }
     PinotFS pinotFS = PinotFSFactory.create(_dataDir.getScheme());
-    URI queryDir = combinePath(_dataDir, requestId);
     return pinotFS.exists(queryDir);
   }
 
@@ -138,9 +151,11 @@ public class FsResponseStore extends AbstractResponseStore {
           LOGGER.debug("Checking for query dir {} & metadata file: {}. Metadata file exists: {}", queryDir,
               metadataFile, metadataFileExists);
           if (metadataFileExists) {
-            BrokerResponse response =
-                _responseSerde.deserialize(pinotFS.open(metadataFile), CursorResponseNative.class);
-            if (response.getBrokerId().equals(_brokerId)) {
+            BrokerResponse response;
+            try (InputStream is = pinotFS.open(metadataFile)) {
+              response = _responseSerde.deserialize(is, CursorResponseNative.class);
+            }
+            if (_brokerId.equals(response.getBrokerId())) {
               requestIdList.add(response.getRequestId());
               LOGGER.debug("Added response store {}", queryDir);
             }
@@ -157,13 +172,23 @@ public class FsResponseStore extends AbstractResponseStore {
   @Override
   protected boolean deleteResponseImpl(String requestId)
       throws Exception {
+    URI queryDir = resolveResponseDirectory(requestId);
+    if (queryDir == null) {
+      return false;
+    }
     PinotFS pinotFS = PinotFSFactory.create(_dataDir.getScheme());
-    URI queryDir = combinePath(_dataDir, requestId);
-    if (pinotFS.exists(queryDir)) {
+    try {
       pinotFS.delete(queryDir, true);
       return true;
+    } catch (Exception e) {
+      if (!pinotFS.exists(queryDir)) {
+        LOGGER.debug("Directory already deleted for requestId={} (likely concurrent deletion)", requestId);
+        // synchronized serializes JVM-local callers; the directory can still disappear due to operator cleanup,
+        // manual FS edits, or tooling. Other brokers should not delete this broker's request ids per SPI contract.
+        return false;
+      }
+      throw e;
     }
-    return false;
   }
 
   @Override
@@ -179,7 +204,7 @@ public class FsResponseStore extends AbstractResponseStore {
     URI metadataFile = combinePath(queryDir, String.format(RESPONSE_FILE_NAME_FORMAT, _fileExtension));
 
     try (OutputStream tempResponseFileOS = Files.newOutputStream(tempResponseFile)) {
-      _responseSerde.serialize(response, tempResponseFileOS);
+      _responseSerde.serializeCursorMetadata(response, tempResponseFileOS);
     }
 
     try {

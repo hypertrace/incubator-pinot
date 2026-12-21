@@ -23,16 +23,22 @@
 <img src="https://imgur.com/wBkyzNm.png" align="center" alt="Apache Pinot"/>
 
 ---------------------------------------
-[![Build Status](https://github.com/apache/pinot/actions/workflows/pinot_tests.yml/badge.svg?event=push)](https://github.com/apache/pinot/actions/workflows/pinot_tests.yml)
+[![Unit Tests](https://github.com/apache/pinot/actions/workflows/pinot_unit_tests.yml/badge.svg?event=push)](https://github.com/apache/pinot/actions/workflows/pinot_unit_tests.yml)
+[![Integration Tests](https://github.com/apache/pinot/actions/workflows/pinot_integration_tests.yml/badge.svg?event=push)](https://github.com/apache/pinot/actions/workflows/pinot_integration_tests.yml)
+[![Quickstart Tests](https://github.com/apache/pinot/actions/workflows/pinot_quickstart_tests.yml/badge.svg?event=push)](https://github.com/apache/pinot/actions/workflows/pinot_quickstart_tests.yml)
+[![Compatibility Checks](https://github.com/apache/pinot/actions/workflows/pinot_compatibility_checks.yml/badge.svg?event=push)](https://github.com/apache/pinot/actions/workflows/pinot_compatibility_checks.yml)
 [![Release](https://img.shields.io/github/release/apache/pinot/all.svg)](https://pinot.apache.org/download/)
 [![codecov.io](https://codecov.io/github/apache/pinot/branch/master/graph/badge.svg)](https://codecov.io/github/apache/pinot)
 [![Join the chat at https://communityinviter.com/apps/apache-pinot/apache-pinot](https://img.shields.io/badge/slack-apache--pinot-brightgreen?logo=slack)](https://communityinviter.com/apps/apache-pinot/apache-pinot)
 [![Twitter Follow](https://img.shields.io/twitter/follow/apachepinot.svg?label=Follow&style=social)](https://twitter.com/intent/follow?screen_name=apachepinot)
 [![License](https://img.shields.io/github/license/apache/pinot.svg)](LICENSE)
+[![Ask DeepWiki](https://deepwiki.com/badge.svg)](https://deepwiki.com/apache/pinot)
+
 
 </div>
 
 - [What is Apache Pinot?](#what-is-apache-pinot)
+  - [Docker quickstart](#docker-quickstart)
   - [Features](#features)
   - [When should I use Pinot?](#when-should-i-use-pinot)
   - [Contributing to Pinot](#contributing-to-pinot)
@@ -47,9 +53,44 @@
 
 [Apache Pinot](https://pinot.apache.org) is a real-time distributed OLAP datastore, built to deliver scalable real-time analytics with low latency. It can ingest from batch data sources (such as Hadoop HDFS, Amazon S3, Azure ADLS, Google Cloud Storage) as well as stream data sources (such as Apache Kafka).
 
+Pinot also supports [vector similarity search](https://docs.pinot.apache.org/build-with-pinot/indexing/vector-index) for vector database use cases such as semantic search, recommendations, and retrieval-augmented generation (RAG). Its low-latency SQL queries over fresh data make it well suited to [agent-facing analytics](https://pinot.apache.org/agent-facing-analytics/), including AI assistants and automated decision systems.
+
 Pinot was built by engineers at LinkedIn and Uber and is designed to scale up and out with no upper bound. Performance always remains constant based on the size of your cluster and an expected query per second (QPS) threshold.
 
 For getting started guides, deployment recipes, tutorials, and more, please visit our project documentation at [https://docs.pinot.apache.org](https://docs.pinot.apache.org).
+
+## Docker quickstart
+
+With Docker running and at least 6 GB of memory allocated to it, start Pinot with a bundled sample dataset:
+
+```bash
+docker run --rm --name pinot-quickstart \
+  -p 127.0.0.1:9000:9000 \
+  apachepinot/pinot:1.6.0 QuickStart -type batch
+```
+
+The first run downloads the image and loads sample tables, which can take a few minutes.
+Wait for `***** Quick start setup complete *****` in the logs, then open the
+[query console](http://localhost:9000/#/query) and run this query to find the players with the most recorded home runs:
+
+```sql
+SELECT playerID, SUM(homeRuns) AS totalHomeRuns
+FROM baseballStats
+GROUP BY playerID
+ORDER BY totalHomeRuns DESC
+LIMIT 3;
+```
+
+Expected result for the bundled dataset:
+
+| playerID | totalHomeRuns |
+| --- | ---: |
+| bondsba01 | 762 |
+| aaronha01 | 755 |
+| ruthba01 | 714 |
+
+To stop the demo, run `docker stop pinot-quickstart` in another terminal. The container and its demo data are removed.
+For streaming examples and other ways to run Pinot, see the [quickstart guide](https://docs.pinot.apache.org/basics/getting-started/quick-start).
 
 <img src="https://pinot.apache.org/static/images/hero_diagram.svg" align="center" alt="Apache Pinot"/>
 
@@ -97,7 +138,7 @@ SELECT sum(clicks), sum(impressions) FROM AdAnalyticsTable
 
 ## Contributing to Pinot
 
-Want to contribute to apache/pinot? 👋🍷
+Want to contribute to Apache Pinot? 👋🍷
 
 Want to join the ranks of open source committers to Apache Pinot? Then check out the [Contribution Guide](https://docs.pinot.apache.org/developers/developers-and-contributors/contribution-guidelines) for how you can get involved in the code.
 
@@ -119,6 +160,9 @@ Drop your video or a link to your session in the [#pinot-youtube-channel](https:
 $ git clone https://github.com/apache/pinot.git
 $ cd pinot
 
+# Pinot services require JDK 25+ to build and run
+# Starting with Pinot 1.7.0, Java/JDBC clients, pinot-common, and standalone SPI artifacts require Java 17+
+
 # Build Pinot
 # -Pbin-dist is required to build the binary distribution
 # -Pbuild-shaded-jar is required to build the shaded jar, which is necessary for some features like spark connectors
@@ -128,6 +172,8 @@ $ ./mvnw clean install -DskipTests -Pbin-dist -Pbuild-shaded-jar
 $ cd build/
 $ bin/quick-start-batch.sh
 ```
+
+For client JVM requirements and migration guidance, see [Runtime support](RELEASE_POLICY.md#runtime-support).
 
 For UI development setup refer this [doc](https://github.com/apache/pinot/blob/master/pinot-controller/src/main/resources/Readme.md).
 
@@ -139,8 +185,64 @@ For faster builds it is recommended to use `./mvnw verify -Ppinot-fastdev`, whic
 
 More detailed instructions can be found at [Quick Demo](https://docs.pinot.apache.org/basics/getting-started/quick-start) section in the documentation.
 
+### macOS Build Requirements
+
+If you're building Pinot on macOS and encounter issues with the gRPC Java plugin during the build process, you may need to configure the protobuf Maven plugin to use a specific executable path. This is a known issue on macOS ARM (Apple Silicon) systems.
+
+#### Automatic Profile Activation (macOS ARM64)
+
+Pinot's Maven build now includes dedicated profiles for Apple Silicon (ARM64) Macs to ensure reliable protobuf compilation with Homebrew-installed binaries:
+
+- **Primary profile:** Activates automatically if `/opt/homebrew/bin/protoc-gen-grpc-java` exists (default for Apple Silicon Macs).
+- **Fallback profile:** Activates if `/usr/local/bin/protoc-gen-grpc-java` exists and the primary path does not (for Intel Macs or custom Homebrew setups).
+
+You do **not** need to manually edit the `pom.xml` or set the plugin executable path. The correct profile will be selected based on your system and Homebrew installation.
+
+##### To install the required tools:
+```bash
+brew install protobuf
+brew install protoc-gen-grpc-java
+```
+
+If you installed Homebrew to a non-default location, ensure the `protoc-gen-grpc-java` binary is available in either `/opt/homebrew/bin/` or `/usr/local/bin/`.
+
+To verify which profile is active, run:
+```bash
+./mvnw help:active-profiles
+```
+
+If you encounter issues, check that the `protoc-gen-grpc-java` binary is present in one of the expected locations and is executable.
+
+### Lucene index recovery during loading
+
+Normal segment preprocessing automatically rebuilds text and HNSW indexes whose Lucene format cannot be read by
+the running version. Single-column text, multi-column text, and directory/packed HNSW indexes are rebuilt using
+the segment's original forward-index values and existing table configuration; no recovery flag is needed.
+Compatible indexes are reused, and subsequent loads do not rebuild the recovered indexes again. Interrupted builds
+restart from the retained source values before the segment is loaded.
+
+Install this recovery release on the intended rollback target before upgrading Lucene. After a downgrade, loading
+segments containing newer Lucene indexes rebuilds those indexes with the older writer. Retain the original forward
+indexes: dictionary/inverted-index reconstruction can lose multi-value ordering and duplicate values. When original
+values are unavailable, recovery fails before replacing the incompatible index; restore a compatible segment or
+refresh it from retained source data. Rebuilding adds CPU/I/O and segment-loading time. Existing preprocessing
+opt-outs remain in effect. Corruption and ordinary I/O errors fail loading instead of triggering format recovery.
+
+### Lucene 10 upgrade
+
+This version uses Lucene 10.6.0 and retains support for existing Lucene 8 text and Lucene 9 text/HNSW indexes.
+New text and HNSW indexes use the Lucene 10 format, which Pinot 1.5.x and earlier cannot read. Pinot 1.6.0 is the
+earliest supported rollback target: it rebuilds these indexes during segment loading, as described above, when the
+original forward indexes are retained. Upgrade to Pinot 1.6.0 before upgrading to this version. Before
+downgrading to a release without dictionary-based text indexing, disable `buildOnDictionary` and rebuild any
+dictionary-based text indexes.
+
+Lucene 10 removes complement syntax (`~`) from regular expressions in `TEXT_MATCH`; FST/IFST `REGEXP_LIKE` retains it.
+Pinot rejects regex repetitions that exceed its automaton construction budget before expanding them.
+See the [Lucene migration guide](https://lucene.apache.org/core/10_6_0/MIGRATE.html) for analyzer and query changes.
+
 ## Deploying Pinot to Kubernetes
-Please refer to [Running Pinot on Kubernetes](https://docs.pinot.apache.org/basics/getting-started/kubernetes-quickstart) in our project documentation. Pinot also provides Kubernetes integrations with the interactive query engine, [Trino](https://docs.pinot.apache.org/integrations/trino) [Presto](https://docs.pinot.apache.org/integrations/presto), and the data visualization tool, [Apache Superset](helm/superset.yaml).
+Please refer to [Running Pinot on Kubernetes](https://docs.pinot.apache.org/basics/getting-started/kubernetes-quickstart) in our project documentation. Pinot also provides Kubernetes integrations with the interactive query engine, [Trino](https://docs.pinot.apache.org/integrations/trino), and the data visualization tool, [Apache Superset](helm/superset.yaml).
 
 ## Join the Community
  - Ask questions on [Apache Pinot Slack](https://join.slack.com/t/apache-pinot/shared_invite/zt-5z7pav2f-yYtjZdVA~EDmrGkho87Vzw)
@@ -156,6 +258,7 @@ Check out [Pinot documentation](https://docs.pinot.apache.org/) for a complete d
 - [Quick Demo](https://docs.pinot.apache.org/getting-started/running-pinot-locally)
 - [Pinot Architecture](https://docs.pinot.apache.org/basics/architecture)
 - [Pinot Query Language](https://docs.pinot.apache.org/users/user-guide-query/pinot-query-language)
+- [Release policy](RELEASE_POLICY.md)
 
 ## License
 Apache Pinot is under [Apache License, Version 2.0](http://www.apache.org/licenses/LICENSE-2.0)

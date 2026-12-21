@@ -20,6 +20,14 @@ package org.apache.pinot.integration.tests;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.jayway.jsonpath.DocumentContext;
+import com.jayway.jsonpath.JsonPath;
+import io.grpc.ManagedChannel;
+import io.grpc.ManagedChannelBuilder;
+import io.grpc.Metadata;
+import io.grpc.StatusRuntimeException;
+import io.grpc.stub.MetadataUtils;
+import io.grpc.stub.StreamObserver;
 import java.io.File;
 import java.io.IOException;
 import java.time.Duration;
@@ -27,13 +35,15 @@ import java.time.Instant;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
-import java.util.Collections;
+import java.util.Arrays;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -44,9 +54,25 @@ import javax.annotation.Nullable;
 import org.apache.commons.io.FileUtils;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.helix.model.HelixConfigScope;
+import org.apache.helix.model.InstanceConfig;
 import org.apache.helix.model.builder.HelixConfigScopeBuilder;
+import org.apache.pinot.broker.requesthandler.BrokerRequestHandlerDelegate;
+import org.apache.pinot.common.proto.Mailbox;
+import org.apache.pinot.common.proto.PinotMailboxGrpc;
+import org.apache.pinot.common.proto.PinotQueryWorkerGrpc;
+import org.apache.pinot.common.proto.Worker;
+import org.apache.pinot.controller.api.resources.PinotQueryResource.MultiStageQueryValidationRequest;
+import org.apache.pinot.query.grpc.ReceiverIdentity;
+import org.apache.pinot.query.mailbox.channel.ChannelUtils;
+import org.apache.pinot.query.planner.validation.ArrayToMvValidationVisitor;
+import org.apache.pinot.query.routing.QueryServerInstance;
+import org.apache.pinot.query.service.dispatch.QueryDispatcher;
+import org.apache.pinot.spi.config.table.HashFunction;
+import org.apache.pinot.spi.config.table.RoutingConfig;
 import org.apache.pinot.spi.config.table.TableConfig;
+import org.apache.pinot.spi.config.table.TableType;
 import org.apache.pinot.spi.config.table.TenantConfig;
+import org.apache.pinot.spi.config.table.UpsertConfig;
 import org.apache.pinot.spi.config.table.ingestion.IngestionConfig;
 import org.apache.pinot.spi.config.table.ingestion.TransformConfig;
 import org.apache.pinot.spi.data.FieldSpec;
@@ -55,7 +81,11 @@ import org.apache.pinot.spi.data.Schema;
 import org.apache.pinot.spi.data.readers.FileFormat;
 import org.apache.pinot.spi.exception.QueryErrorCode;
 import org.apache.pinot.spi.utils.CommonConstants;
+import org.apache.pinot.spi.utils.Enablement;
+import org.apache.pinot.spi.utils.JsonUtils;
+import org.apache.pinot.spi.utils.builder.TableConfigBuilder;
 import org.apache.pinot.util.TestUtils;
+import org.assertj.core.api.Assertions;
 import org.joda.time.DateTime;
 import org.joda.time.DateTimeZone;
 import org.testng.Assert;
@@ -66,10 +96,12 @@ import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 import static org.apache.pinot.common.function.scalar.StringFunctions.*;
+import static org.apache.pinot.integration.tests.ClusterIntegrationTestUtils.getBrokerQueryApiUrl;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertTrue;
+import static org.testng.Assert.expectThrows;
 
 
 public class MultiStageEngineIntegrationTest extends BaseClusterIntegrationTestSet {
@@ -83,10 +115,21 @@ public class MultiStageEngineIntegrationTest extends BaseClusterIntegrationTestS
   private static final String DIM_TABLE_SCHEMA_PATH = "dimDayOfWeek_schema.json";
   private static final String DIM_TABLE_TABLE_CONFIG_PATH = "dimDayOfWeek_config.json";
   private static final Integer DIM_NUMBER_OF_RECORDS = 7;
+  private static final String DIM_TABLE = "daysOfWeek";
 
   @Override
   protected String getSchemaFileName() {
     return SCHEMA_FILE_NAME;
+  }
+
+  @Override
+  protected TableConfig createOfflineTableConfig() {
+    // Enable the TimeSegmentPruner so that useBrokerPruning can eliminate segments based on time
+    // filters. Without this, the broker has no pruner registered and cannot determine that
+    // DaysSinceEpoch < 0 matches zero segments — which is required for the short-circuit tests.
+    TableConfig tableConfig = super.createOfflineTableConfig();
+    tableConfig.setRoutingConfig(new RoutingConfig(null, List.of("time"), null, null));
+    return tableConfig;
   }
 
   @BeforeClass
@@ -133,6 +176,7 @@ public class MultiStageEngineIntegrationTest extends BaseClusterIntegrationTestS
     waitForAllDocsLoaded(600_000L);
 
     setupTableWithNonDefaultDatabase(avroFiles);
+    setupDimensionTable();
   }
 
   @Override
@@ -206,6 +250,315 @@ public class MultiStageEngineIntegrationTest extends BaseClusterIntegrationTestS
   }
 
   @Test
+  public void testAllLeafStagesEmptyBrokerResponses()
+      throws Exception {
+    String table = "mytable";
+    assertAllLeafStagesEmptyRows("SELECT AirlineID, Carrier FROM " + table + " WHERE DaysSinceEpoch < 0",
+        List.of(), "LONG", "STRING");
+    assertAllLeafStagesEmptyRows("SELECT COUNT(*) FROM " + table + " WHERE DaysSinceEpoch < 0",
+        List.of(List.<Object>of(0)), "LONG");
+    assertAllLeafStagesEmptyRows("SELECT SUM(ActualElapsedTime) FROM " + table + " WHERE DaysSinceEpoch < 0",
+        List.of(Arrays.asList((Object) null)), "LONG");
+    assertAllLeafStagesEmptyRows("SELECT COUNT(*) + 1 FROM " + table + " WHERE DaysSinceEpoch < 0",
+        List.of(List.<Object>of(1)), "LONG");
+    assertAllLeafStagesEmptyRows(
+        "SELECT COALESCE(SUM(ActualElapsedTime), 0) FROM " + table + " WHERE DaysSinceEpoch < 0",
+        List.of(List.<Object>of(0)), "LONG");
+    assertAllLeafStagesEmptyRows("SELECT COUNT(*) FROM " + table + " WHERE DaysSinceEpoch < 0 HAVING COUNT(*) > 0",
+        List.of(), "LONG");
+    assertAllLeafStagesEmptyRows(
+        "SELECT AirlineID, COUNT(*) FROM " + table + " WHERE DaysSinceEpoch < 0 GROUP BY AirlineID",
+        List.of(), "LONG", "LONG");
+    // MIN/MAX return null on empty input (not +/-INFINITY)
+    assertAllLeafStagesEmptyRows("SELECT MIN(ActualElapsedTime) FROM " + table + " WHERE DaysSinceEpoch < 0",
+        List.of(Arrays.asList((Object) null)), "INT");
+    assertAllLeafStagesEmptyRows("SELECT MAX(ActualElapsedTime) FROM " + table + " WHERE DaysSinceEpoch < 0",
+        List.of(Arrays.asList((Object) null)), "INT");
+    // AVG returns null on empty input
+    assertAllLeafStagesEmptyRows("SELECT AVG(ActualElapsedTime) FROM " + table + " WHERE DaysSinceEpoch < 0",
+        List.of(Arrays.asList((Object) null)), "DOUBLE");
+    // Multi-aggregate row alignment
+    assertAllLeafStagesEmptyRows(
+        "SELECT MIN(ActualElapsedTime), MAX(ActualElapsedTime), AVG(ActualElapsedTime), COUNT(*)"
+            + " FROM " + table + " WHERE DaysSinceEpoch < 0",
+        List.of(Arrays.asList(null, null, null, 0L)), "INT", "INT", "DOUBLE", "LONG");
+    // HAVING with IS NULL
+    assertAllLeafStagesEmptyRows(
+        "SELECT SUM(ActualElapsedTime) FROM " + table
+            + " WHERE DaysSinceEpoch < 0 HAVING SUM(ActualElapsedTime) IS NULL",
+        List.of(Arrays.asList((Object) null)), "LONG");
+    // Window function over empty input
+    assertAllLeafStagesEmptyRows(
+        "SELECT SUM(ActualElapsedTime) OVER () FROM " + table + " WHERE DaysSinceEpoch < 0",
+        List.of(), "LONG");
+  }
+
+  @Test
+  public void testAllLeafStagesEmptyBrokerResponsesWithPhysicalOptimizer()
+      throws Exception {
+    // Same short-circuit behavior must hold under the multi-stage physical optimizer, which previously failed with
+    // "No routing entry for offline or realtime type" when a leaf stage had no routable segments.
+    String table = "mytable";
+    String prefix = "SET useBrokerPruning = 'true'; SET usePhysicalOptimizer = 'true'; ";
+    assertAllLeafStagesEmptyRows(prefix, "SELECT AirlineID, Carrier FROM " + table + " WHERE DaysSinceEpoch < 0",
+        List.of(), "LONG", "STRING");
+    assertAllLeafStagesEmptyRows(prefix, "SELECT COUNT(*) FROM " + table + " WHERE DaysSinceEpoch < 0",
+        List.of(List.<Object>of(0)), "LONG");
+    assertAllLeafStagesEmptyRows(prefix, "SELECT SUM(ActualElapsedTime) FROM " + table + " WHERE DaysSinceEpoch < 0",
+        List.of(Arrays.asList((Object) null)), "LONG");
+    assertAllLeafStagesEmptyRows(prefix, "SELECT COUNT(*) + 1 FROM " + table + " WHERE DaysSinceEpoch < 0",
+        List.of(List.<Object>of(1)), "LONG");
+    assertAllLeafStagesEmptyRows(prefix,
+        "SELECT AirlineID, COUNT(*) FROM " + table + " WHERE DaysSinceEpoch < 0 GROUP BY AirlineID",
+        List.of(), "LONG", "LONG");
+  }
+
+  /// The mailbox and query servers of a running cluster reject requests that say they are meant for another instance.
+  /// Shows that the instance ids reach the receivers of a real server and broker, and that the check is on by default.
+  /// The other tests of this class show that the requests of real plans, which carry the ids, are accepted.
+  @Test
+  public void testReceiversRejectRequestsForAnotherInstance()
+      throws Exception {
+    String otherInstanceId = "Server_other-host_8098";
+    String serverInstanceId = _serverStarters.get(0).getInstanceId();
+    InstanceConfig serverConfig = _helixAdmin.getInstanceConfig(getHelixClusterName(), serverInstanceId);
+    // Every instance of the test cluster runs on this host
+    String host = "localhost";
+
+    // Stage plan request (the cancel of an unknown query, which is harmless when accepted)
+    int queryServerPort = serverConfig.getRecord()
+        .getIntField(CommonConstants.Helix.Instance.MULTI_STAGE_QUERY_ENGINE_SERVICE_PORT_KEY, -1);
+    ManagedChannel queryServerChannel = ManagedChannelBuilder.forAddress(host, queryServerPort).usePlaintext().build();
+    try {
+      Metadata headers = new Metadata();
+      ReceiverIdentity.addTargetInstanceIdHash(headers, QueryServerInstance.hashInstanceId(otherInstanceId));
+      StatusRuntimeException e = expectThrows(StatusRuntimeException.class, () -> cancel(queryServerChannel, headers));
+      assertMisroutedTo(e, serverInstanceId);
+
+      Metadata ownHeaders = new Metadata();
+      ReceiverIdentity.addTargetInstanceIdHash(ownHeaders, QueryServerInstance.hashInstanceId(serverInstanceId));
+      cancel(queryServerChannel, ownHeaders);
+    } finally {
+      queryServerChannel.shutdownNow();
+    }
+
+    // Mailbox streams, to the server and to the broker
+    int serverMailboxPort = serverConfig.getRecord()
+        .getIntField(CommonConstants.Helix.Instance.MULTI_STAGE_QUERY_ENGINE_MAILBOX_PORT_KEY, -1);
+    assertMailboxStreamRejected(host, serverMailboxPort, otherInstanceId, serverInstanceId);
+    String brokerInstanceId = _brokerStarters.get(0).getInstanceId();
+    InstanceConfig brokerConfig = _helixAdmin.getInstanceConfig(getHelixClusterName(), brokerInstanceId);
+    int brokerMailboxPort = brokerConfig.getRecord()
+        .getIntField(CommonConstants.Helix.Instance.MULTI_STAGE_QUERY_ENGINE_MAILBOX_PORT_KEY, -1);
+    assertMailboxStreamRejected(host, brokerMailboxPort, otherInstanceId, brokerInstanceId);
+  }
+
+  private static void cancel(ManagedChannel channel, Metadata headers) {
+    PinotQueryWorkerGrpc.newBlockingStub(channel).withInterceptors(MetadataUtils.newAttachHeadersInterceptor(headers))
+        .withDeadlineAfter(10, TimeUnit.SECONDS).cancel(Worker.CancelRequest.newBuilder().setRequestId(-1).build());
+  }
+
+  private static void assertMailboxStreamRejected(String host, int port, String targetInstanceId,
+      String receiverInstanceId)
+      throws Exception {
+    ManagedChannel channel = ManagedChannelBuilder.forAddress(host, port).usePlaintext().build();
+    try {
+      Metadata headers = new Metadata();
+      headers.put(ChannelUtils.MAILBOX_ID_METADATA_KEY, "-1|1|0|0|0");
+      ReceiverIdentity.addTargetInstanceIdHash(headers, QueryServerInstance.hashInstanceId(targetInstanceId));
+      CompletableFuture<Throwable> error = new CompletableFuture<>();
+      StreamObserver<Mailbox.MailboxContent> stream = PinotMailboxGrpc.newStub(channel)
+          .withInterceptors(MetadataUtils.newAttachHeadersInterceptor(headers))
+          .withDeadlineAfter(10, TimeUnit.SECONDS)
+          .open(new StreamObserver<>() {
+            @Override
+            public void onNext(Mailbox.MailboxStatus value) {
+            }
+
+            @Override
+            public void onError(Throwable t) {
+              error.complete(t);
+            }
+
+            @Override
+            public void onCompleted() {
+              error.complete(null);
+            }
+          });
+      stream.onNext(Mailbox.MailboxContent.newBuilder().setMailboxId("-1|1|0|0|0").setWaitForMore(true).build());
+      Throwable t = error.get(10, TimeUnit.SECONDS);
+      assertNotNull(t, "The mailbox server at " + host + ":" + port + " accepted a stream for another instance");
+      assertMisroutedTo(t, receiverInstanceId);
+    } finally {
+      channel.shutdownNow();
+    }
+  }
+
+  /// Asserts that `t` is the rejection of a request by the instance with the given id.
+  private static void assertMisroutedTo(Throwable t, String receiverInstanceId) {
+    String misroutedTo = ReceiverIdentity.getMisroutedTo(t);
+    assertNotNull(misroutedTo, "Not a rejection of a request meant for another instance: " + t);
+    assertTrue(misroutedTo.startsWith(receiverInstanceId + " "), misroutedTo);
+  }
+
+  /// The proto segment list encoding ships disabled, so a query uses the legacy JSON encoding until an operator turns
+  /// it on in cluster config, which has to take effect without restarting the broker. Both encodings must return
+  /// identical results, for queries with one and with several leaf stages.
+  @Test
+  public void testProtoSegmentListEncodingIsTransparent()
+      throws Exception {
+    QueryDispatcher dispatcher = ((BrokerRequestHandlerDelegate) _brokerStarters.get(0).getBrokerRequestHandler())
+        .getMultiStageBrokerRequestHandler().getQueryDispatcher();
+    assertFalse(dispatcher.isEnableProtoSegmentList(), "The proto segment list encoding must ship disabled");
+
+    String table = getTableName();
+    List<String> queries = List.of(
+        "SELECT COUNT(*) FROM " + table,
+        "SELECT Carrier, COUNT(*), MAX(ArrDelay) FROM " + table + " WHERE DaysSinceEpoch > 16312 "
+            + "GROUP BY Carrier ORDER BY Carrier",
+        "SELECT COUNT(*) FROM " + table + " a JOIN (SELECT DISTINCT Carrier FROM " + table + ") b "
+            + "ON a.Carrier = b.Carrier");
+
+    Map<String, JsonNode> legacyRows = new HashMap<>();
+    for (String query : queries) {
+      JsonNode response = postQuery(query);
+      assertTrue(response.get("exceptions").isEmpty(), "Unexpected exceptions with the legacy encoding: " + response);
+      legacyRows.put(query, response.get("resultTable").get("rows"));
+    }
+
+    HelixConfigScope scope =
+        new HelixConfigScopeBuilder(HelixConfigScope.ConfigScopeProperty.CLUSTER).forCluster(getHelixClusterName())
+            .build();
+    try {
+      // What an operator does once every server has been upgraded.
+      _helixManager.getConfigAccessor()
+          .set(scope, CommonConstants.Broker.CONFIG_OF_MSE_ENABLE_PROTO_SEGMENT_LIST, "true");
+      TestUtils.waitForCondition(aVoid -> dispatcher.isEnableProtoSegmentList(), 10_000L,
+          "Enabling the proto segment list encoding in cluster config did not reach the broker");
+
+      for (String query : queries) {
+        JsonNode response = postQuery(query);
+        assertTrue(response.get("exceptions").isEmpty(),
+            "Unexpected exceptions with the proto encoding: " + response);
+        assertEquals(response.get("resultTable").get("rows"), legacyRows.get(query),
+            "The segment list encoding changed the result of: " + query);
+      }
+    } finally {
+      _helixManager.getConfigAccessor()
+          .set(scope, CommonConstants.Broker.CONFIG_OF_MSE_ENABLE_PROTO_SEGMENT_LIST, "false");
+      TestUtils.waitForCondition(aVoid -> !dispatcher.isEnableProtoSegmentList(), 10_000L,
+          "Disabling the proto segment list encoding in cluster config did not reach the broker");
+    }
+  }
+
+  @Test
+  public void testPartiallyEmptyWithPhysicalOptimizerFailsFast()
+      throws Exception {
+    // Combining an empty/fully-pruned table with a non-empty table is not yet supported by the physical optimizer.
+    // It must fail fast with a clear, actionable error rather than silently drop rows.
+    String table = "mytable";
+    String expectedError = "combine an empty or fully-pruned table with a non-empty table";
+    // The empty branch (all segments pruned) contributes zero rows, so the union counts only the non-empty branch.
+    String unionQuery = "SELECT COUNT(*) FROM (SELECT AirlineID FROM " + table + " WHERE DaysSinceEpoch < 0 "
+        + "UNION ALL SELECT AirlineID FROM " + table + ") u";
+
+    JsonNode overUnion = postQuery("SET useBrokerPruning = 'true'; SET usePhysicalOptimizer = 'true'; " + unionQuery);
+    assertFalse(overUnion.get("exceptions").isEmpty(), "Expected a partially-empty error: " + overUnion);
+    assertTrue(overUnion.get("exceptions").toString().contains(expectedError),
+        "Expected a clear partially-empty error, got: " + overUnion.get("exceptions"));
+
+    // The suggested fallback (legacy engine) must answer the same query correctly: the empty branch adds nothing, so
+    // the union count equals the total row count of the non-empty table.
+    long total = postQuery("SELECT COUNT(*) FROM " + table).get("resultTable").get("rows").get(0).get(0).asLong();
+    assertTrue(total > 0, "Sanity: mytable should be non-empty");
+    JsonNode fallback = postQuery("SET useBrokerPruning = 'true'; SET usePhysicalOptimizer = 'false'; " + unionQuery);
+    assertTrue(fallback.get("exceptions").isEmpty(), "Fallback should not error: " + fallback);
+    assertEquals(fallback.get("resultTable").get("rows").get(0).get(0).asLong(), total);
+  }
+
+  @Test
+  public void testReplicatedLeavesThatCanProduceRowsDoNotShortCircuit()
+      throws Exception {
+    assertDoesNotShortCircuitRows("SELECT d.dayId FROM " + DIM_TABLE
+            + " d LEFT JOIN (SELECT DayOfWeek FROM mytable WHERE DaysSinceEpoch < 0) f "
+            + "ON d.dayId = f.DayOfWeek ORDER BY d.dayId",
+        DIM_NUMBER_OF_RECORDS);
+    assertDoesNotShortCircuitRows("SELECT d.dayId FROM (SELECT DayOfWeek FROM mytable WHERE DaysSinceEpoch < 0) f "
+            + "RIGHT JOIN " + DIM_TABLE + " d ON f.DayOfWeek = d.dayId ORDER BY d.dayId",
+        DIM_NUMBER_OF_RECORDS);
+    assertDoesNotShortCircuitRows("SELECT d.dayId FROM (SELECT DayOfWeek FROM mytable WHERE DaysSinceEpoch < 0) f "
+            + "FULL JOIN " + DIM_TABLE + " d ON f.DayOfWeek = d.dayId ORDER BY d.dayId",
+        DIM_NUMBER_OF_RECORDS);
+    assertDoesNotShortCircuitSingleLong("SELECT COUNT(*) FROM "
+            + "(SELECT DayOfWeek FROM mytable WHERE DaysSinceEpoch < 0) f LEFT JOIN " + DIM_TABLE
+            + " d ON f.DayOfWeek = d.dayId",
+        0);
+    assertDoesNotShortCircuitSingleLong("SELECT COUNT(*) FROM (SELECT dayId FROM " + DIM_TABLE
+            + " UNION ALL SELECT DayOfWeek FROM mytable WHERE DaysSinceEpoch < 0) u",
+        DIM_NUMBER_OF_RECORDS);
+  }
+
+  private JsonNode assertAllLeafStagesEmptyRows(String query, List<List<Object>> expectedRows, String... expectedTypes)
+      throws Exception {
+    return assertAllLeafStagesEmptyRows("SET useBrokerPruning = 'true'; ", query, expectedRows, expectedTypes);
+  }
+
+  private JsonNode assertAllLeafStagesEmptyRows(String setPrefix, String query, List<List<Object>> expectedRows,
+      String... expectedTypes)
+      throws Exception {
+    JsonNode response = postQuery(setPrefix + query);
+    assertTrue(response.get("exceptions").isEmpty(), "Unexpected exceptions for query: " + query);
+    assertEquals(response.get("numServersQueried").asInt(), 0, "Query should not dispatch to servers: " + query);
+    assertEquals(response.get("numServersResponded").asInt(), 0, "Query should not dispatch to servers: " + query);
+
+    JsonNode resultTable = response.get("resultTable");
+    JsonNode rows = resultTable.get("rows");
+    assertEquals(rows.size(), expectedRows.size(), "Unexpected row count for query: " + query);
+    for (int rowId = 0; rowId < expectedRows.size(); rowId++) {
+      List<Object> expectedRow = expectedRows.get(rowId);
+      JsonNode actualRow = rows.get(rowId);
+      assertEquals(actualRow.size(), expectedRow.size(), "Unexpected column count for query: " + query);
+      for (int colId = 0; colId < expectedRow.size(); colId++) {
+        Object expectedValue = expectedRow.get(colId);
+        if (expectedValue == null) {
+          assertTrue(actualRow.get(colId).isNull(), "Expected null for query: " + query);
+        } else if (expectedValue instanceof Number) {
+          assertEquals(actualRow.get(colId).asLong(), ((Number) expectedValue).longValue(),
+              "Unexpected numeric value for query: " + query);
+        } else {
+          assertEquals(actualRow.get(colId).asText(), expectedValue, "Unexpected value for query: " + query);
+        }
+      }
+    }
+
+    JsonNode columnDataTypes = resultTable.get("dataSchema").get("columnDataTypes");
+    assertEquals(columnDataTypes.size(), expectedTypes.length, "Unexpected schema width for query: " + query);
+    for (int i = 0; i < expectedTypes.length; i++) {
+      assertEquals(columnDataTypes.get(i).asText(), expectedTypes[i], "Unexpected type for query: " + query);
+    }
+    return response;
+  }
+
+  private void assertDoesNotShortCircuitRows(String query, int expectedRowCount)
+      throws Exception {
+    JsonNode response = postQuery("SET useBrokerPruning = 'true'; " + query);
+    assertTrue(response.get("exceptions").isEmpty(), "Unexpected exceptions for query: " + query);
+    assertTrue(response.get("numServersQueried").asInt() > 0, "Query should dispatch to servers: " + query);
+    assertEquals(response.get("resultTable").get("rows").size(), expectedRowCount,
+        "Unexpected row count for query: " + query);
+  }
+
+  private void assertDoesNotShortCircuitSingleLong(String query, long expectedValue)
+      throws Exception {
+    JsonNode response = postQuery("SET useBrokerPruning = 'true'; " + query);
+    assertTrue(response.get("exceptions").isEmpty(), "Unexpected exceptions for query: " + query);
+    assertTrue(response.get("numServersQueried").asInt() > 0, "Query should dispatch to servers: " + query);
+    JsonNode rows = response.get("resultTable").get("rows");
+    assertEquals(rows.size(), 1, "Unexpected row count for query: " + query);
+    assertEquals(rows.get(0).get(0).asLong(), expectedValue, "Unexpected value for query: " + query);
+  }
+
+  @Test
   @Override
   public void testGeneratedQueries()
       throws Exception {
@@ -260,11 +613,12 @@ public class MultiStageEngineIntegrationTest extends BaseClusterIntegrationTestS
     setUseMultiStageQueryEngine(useMultiStageQueryEngine);
     String[] numericResultFunctions = new String[]{
         "distinctCount", "distinctCountBitmap", "distinctCountHLL", "segmentPartitionedDistinctCount",
-        "distinctCountSmartHLL", "distinctCountThetaSketch", "distinctSum", "distinctAvg"
+        "distinctCountSmartHLL", "distinctCountULL", "distinctCountSmartULL", "distinctCountThetaSketch",
+        "distinctSum", "distinctAvg"
     };
 
     double[] expectedNumericResults = new double[]{
-        364, 364, 355, 364, 364, 364, 5915969, 16252.662087912087
+        364, 364, 355, 364, 364, 364, 364, 364, 5915969, 16252.662087912087
     };
     Assert.assertEquals(numericResultFunctions.length, expectedNumericResults.length);
 
@@ -345,10 +699,8 @@ public class MultiStageEngineIntegrationTest extends BaseClusterIntegrationTestS
     Assert.assertEquals(queryResponse.get("numRowsResultSet").asInt(), 1);
   }
 
-  /**
-   * This test is added because SSE engine supports it and is used in production.
-   * Make sure that the difference in support is well-documented.
-   */
+  /// This test is added because SSE engine supports it and is used in production.
+  /// Make sure that the difference in support is well-documented.
   @Test
   void testDualWithNotExistsTableMSE()
       throws Exception {
@@ -373,6 +725,30 @@ public class MultiStageEngineIntegrationTest extends BaseClusterIntegrationTestS
     String expectedOneHourAgoTodayStr = Instant.now().minus(Duration.parse("PT1H")).atZone(ZoneId.of("UTC"))
         .format(DateTimeFormatter.ofPattern("yyyy-MM-dd z"));
     assertEquals(oneHourAgoTodayStr, expectedOneHourAgoTodayStr);
+  }
+
+  @Test
+  public void testUnsupportedUdfOnIntermediateStage()
+      throws Exception {
+    String sqlQuery = "SET timeoutMs=10000;\n" // In older versions we timeout in this case, but we should fail fast now
+        + "WITH fakeTable AS (\n" // this table is used to make sure the call is made on an intermediate stage
+        + "  SELECT \n"
+        + "    t1.DaysSinceEpoch + t2.DaysSinceEpoch as DaysSinceEpoch"
+        + "  FROM (select * from mytable limit 1) AS t1 \n"
+        + "  CROSS JOIN (select * from mytable limit 1) AS t2 \n"
+        + ")\n"
+        + "SELECT \n"
+        // arrayMax is not supported on intermediate stages. Broker doesn't know that, so this produces an error
+        // when the query is received on the server
+        + "  arrayMax(ARRAY[DaysSinceEpoch]) \n"
+        + "FROM fakeTable \n";
+    JsonNode response = postQuery(sqlQuery);
+    Assertions.assertThat(response.get("exceptions"))
+        .describedAs("Expected exception for unsupported projection")
+        .isNotEmpty();
+    Assertions.assertThat(response.get("exceptions").get(0).get("message").asText())
+        .describedAs("Expected exception message for unsupported projection")
+        .contains("Unsupported function: ARRAYMAX");
   }
 
   @Test
@@ -428,7 +804,7 @@ public class MultiStageEngineIntegrationTest extends BaseClusterIntegrationTestS
     result = response.get("resultTable").get("rows").get(0).get(0).asText();
     assertEquals(result, "hsomething, something, something and wise");
 
-    // Test occurence
+    // Test occurrence
     sqlQuery = "SELECT regexpReplace('healthy, wealthy, stealthy and wise','\\w+thy', 'something', 0, 2)";
     response = postQuery(sqlQuery);
     result = response.get("resultTable").get("rows").get(0).get(0).asText();
@@ -545,7 +921,7 @@ public class MultiStageEngineIntegrationTest extends BaseClusterIntegrationTestS
     result = response.get("resultTable").get("rows").get(0).get(0).asText();
     assertEquals(result, "hsomething, something, something and wise");
 
-    // Test occurence
+    // Test occurrence
     sqlQuery = "SELECT regexpReplaceVar('healthy, wealthy, stealthy and wise','\\w+thy', 'something', 0, 2)";
     response = postQuery(sqlQuery);
     result = response.get("resultTable").get("rows").get(0).get(0).asText();
@@ -835,9 +1211,9 @@ public class MultiStageEngineIntegrationTest extends BaseClusterIntegrationTestS
     JsonNode results = resultTable.get("rows").get(0);
     assertEquals(results.get(0).asInt(), 1);
     long nowResult = results.get(1).asLong();
-    // Timestamp granularity is seconds
-    assertTrue(nowResult >= ((queryStartTimeMs / 1000) * 1000));
-    assertTrue(nowResult <= ((queryEndTimeMs / 1000) * 1000));
+    // now() returns millisecond-precision epoch millis, consistent with the single-stage engine (issue #18881)
+    assertTrue(nowResult >= queryStartTimeMs);
+    assertTrue(nowResult <= queryEndTimeMs);
     long oneHourAgoResult = results.get(2).asLong();
     assertTrue(oneHourAgoResult >= queryStartTimeMs - TimeUnit.HOURS.toMillis(1));
     assertTrue(oneHourAgoResult <= queryEndTimeMs - TimeUnit.HOURS.toMillis(1));
@@ -849,8 +1225,8 @@ public class MultiStageEngineIntegrationTest extends BaseClusterIntegrationTestS
     String dateTimeResult = results.get(4).asText();
     assertTrue(dateTimeResult.equals(queryStartTimeDay) || dateTimeResult.equals(queryEndTimeDay));
     nowResult = results.get(5).asLong();
-    assertTrue(nowResult >= ((queryStartTimeMs / 1000) * 1000));
-    assertTrue(nowResult <= ((queryEndTimeMs / 1000) * 1000));
+    assertTrue(nowResult >= queryStartTimeMs);
+    assertTrue(nowResult <= queryEndTimeMs);
     oneHourAgoResult = results.get(6).asLong();
     assertTrue(oneHourAgoResult >= queryStartTimeMs - TimeUnit.HOURS.toMillis(1));
     assertTrue(oneHourAgoResult <= queryEndTimeMs - TimeUnit.HOURS.toMillis(1));
@@ -860,20 +1236,57 @@ public class MultiStageEngineIntegrationTest extends BaseClusterIntegrationTestS
     assertEquals(results.get(10).asText(), "hello!");
   }
 
-  @Test
-  public void testMultiValueColumnGroupBy()
+  /// The hint that a leaf-only `GROUP BY ARRAY_TO_MV(col)` uses to plan the MV aggregate: with it, the plain aggregate
+  /// runs above the leaf stage, so the planner plans the MV aggregate, which ignores the hint and runs inside the leaf
+  /// stage. Without a hint, the query keeps the plain leaf aggregate.
+  @DataProvider(name = "mvAggregateHint")
+  public Object[][] mvAggregateHint() {
+    return new Object[][]{{""}, {"/*+ aggOptions(is_skip_leaf_stage_group_by='true') */ "}};
+  }
+
+  @Test(dataProvider = "mvAggregateHint")
+  public void testMultiValueColumnGroupBy(String hint)
       throws Exception {
-    String pinotQuery = "SELECT count(*), ARRAY_TO_MV(RandomAirports) FROM mytable "
-        + "GROUP BY ARRAY_TO_MV(RandomAirports)";
+    String pinotQuery =
+        "SELECT " + hint + "count(*), ARRAY_TO_MV(RandomAirports) FROM mytable GROUP BY ARRAY_TO_MV(RandomAirports)";
     JsonNode jsonNode = postQuery(pinotQuery);
     Assert.assertEquals(jsonNode.get("resultTable").get("rows").size(), 154);
   }
 
-  @Test
-  public void testVariadicFunction()
+  /// A leaf-stage `GROUP BY ARRAY_TO_MV(col)` returns the same groups and counts as the single-stage
+  /// `GROUP BY col`, with the plain aggregate and with the MV aggregate.
+  @Test(dataProvider = "mvAggregateHint")
+  public void testMultiValueColumnGroupByMatchesSingleStageEngine(String hint)
       throws Exception {
-    String sqlQuery = "SELECT ARRAY_TO_MV(VALUE_IN(RandomAirports, 'MFR', 'SUN', 'GTR')) as airport, count(*) "
-        + "FROM mytable WHERE ARRAY_TO_MV(RandomAirports) IN ('MFR', 'SUN', 'GTR') GROUP BY airport";
+    JsonNode singleStage = postQuery("SELECT RandomAirports, count(*) FROM mytable GROUP BY RandomAirports LIMIT 1000",
+        getBrokerQueryApiUrl(getBrokerBaseApiUrl(), false), null, getExtraQueryProperties());
+    assertNoError(singleStage);
+    JsonNode multiStage = postQuery(
+        "SELECT " + hint + "ARRAY_TO_MV(RandomAirports), count(*) FROM mytable GROUP BY ARRAY_TO_MV(RandomAirports)");
+    assertNoError(multiStage);
+    List<List<String>> expectedRows = sortedRows(singleStage.get("resultTable").get("rows"));
+    assertEquals(expectedRows.size(), 154);
+    assertEquals(sortedRows(multiStage.get("resultTable").get("rows")), expectedRows);
+  }
+
+  @Test
+  public void incorrectMultiValueColumnGroupBy()
+      throws Exception {
+    String pinotQuery = "SELECT count(*) FROM mytable "
+        + "GROUP BY RandomAirports";
+    JsonNode jsonNode = postQuery(pinotQuery);
+    DocumentContext docContext = JsonPath.parse(jsonNode.toString());
+    List<String> messages = docContext.read("$.exceptions[*].message");
+    Assertions.assertThat(messages)
+        .anySatisfy(message ->
+            Assertions.assertThat(message).contains("Use ARRAY_TO_MV() to group by multi-value column"));
+  }
+
+  @Test(dataProvider = "mvAggregateHint")
+  public void testVariadicFunction(String hint)
+      throws Exception {
+    String sqlQuery = "SELECT " + hint + "ARRAY_TO_MV(VALUE_IN(RandomAirports, 'MFR', 'SUN', 'GTR')) as airport, "
+        + "count(*) FROM mytable WHERE ARRAY_TO_MV(RandomAirports) IN ('MFR', 'SUN', 'GTR') GROUP BY airport";
     JsonNode jsonNode = postQuery(sqlQuery);
     assertNoError(jsonNode);
     assertEquals(jsonNode.get("resultTable").get("dataSchema").get("columnDataTypes").get(0).asText(), "STRING");
@@ -950,10 +1363,8 @@ public class MultiStageEngineIntegrationTest extends BaseClusterIntegrationTestS
     assertFalse(jsonNode.get("exceptions").isEmpty());
   }
 
-  /**
-   * Helper method to verify the result of a query that is assumed to return a single column with the same value for
-   * all the rows. Only the first row value is checked.
-   */
+  /// Helper method to verify the result of a query that is assumed to return a single column with the same value for
+  /// all the rows. Only the first row value is checked.
   private void checkSingleColumnSameValueResult(JsonNode result, long expectedRows, String type,
       Object expectedValue) {
     assertEquals(result.get("resultTable").get("dataSchema").get("columnDataTypes").size(), 1);
@@ -1000,14 +1411,203 @@ public class MultiStageEngineIntegrationTest extends BaseClusterIntegrationTestS
     Assert.assertNotEquals(jsonNode.get("resultTable").get("rows").size(), 0);
   }
 
-  @Test
-  public void testMultiValueColumnGroupByOrderBy()
+  @Test(dataProvider = "mvAggregateHint")
+  public void testMultiValueColumnGroupByOrderBy(String hint)
       throws Exception {
-    String pinotQuery =
-        "SELECT count(*), ARRAY_TO_MV(RandomAirports) FROM mytable GROUP BY ARRAY_TO_MV(RandomAirports) "
-            + "ORDER BY ARRAY_TO_MV(RandomAirports) DESC";
+    String pinotQuery = "SELECT " + hint + "count(*), ARRAY_TO_MV(RandomAirports) FROM mytable "
+        + "GROUP BY ARRAY_TO_MV(RandomAirports) "
+        + "ORDER BY ARRAY_TO_MV(RandomAirports) DESC";
     JsonNode jsonNode = postQuery(pinotQuery);
     Assert.assertEquals(jsonNode.get("resultTable").get("rows").size(), 154);
+  }
+
+  /// A `GROUP BY ARRAY_TO_MV(col)` that reads a table scan keeps the plain aggregate. With the hint, the plain
+  /// aggregate does not run in the leaf stage, so the planner plans the MV aggregate.
+  @Test
+  public void testMvAggregateOnlyWhenThePlainAggregateIsNotInTheLeafStage()
+      throws Exception {
+    String query = "ARRAY_TO_MV(RandomAirports), COUNT(*) FROM mytable GROUP BY ARRAY_TO_MV(RandomAirports)";
+    Assertions.assertThat(explainPlan("EXPLAIN PLAN FOR SELECT " + query))
+        .doesNotContain("PinotLogicalMvAggregate");
+    Assertions.assertThat(
+            explainPlan("EXPLAIN PLAN FOR SELECT /*+ aggOptions(is_skip_leaf_stage_group_by='true') */ " + query))
+        .contains("PinotLogicalMvAggregate");
+  }
+
+  /// Above a self-join the MV aggregate runs in an intermediate stage. It gives the same rows as
+  /// `CROSS JOIN UNNEST`, which is the same as long as the column holds no null array.
+  @Test
+  public void testMvAggregateAboveJoin()
+      throws Exception {
+    String join = "FROM mytable a JOIN mytable b ON a.FlightNum = b.FlightNum AND a.DaysSinceEpoch = b.DaysSinceEpoch ";
+    String query = "SELECT ARRAY_TO_MV(a.RandomAirports), COUNT(*) " + join + "GROUP BY ARRAY_TO_MV(a.RandomAirports)";
+    // The aggregate cannot run in the leaf stage, so the planner plans the MV aggregate.
+    Assertions.assertThat(explainPlan("EXPLAIN PLAN FOR " + query)).contains("PinotLogicalMvAggregate");
+    JsonNode mvAggregate = postQuery(query);
+    assertNoError(mvAggregate);
+    JsonNode unnest = postQuery("SELECT u.e, COUNT(*) FROM (SELECT a.RandomAirports AS airports " + join
+        + ") t CROSS JOIN UNNEST(t.airports) AS u(e) GROUP BY u.e");
+    assertNoError(unnest);
+    List<List<String>> expectedRows = sortedRows(unnest.get("resultTable").get("rows"));
+    assertFalse(expectedRows.isEmpty());
+    assertEquals(sortedRows(mvAggregate.get("resultTable").get("rows")), expectedRows);
+  }
+
+  /// Above a hash join and above a lookup join with the dimension table, the MV aggregate gives the same rows as the
+  /// single-stage `GROUP BY col` on the rows that the join keeps. A lookup join runs the MV aggregate in the leaf
+  /// fragment, above the leaf boundary.
+  @Test(dataProvider = "mvAggregateJoinHints")
+  public void testMvAggregateAboveDimensionTableJoin(String hint)
+      throws Exception {
+    JsonNode dayIds = postQuery("SELECT dayId FROM daysOfWeek");
+    assertNoError(dayIds);
+    List<String> dayIdList = new ArrayList<>();
+    for (JsonNode row : dayIds.get("resultTable").get("rows")) {
+      dayIdList.add(row.get(0).asText());
+    }
+    JsonNode singleStage = postSingleStageQuery("SELECT RandomAirports, COUNT(*) FROM mytable WHERE DayOfWeek IN ("
+        + String.join(", ", dayIdList) + ") GROUP BY RandomAirports LIMIT 100000");
+    JsonNode multiStage = postQuery("SELECT " + hint + " ARRAY_TO_MV(RandomAirports), "
+        + "COUNT(*) FROM mytable JOIN daysOfWeek ON DayOfWeek = dayId GROUP BY ARRAY_TO_MV(RandomAirports)");
+    assertNoError(multiStage);
+    List<List<String>> expectedRows = sortedRows(singleStage.get("resultTable").get("rows"));
+    assertFalse(expectedRows.isEmpty());
+    assertEquals(sortedRows(multiStage.get("resultTable").get("rows")), expectedRows);
+  }
+
+  @DataProvider(name = "mvAggregateJoinHints")
+  public Object[][] mvAggregateJoinHints() {
+    return new Object[][]{{""}, {"/*+ joinOptions(join_strategy='lookup') */"}};
+  }
+
+  /// With the hint `is_skip_leaf_stage_group_by`, the plain aggregate runs above the leaf stage, so the planner plans
+  /// the MV aggregate, which ignores the hint. The result equals the plain aggregate of the query without the hint.
+  @Test
+  public void testMvAggregateSkipLeafHint()
+      throws Exception {
+    String query = " ARRAY_TO_MV(RandomAirports), COUNT(*) FROM mytable GROUP BY ARRAY_TO_MV(RandomAirports)";
+    JsonNode hinted = postQuery(
+        "SELECT /*+ aggOptions(is_skip_leaf_stage_group_by='true') */" + query);
+    assertNoError(hinted);
+    JsonNode plain = postQuery("SELECT" + query);
+    assertNoError(plain);
+    List<List<String>> expectedRows = sortedRows(plain.get("resultTable").get("rows"));
+    assertEquals(expectedRows.size(), 154);
+    assertEquals(sortedRows(hinted.get("resultTable").get("rows")), expectedRows);
+  }
+
+  /// Two MV keys give the cartesian product per row, as in the single-stage engine, on a scan (leaf stage) and above
+  /// a join (intermediate stage).
+  @Test(dataProvider = "mvAggregateFromClauses")
+  public void testMvAggregateCartesian(String hint, String from)
+      throws Exception {
+    JsonNode singleStage = postSingleStageQuery("SELECT RandomAirports, DivAirports, COUNT(*) FROM mytable "
+        + "GROUP BY RandomAirports, DivAirports LIMIT 1000000");
+    JsonNode multiStage = postQuery("SELECT " + hint + "ARRAY_TO_MV(RandomAirports), "
+        + "ARRAY_TO_MV(DivAirports), COUNT(*) " + from + " GROUP BY ARRAY_TO_MV(RandomAirports), "
+        + "ARRAY_TO_MV(DivAirports)");
+    assertNoError(multiStage);
+    List<List<String>> expectedRows = sortedRows(singleStage.get("resultTable").get("rows"));
+    assertTrue(expectedRows.size() > 154, "Expected more groups than airports, got: " + expectedRows.size());
+    assertEquals(sortedRows(multiStage.get("resultTable").get("rows")), expectedRows);
+  }
+
+  /// A key over `filterMv` gives an empty array for the rows without a match. Such a row contributes to no group, as
+  /// in the single-stage engine, on a scan (leaf stage) and above a join (intermediate stage).
+  @Test(dataProvider = "mvAggregateFromClauses")
+  public void testMvAggregateEmptyArray(String hint, String from)
+      throws Exception {
+    String key = "filterMv(RandomAirports, 'v = ''SUN''')";
+    JsonNode singleStage = postSingleStageQuery("SELECT " + key + ", COUNT(*) FROM mytable GROUP BY " + key);
+    JsonNode multiStage = postQuery("SELECT " + hint + "ARRAY_TO_MV(" + key + "), COUNT(*) " + from
+        + " GROUP BY ARRAY_TO_MV(" + key + ")");
+    assertNoError(multiStage);
+    JsonNode totalRows = postQuery("SELECT COUNT(*) FROM mytable");
+    assertNoError(totalRows);
+    List<List<String>> expectedRows = sortedRows(singleStage.get("resultTable").get("rows"));
+    assertEquals(expectedRows.size(), 1);
+    assertTrue(Long.parseLong(expectedRows.get(0).get(1))
+        < totalRows.get("resultTable").get("rows").get(0).get(0).asLong());
+    assertEquals(sortedRows(multiStage.get("resultTable").get("rows")), expectedRows);
+  }
+
+  /// On a scan, the hint makes the planner plan the MV aggregate (see [#mvAggregateHint]). Above a join, the planner
+  /// plans the MV aggregate with or without the hint.
+  @DataProvider(name = "mvAggregateFromClauses")
+  public Object[][] mvAggregateFromClauses() {
+    return new Object[][]{
+        {"/*+ aggOptions(is_skip_leaf_stage_group_by='true') */ ", "FROM mytable"},
+        {"", "FROM mytable JOIN daysOfWeek ON DayOfWeek = dayId"}
+    };
+  }
+
+  /// On a scan, a key that only contains `ARRAY_TO_MV` is not an MV aggregate key. The leaf drops the
+  /// `ARRAY_TO_MV` call and the single-stage engine evaluates the rest: CAST maps an MV value element by element, and
+  /// `+` rejects it with the single-stage engine's own error.
+  @Test
+  public void testNestedArrayToMvOnLeaf()
+      throws Exception {
+    JsonNode cast = postQuery("SELECT CAST(ARRAY_TO_MV(DivAirportIDs) AS VARCHAR), COUNT(*) "
+        + "FROM mytable GROUP BY CAST(ARRAY_TO_MV(DivAirportIDs) AS VARCHAR)");
+    assertNoError(cast);
+    assertEquals(cast.get("resultTable").get("dataSchema").get("columnDataTypes").get(0).asText(), "STRING");
+    JsonNode plain = postQuery("SELECT ARRAY_TO_MV(DivAirportIDs), COUNT(*) FROM mytable "
+        + "GROUP BY ARRAY_TO_MV(DivAirportIDs)");
+    assertNoError(plain);
+    List<List<String>> expectedRows = sortedRows(plain.get("resultTable").get("rows"));
+    assertTrue(expectedRows.size() > 1, "Expected one group per element, got: " + expectedRows);
+    assertEquals(sortedRows(cast.get("resultTable").get("rows")), expectedRows);
+
+    JsonNode add = postQuery("SELECT ARRAY_TO_MV(DivAirportIDs) + 1, COUNT(*) FROM mytable "
+        + "GROUP BY ARRAY_TO_MV(DivAirportIDs) + 1");
+    List<String> messages = JsonPath.parse(add.toString()).read("$.exceptions[*].message");
+    Assertions.assertThat(messages).isNotEmpty();
+    Assertions.assertThat(messages).noneSatisfy(
+        message -> Assertions.assertThat(message).contains(ArrayToMvValidationVisitor.SUPPORTED_USES));
+  }
+
+  /// Every `ARRAY_TO_MV` use that the MV aggregate does not cover fails with the list of supported uses.
+  @Test(dataProvider = "unsupportedArrayToMvQueries")
+  public void testUnsupportedArrayToMv(String query)
+      throws Exception {
+    JsonNode jsonNode = postQuery(query);
+    List<String> messages = JsonPath.parse(jsonNode.toString()).read("$.exceptions[*].message");
+    Assertions.assertThat(messages).anySatisfy(
+        message -> Assertions.assertThat(message).contains(ArrayToMvValidationVisitor.SUPPORTED_USES));
+  }
+
+  @DataProvider(name = "unsupportedArrayToMvQueries")
+  public Object[][] unsupportedArrayToMvQueries() {
+    String join = "FROM mytable a JOIN daysOfWeek d ON a.DayOfWeek = d.dayId ";
+    return new Object[][]{
+        // Nested in a group key above a join.
+        {"SELECT COUNT(*) " + join + "GROUP BY CASE WHEN ARRAY_TO_MV(a.RandomAirports) = 'SUN' THEN 1 ELSE 0 END"},
+        {"SELECT COUNT(*) " + join + "GROUP BY LOWER(ARRAY_TO_MV(a.RandomAirports))"},
+        {"SELECT COUNT(*) " + join + "GROUP BY CAST(ARRAY_TO_MV(a.DivAirportIDs) AS VARCHAR)"},
+        // In the SELECT list.
+        {"SELECT ARRAY_TO_MV(RandomAirports) FROM mytable"},
+        // In a filter above a join. The comparison with a column of the other table keeps the filter above the join.
+        {"SELECT COUNT(*) " + join + "WHERE ARRAY_TO_MV(a.RandomAirports) = d.dayName"},
+        // In an aggregate argument above a join.
+        {"SELECT SUM(ARRAY_TO_MV(a.DivAirportIDs)) " + join},
+        // A plain GROUP BY on a multi-value column.
+        {"SELECT COUNT(*) FROM mytable GROUP BY RandomAirports"}
+    };
+  }
+
+  private String explainPlan(String explainQuery)
+      throws Exception {
+    JsonNode jsonNode = postQuery(explainQuery);
+    assertNoError(jsonNode);
+    return jsonNode.get("resultTable").get("rows").get(0).get(1).asText();
+  }
+
+  private JsonNode postSingleStageQuery(String query)
+      throws Exception {
+    JsonNode jsonNode =
+        postQuery(query, getBrokerQueryApiUrl(getBrokerBaseApiUrl(), false), null, getExtraQueryProperties());
+    assertNoError(jsonNode);
+    return jsonNode;
   }
 
   @Test
@@ -1382,7 +1982,7 @@ public class MultiStageEngineIntegrationTest extends BaseClusterIntegrationTestS
       throws Exception {
     // default database check. Default database context passed as "database" http header
     checkQueryResultForDBTest("ActualElapsedTime", DEFAULT_TABLE_NAME,
-        Collections.singletonMap(CommonConstants.DATABASE, DEFAULT_DATABASE_NAME));
+        Map.of(CommonConstants.DATABASE, DEFAULT_DATABASE_NAME));
   }
 
   @Test
@@ -1398,7 +1998,7 @@ public class MultiStageEngineIntegrationTest extends BaseClusterIntegrationTestS
       throws Exception {
     // default database check. Default database context passed as table prefix as well as http header
     checkQueryResultForDBTest("ActualElapsedTime", DEFAULT_DATABASE_NAME + "." + DEFAULT_TABLE_NAME,
-        Collections.singletonMap(CommonConstants.DATABASE, DEFAULT_DATABASE_NAME));
+        Map.of(CommonConstants.DATABASE, DEFAULT_DATABASE_NAME));
   }
 
   @Test
@@ -1424,7 +2024,7 @@ public class MultiStageEngineIntegrationTest extends BaseClusterIntegrationTestS
     // Using renamed column "ActualElapsedTime_2" to ensure that the same table is not being queried.
     // custom database check. Database context passed as "database" http header
     checkQueryResultForDBTest("ActualElapsedTime_2", DEFAULT_TABLE_NAME,
-        Collections.singletonMap(CommonConstants.DATABASE, DATABASE_NAME));
+        Map.of(CommonConstants.DATABASE, DATABASE_NAME));
   }
 
   @Test
@@ -1441,7 +2041,7 @@ public class MultiStageEngineIntegrationTest extends BaseClusterIntegrationTestS
     // Using renamed column "ActualElapsedTime_2" to ensure that the same table is not being queried.
     // custom database check. Database context passed as table prefix as well as http header
     checkQueryResultForDBTest("ActualElapsedTime_2", TABLE_NAME_WITH_DATABASE,
-        Collections.singletonMap(CommonConstants.DATABASE, DATABASE_NAME));
+        Map.of(CommonConstants.DATABASE, DATABASE_NAME));
   }
 
   @Test
@@ -1456,7 +2056,7 @@ public class MultiStageEngineIntegrationTest extends BaseClusterIntegrationTestS
   public void testWithConflictingDatabaseContextFromTableNamePrefixAndHttpHeader()
       throws Exception {
     JsonNode result = getQueryResultForDBTest("ActualElapsedTime", TABLE_NAME_WITH_DATABASE, null,
-        Collections.singletonMap(CommonConstants.DATABASE, DEFAULT_DATABASE_NAME));
+        Map.of(CommonConstants.DATABASE, DEFAULT_DATABASE_NAME));
     checkQueryPlanningErrorForDBTest(result, QueryErrorCode.TABLE_DOES_NOT_EXIST);
   }
 
@@ -1464,7 +2064,7 @@ public class MultiStageEngineIntegrationTest extends BaseClusterIntegrationTestS
   public void testWithConflictingDatabaseContextFromHttpHeaderAndQueryOption()
       throws Exception {
     JsonNode result = getQueryResultForDBTest("ActualElapsedTime", TABLE_NAME_WITH_DATABASE, DATABASE_NAME,
-        Collections.singletonMap(CommonConstants.DATABASE, DEFAULT_DATABASE_NAME));
+        Map.of(CommonConstants.DATABASE, DEFAULT_DATABASE_NAME));
     checkQueryPlanningErrorForDBTest(result, QueryErrorCode.QUERY_VALIDATION);
   }
 
@@ -1490,6 +2090,26 @@ public class MultiStageEngineIntegrationTest extends BaseClusterIntegrationTestS
     assertTrue(tablesQueried.isArray());
     assertEquals(tablesQueried.size(), 1);
     assertEquals(tablesQueried.get(0).asText(), "mytable");
+  }
+
+  @Test(dataProvider = "useBothQueryEngines")
+  public void testTablesQueriedFieldWithPrunedSegments(boolean useMultiStageQueryEngine)
+      throws Exception {
+    setUseMultiStageQueryEngine(useMultiStageQueryEngine);
+    // Query with a filter that is always false, causing all segments to be pruned at the broker
+    String query = "select sum(ActualElapsedTime) from mytable WHERE 1=0;";
+    JsonNode jsonNode = postQuery(query);
+    JsonNode tablesQueried = jsonNode.get("tablesQueried");
+    assertNotNull(tablesQueried, "tablesQueried should not be null even when all segments are pruned");
+    assertTrue(tablesQueried.isArray());
+    if (useMultiStageQueryEngine) {
+      // TODO: Multi-stage engine will optimize the query before getting. Once this is fixed,
+      // we can update the test to expect "mytable" here.
+      assertEquals(tablesQueried.size(), 0);
+    } else {
+      assertEquals(tablesQueried.size(), 1);
+      assertEquals(tablesQueried.get(0).asText(), "mytable");
+    }
   }
 
   @Test
@@ -1531,7 +2151,8 @@ public class MultiStageEngineIntegrationTest extends BaseClusterIntegrationTestS
   }
 
   @Test
-  public void testCaseInsensitiveNames() throws Exception {
+  public void testCaseInsensitiveNames()
+      throws Exception {
     String query = "select ACTualELAPsedTIMe from mYtABLE where actUALelAPSedTIMe > 0 limit 1";
     JsonNode jsonNode = postQuery(query);
     long result = jsonNode.get("resultTable").get("rows").get(0).get(0).asLong();
@@ -1540,7 +2161,8 @@ public class MultiStageEngineIntegrationTest extends BaseClusterIntegrationTestS
   }
 
   @Test
-  public void testCaseInsensitiveNamesAgainstController() throws Exception {
+  public void testCaseInsensitiveNamesAgainstController()
+      throws Exception {
     String query = "select ACTualELAPsedTIMe from mYtABLE where actUALelAPSedTIMe > 0 limit 1";
     JsonNode jsonNode = postQueryToController(query);
     long result = jsonNode.get("resultTable").get("rows").get(0).get(0).asLong();
@@ -1549,7 +2171,8 @@ public class MultiStageEngineIntegrationTest extends BaseClusterIntegrationTestS
   }
 
   @Test
-  public void testQueryCompileBrokerTimeout() throws Exception {
+  public void testQueryCompileBrokerTimeout()
+      throws Exception {
     // The sleep function is called with a literal value so it should be evaluated during the query compile phase
     String query = "SET timeoutMs=100; SELECT sleep(1000) FROM mytable";
 
@@ -1574,7 +2197,8 @@ public class MultiStageEngineIntegrationTest extends BaseClusterIntegrationTestS
   }
 
   @Test
-  public void testNumServersQueried() throws Exception {
+  public void testNumServersQueried()
+      throws Exception {
     String query = "select * from mytable limit 10";
     JsonNode jsonNode = postQuery(query);
     JsonNode numServersQueried = jsonNode.get("numServersQueried");
@@ -1584,16 +2208,8 @@ public class MultiStageEngineIntegrationTest extends BaseClusterIntegrationTestS
   }
 
   @Test
-  public void testLookupJoin() throws Exception {
-
-    Schema lookupTableSchema = createSchema(DIM_TABLE_SCHEMA_PATH);
-    addSchema(lookupTableSchema);
-    TableConfig tableConfig = createTableConfig(DIM_TABLE_TABLE_CONFIG_PATH);
-    TenantConfig tenantConfig = new TenantConfig(getBrokerTenant(), getServerTenant(), null);
-    tableConfig.setTenantConfig(tenantConfig);
-    addTableConfig(tableConfig);
-    createAndUploadSegmentFromFile(tableConfig, lookupTableSchema, DIM_TABLE_DATA_PATH, FileFormat.CSV,
-        DIM_NUMBER_OF_RECORDS, 60_000);
+  public void testLookupJoin()
+      throws Exception {
 
     // Compare total rows in the primary table with number of rows in the result of the join with lookup table
     String query = "select count(*) from " + getTableName();
@@ -1617,11 +2233,10 @@ public class MultiStageEngineIntegrationTest extends BaseClusterIntegrationTestS
     }
     assertTrue(stages.contains("LOOKUP_JOIN"), "Could not find LOOKUP_JOIN stage in the query plan");
     assertFalse(stages.contains("HASH_JOIN"), "HASH_JOIN stage should not be present in the query plan");
-
-    dropOfflineTable(tableConfig.getTableName());
   }
 
-  public void testSearchLiteralFilter() throws Exception {
+  public void testSearchLiteralFilter()
+      throws Exception {
     String sqlQuery =
         "WITH CTE_B AS (SELECT 1692057600000 AS __ts FROM mytable GROUP BY __ts) SELECT 1692057600000 AS __ts FROM "
             + "CTE_B WHERE __ts >= 1692057600000 AND __ts < 1693267200000 GROUP BY __ts";
@@ -1646,7 +2261,8 @@ public class MultiStageEngineIntegrationTest extends BaseClusterIntegrationTestS
   }
 
   @Test
-  public void testPolymorphicScalarArrayFunctions() throws Exception {
+  public void testPolymorphicScalarArrayFunctions()
+      throws Exception {
     String query = "select ARRAY_LENGTH(ARRAY[1,2,3]);";
     JsonNode jsonNode = postQuery(query);
     assertNoError(jsonNode);
@@ -1656,6 +2272,378 @@ public class MultiStageEngineIntegrationTest extends BaseClusterIntegrationTestS
     jsonNode = postQuery(query);
     assertNoError(jsonNode);
     assertEquals(jsonNode.get("resultTable").get("rows").get(0).get(0).asInt(), 2);
+  }
+
+  @Test
+  public void testValidateQueryApiSuccess()
+      throws Exception {
+    MultiStageQueryValidationRequest request =
+        new MultiStageQueryValidationRequest("SELECT * FROM mytable", null, null, null, null, false);
+    String requestJson = JsonUtils.objectToString(request);
+    JsonNode result = JsonUtils.stringToJsonNode(
+        sendPostRequest(getControllerBaseApiUrl() + "/validateMultiStageQuery", requestJson, null));
+
+    assertTrue(result.isArray(), "Response should be an array");
+    assertEquals(1, result.size(), "Should have exactly one response");
+    JsonNode queryResponse = result.get(0);
+    assertTrue(queryResponse.get("compiledSuccessfully").asBoolean());
+    assertTrue(queryResponse.get("errorCode").isNull());
+    assertTrue(queryResponse.get("errorMessage").isNull());
+    assertEquals("SELECT * FROM mytable", queryResponse.get("sql").asText());
+  }
+
+  @Test
+  public void testValidateQueryApiError()
+      throws Exception {
+    MultiStageQueryValidationRequest request =
+        new MultiStageQueryValidationRequest("SELECT invalidColumn FROM invalidTable", null, null, null, null, false);
+    String requestJson = JsonUtils.objectToString(request);
+    JsonNode result = JsonUtils.stringToJsonNode(
+        sendPostRequest(getControllerBaseApiUrl() + "/validateMultiStageQuery", requestJson, null));
+    assertTrue(result.isArray(), "Response should be an array");
+    assertEquals(1, result.size(), "Should have exactly one response");
+
+    JsonNode queryResponse = result.get(0);
+    assertFalse(queryResponse.get("compiledSuccessfully").asBoolean());
+    assertEquals(queryResponse.get("errorCode").asText(), QueryErrorCode.TABLE_DOES_NOT_EXIST.name());
+    assertFalse(queryResponse.get("errorMessage").isNull());
+    assertEquals("SELECT invalidColumn FROM invalidTable", queryResponse.get("sql").asText());
+
+    request = new MultiStageQueryValidationRequest("SELECT CAST('abc' AS INT)", null, null, null, null, false);
+
+    requestJson = JsonUtils.objectToString(request);
+    result = JsonUtils.stringToJsonNode(
+        sendPostRequest(getControllerBaseApiUrl() + "/validateMultiStageQuery", requestJson, null));
+
+    assertTrue(result.isArray(), "Response should be an array");
+    assertEquals(1, result.size(), "Should have exactly one response");
+
+    queryResponse = result.get(0);
+    assertFalse(queryResponse.get("compiledSuccessfully").asBoolean());
+    assertEquals(queryResponse.get("errorCode").asText(), QueryErrorCode.QUERY_PLANNING.name());
+    assertFalse(queryResponse.get("errorMessage").isNull());
+    assertEquals("SELECT CAST('abc' AS INT)", queryResponse.get("sql").asText());
+  }
+
+  @Test
+  public void testValidateQueryApiSuccessfulQueries()
+      throws Exception {
+    JsonNode tableConfigsNode =
+        JsonUtils.stringToJsonNode(getOrCreateAdminClient().getTableClient().getTableConfig("mytable"));
+    JsonNode schemaNode =
+        JsonUtils.stringToJsonNode(getOrCreateAdminClient().getSchemaClient().getSchema("mytable"));
+    List<String> successfulQueries = Arrays.asList("SELECT COUNT(*) FROM mytable",
+        "SELECT DivAirportSeqIDs, COUNT(*) FROM mytable GROUP BY DivAirportSeqIDs",
+        "SELECT DivAirportSeqIDs FROM mytable WHERE arrayToMV(DivAirportSeqIDs) > 0 LIMIT 10",
+        "SELECT DivAirportSeqIDs, AirlineID FROM mytable ORDER BY DivAirportSeqIDs LIMIT 5",
+        "SELECT SUM(arrayToMV(DivAirportSeqIDs)) AS total FROM mytable",
+        "SELECT AVG(arrayToMV(DivAirportSeqIDs)) FROM mytable WHERE AirlineID IS NOT NULL");
+
+    List<TableConfig> tableConfigs = new ArrayList<>();
+    JsonNode offlineConfig = tableConfigsNode.get("OFFLINE");
+    if (offlineConfig != null && !offlineConfig.isMissingNode() && !offlineConfig.isEmpty()) {
+      tableConfigs.add(JsonUtils.jsonNodeToObject(offlineConfig, TableConfig.class));
+    }
+    JsonNode realtimeConfig = tableConfigsNode.get("REALTIME");
+    if (realtimeConfig != null && !realtimeConfig.isMissingNode() && !realtimeConfig.isEmpty()) {
+      tableConfigs.add(JsonUtils.jsonNodeToObject(realtimeConfig, TableConfig.class));
+    }
+
+    Schema schema = JsonUtils.jsonNodeToObject(schemaNode, Schema.class);
+    List<Schema> schemas = List.of(schema);
+
+    MultiStageQueryValidationRequest request =
+        new MultiStageQueryValidationRequest(null, tableConfigs, schemas, null, successfulQueries, false);
+
+    String requestJson = JsonUtils.objectToString(request);
+    JsonNode result = JsonUtils.stringToJsonNode(
+        sendPostRequest(getControllerBaseApiUrl() + "/validateMultiStageQuery", requestJson, null));
+
+    assertTrue(result.isArray(), "Response should be an array");
+    assertEquals(successfulQueries.size(), result.size(), "Should have response for each query");
+
+    for (int i = 0; i < result.size(); i++) {
+      JsonNode queryResponse = result.get(i);
+      String expectedQuery = successfulQueries.get(i);
+
+      assertTrue(queryResponse.get("compiledSuccessfully").asBoolean(),
+          "Query should compile successfully: " + expectedQuery);
+      assertTrue(queryResponse.get("errorCode").isNull(), "Error code should be null for query: " + expectedQuery);
+      assertTrue(queryResponse.get("errorMessage").isNull(),
+          "Error message should be null for query: " + expectedQuery);
+      assertEquals(expectedQuery, queryResponse.get("sql").asText(), "SQL should match the input query");
+    }
+  }
+
+  @Test
+  public void testValidateQueryApiBatchMixedResults()
+      throws Exception {
+    JsonNode tableConfigsNode =
+        JsonUtils.stringToJsonNode(getOrCreateAdminClient().getTableClient().getTableConfig("mytable"));
+    JsonNode schemaNode =
+        JsonUtils.stringToJsonNode(getOrCreateAdminClient().getSchemaClient().getSchema("mytable"));
+    List<String> mixedQueries = Arrays.asList("SELECT COUNT(*) FROM mytable", "SELECT invalidColumn FROM mytable",
+        "SELECT DivAirportSeqIDs FROM mytable LIMIT 10", "SELECT * FROM nonExistentTable");
+
+    List<TableConfig> tableConfigs = new ArrayList<>();
+    JsonNode offlineConfig = tableConfigsNode.get("OFFLINE");
+    if (offlineConfig != null && !offlineConfig.isMissingNode() && !offlineConfig.isEmpty()) {
+      tableConfigs.add(JsonUtils.jsonNodeToObject(offlineConfig, TableConfig.class));
+    }
+
+    Schema schema = JsonUtils.jsonNodeToObject(schemaNode, Schema.class);
+    List<Schema> schemas = List.of(schema);
+
+    MultiStageQueryValidationRequest request =
+        new MultiStageQueryValidationRequest(null, tableConfigs, schemas, null, mixedQueries, false);
+
+    String requestJson = JsonUtils.objectToString(request);
+    JsonNode result = JsonUtils.stringToJsonNode(
+        sendPostRequest(getControllerBaseApiUrl() + "/validateMultiStageQuery", requestJson, null));
+
+    assertTrue(result.isArray(), "Response should be an array");
+    assertEquals(4, result.size(), "Should have 4 result entries");
+
+    JsonNode result1 = result.get(0);
+    assertTrue(result1.get("compiledSuccessfully").asBoolean(), "First query should succeed");
+    assertEquals("SELECT COUNT(*) FROM mytable", result1.get("sql").asText());
+
+    JsonNode result2 = result.get(1);
+    assertFalse(result2.get("compiledSuccessfully").asBoolean(), "Second query should fail");
+    assertEquals("SELECT invalidColumn FROM mytable", result2.get("sql").asText());
+    assertNotNull(result2.get("errorMessage").asText());
+
+    JsonNode result3 = result.get(2);
+    assertTrue(result3.get("compiledSuccessfully").asBoolean(), "Third query should succeed");
+    assertEquals("SELECT DivAirportSeqIDs FROM mytable LIMIT 10", result3.get("sql").asText());
+
+    JsonNode result4 = result.get(3);
+    assertFalse(result4.get("compiledSuccessfully").asBoolean(), "Fourth query should fail");
+    assertEquals("SELECT * FROM nonExistentTable", result4.get("sql").asText());
+    assertNotNull(result4.get("errorMessage").asText());
+  }
+
+  @Test
+  public void testValidateQueryApiUnsuccessfulQueries()
+      throws Exception {
+    JsonNode tableConfigsNode =
+        JsonUtils.stringToJsonNode(getOrCreateAdminClient().getTableClient().getTableConfig("mytable"));
+    JsonNode schemaNode =
+        JsonUtils.stringToJsonNode(getOrCreateAdminClient().getSchemaClient().getSchema("mytable"));
+
+    List<TableConfig> tableConfigs = new ArrayList<>();
+    JsonNode offlineConfig = tableConfigsNode.get("OFFLINE");
+    if (offlineConfig != null && !offlineConfig.isMissingNode() && !offlineConfig.isEmpty()) {
+      tableConfigs.add(JsonUtils.jsonNodeToObject(offlineConfig, TableConfig.class));
+    }
+    JsonNode realtimeConfig = tableConfigsNode.get("REALTIME");
+    if (realtimeConfig != null && !realtimeConfig.isMissingNode() && !realtimeConfig.isEmpty()) {
+      tableConfigs.add(JsonUtils.jsonNodeToObject(realtimeConfig, TableConfig.class));
+    }
+
+    Schema schema = JsonUtils.jsonNodeToObject(schemaNode, Schema.class);
+    List<Schema> schemas = List.of(schema);
+
+    MultiStageQueryValidationRequest request =
+        new MultiStageQueryValidationRequest("SELECT nonExistentColumn FROM mytable",
+            tableConfigs, schemas, null, null, true);
+
+    String requestJson = JsonUtils.objectToString(request);
+    JsonNode result = JsonUtils.stringToJsonNode(
+        sendPostRequest(getControllerBaseApiUrl() + "/validateMultiStageQuery", requestJson, null));
+
+    assertTrue(result.isArray(), "Response should be an array");
+    assertEquals(1, result.size(), "Should have exactly one response");
+    JsonNode queryResponse = result.get(0);
+    assertFalse(queryResponse.get("compiledSuccessfully").asBoolean());
+    assertEquals(queryResponse.get("errorCode").asText(), QueryErrorCode.QUERY_VALIDATION.name());
+
+    String query = "SELECT DivAirportSeqIDs FROM mytable WHERE DivAirportSeqIDs > 0 LIMIT 10";
+    request = new MultiStageQueryValidationRequest(query, tableConfigs, schemas, null, null, false);
+
+    requestJson = JsonUtils.objectToString(request);
+    result = JsonUtils.stringToJsonNode(
+        sendPostRequest(getControllerBaseApiUrl() + "/validateMultiStageQuery", requestJson, null));
+
+    assertTrue(result.isArray(), "Response should be an array");
+    assertEquals(1, result.size(), "Should have exactly one response");
+    queryResponse = result.get(0);
+    assertFalse(queryResponse.get("compiledSuccessfully").asBoolean(),
+        "Query should not compile successfully: " + query);
+    assertEquals(queryResponse.get("errorCode").asText(), QueryErrorCode.QUERY_VALIDATION.name());
+    assertFalse(queryResponse.get("errorMessage").isNull(), "Error message should not be null for: " + query);
+
+    query = "SELECT count(*) FROM nonExistentTable";
+    request = new MultiStageQueryValidationRequest(query, tableConfigs, schemas, null, null, false);
+
+    requestJson = JsonUtils.objectToString(request);
+    result = JsonUtils.stringToJsonNode(
+        sendPostRequest(getControllerBaseApiUrl() + "/validateMultiStageQuery", requestJson, null));
+
+    assertTrue(result.isArray(), "Response should be an array");
+    assertEquals(1, result.size(), "Should have exactly one response");
+    queryResponse = result.get(0);
+    assertFalse(queryResponse.get("compiledSuccessfully").asBoolean(),
+        "Query should not compile successfully: " + query);
+    assertEquals(queryResponse.get("errorCode").asText(), QueryErrorCode.TABLE_DOES_NOT_EXIST.name());
+    assertFalse(queryResponse.get("errorMessage").isNull(), "Error message should not be null for: " + query);
+  }
+
+  @Test
+  public void testValidateQueryApiWithStaticTable()
+      throws Exception {
+
+    Schema schema = new Schema.SchemaBuilder().setSchemaName("staticTableTest").setEnableColumnBasedNullHandling(false)
+        .addSingleValueDimension("event_id", FieldSpec.DataType.STRING)
+        .addSingleValueDimension("dummy_realtime", FieldSpec.DataType.STRING)
+        .addDateTime("mtime", FieldSpec.DataType.LONG, "1:MILLISECONDS:EPOCH", "1:MILLISECONDS")
+        .setPrimaryKeyColumns(List.of("event_id")).build();
+
+    Map<String, String> streamConfigs = new HashMap<>();
+    streamConfigs.put("streamType", "fake");
+    streamConfigs.put("stream.fake.num.partitions", "2");
+    streamConfigs.put("stream.fake.topic.name", "fake_topic");
+    streamConfigs.put("stream.fake.consumer.factory.class.name",
+        "ai.startree.pinot.plugin.fakestream.FakeStreamConsumerFactory");
+    streamConfigs.put("stream.fake.decoder.class.name", "ai.startree.pinot.plugin.fakestream.FakeStreamMessageDecoder");
+    streamConfigs.put("stream.fake.decoder.prop.colval.event_id", "$partitionLongRange,1,100000000");
+    streamConfigs.put("stream.fake.decoder.prop.colval.mtime", "$timestamp");
+    streamConfigs.put("stream.fake.decoder.prop.partition.specific.colvals", "event_id");
+    streamConfigs.put("stream.fake.decoder.prop.pad.colvals", "event_id");
+    streamConfigs.put("stream.fake.decoder.prop.pad.content", "dummy_realtime");
+    streamConfigs.put("stream.fake.decoder.prop.pad.times", "1");
+    streamConfigs.put("stream.fake.consumer.fetch.interval.ms", "1");
+    streamConfigs.put("realtime.segment.flush.threshold.rows", "500000");
+
+    UpsertConfig upsertConfig = new UpsertConfig(UpsertConfig.Mode.FULL);
+    upsertConfig.setSnapshot(Enablement.ENABLE);
+    upsertConfig.setPreload(Enablement.ENABLE);
+    upsertConfig.setHashFunction(HashFunction.NONE);
+    upsertConfig.setComparisonColumns(List.of("mtime"));
+    upsertConfig.setDeleteRecordColumn("event_id");
+    upsertConfig.setMetadataTTL(0);
+    upsertConfig.setDeletedKeysTTL(0);
+    upsertConfig.setConsistencyMode(UpsertConfig.ConsistencyMode.NONE);
+    upsertConfig.setEnableSnapshot(true);
+    upsertConfig.setEnablePreload(true);
+    upsertConfig.setDropOutOfOrderRecord(false);
+    upsertConfig.setNewSegmentTrackingTimeMs(10000L);
+
+    upsertConfig.setDefaultPartialUpsertStrategy(UpsertConfig.Strategy.OVERWRITE);
+    upsertConfig.setUpsertViewRefreshIntervalMs(3000L);
+
+    RoutingConfig routingConfig =
+        new RoutingConfig(null, List.of(RoutingConfig.PARTITION_SEGMENT_PRUNER_TYPE),
+            RoutingConfig.STRICT_REPLICA_GROUP_INSTANCE_SELECTOR_TYPE, true);
+
+    TableConfig tableConfig = new TableConfigBuilder(TableType.REALTIME).setTableName("staticTableTest")
+        .setTimeColumnName("mtime")
+        .setTimeType("MILLISECONDS")
+        .setRetentionTimeUnit("DAYS")
+        .setRetentionTimeValue("5000")
+        .setDeletedSegmentsRetentionPeriod("7d")
+        .setNumReplicas(1)
+        .setSegmentPushType("APPEND")
+        .setBrokerTenant("DefaultTenant")
+        .setServerTenant("DefaultTenant")
+        .setLoadMode("MMAP")
+        .setAggregateMetrics(false)
+        .setOptimizeDictionary(false)
+        .setOptimizeDictionaryForMetrics(false)
+        .setNoDictionarySizeRatioThreshold(0.85)
+        .setNullHandlingEnabled(false)
+        .setSkipSegmentPreprocess(false)
+        .setOptimizeDictionaryType(false)
+        .setStreamConfigs(streamConfigs)
+        .setRoutingConfig(routingConfig)
+        .setUpsertConfig(upsertConfig)
+        .setIsDimTable(false)
+        .build();
+
+    List<TableConfig> tableConfigs = List.of(tableConfig);
+    List<Schema> schemas = List.of(schema);
+
+    String query = "SELECT nonExistentColumn FROM staticTableTest";
+
+    MultiStageQueryValidationRequest request =
+        new MultiStageQueryValidationRequest(query, tableConfigs, schemas, null, null, true);
+
+    String requestJson = JsonUtils.objectToString(request);
+    JsonNode result = JsonUtils.stringToJsonNode(
+        sendPostRequest(getControllerBaseApiUrl() + "/validateMultiStageQuery", requestJson, null));
+
+    assertTrue(result.isArray(), "Response should be an array");
+    assertEquals(1, result.size(), "Should have exactly one response");
+    JsonNode queryResponse = result.get(0);
+    assertFalse(queryResponse.get("compiledSuccessfully").asBoolean());
+    assertEquals(queryResponse.get("errorCode").asText(), QueryErrorCode.QUERY_VALIDATION.name());
+
+    query = "SELECT event_id FROM staticTableTest";
+    request = new MultiStageQueryValidationRequest(query, tableConfigs, schemas, null, null, false);
+
+    requestJson = JsonUtils.objectToString(request);
+    result = JsonUtils.stringToJsonNode(
+        sendPostRequest(getControllerBaseApiUrl() + "/validateMultiStageQuery", requestJson, null));
+
+    assertTrue(result.isArray(), "Response should be an array");
+    assertEquals(1, result.size(), "Should have exactly one response");
+    queryResponse = result.get(0);
+    assertTrue(queryResponse.get("compiledSuccessfully").asBoolean(), "Query should compile successfully: " + query);
+    assertTrue(queryResponse.get("errorCode").isNull());
+    assertTrue(queryResponse.get("errorMessage").isNull());
+  }
+
+  @Test
+  public void testValidateQueryApiWithIgnoreCaseOption()
+      throws Exception {
+    JsonNode tableConfigsNode =
+        JsonUtils.stringToJsonNode(getOrCreateAdminClient().getTableClient().getTableConfig("mytable"));
+    JsonNode schemaNode =
+        JsonUtils.stringToJsonNode(getOrCreateAdminClient().getSchemaClient().getSchema("mytable"));
+
+    List<TableConfig> tableConfigs = new ArrayList<>();
+    JsonNode offlineConfig = tableConfigsNode.get("OFFLINE");
+    if (offlineConfig != null && !offlineConfig.isMissingNode() && !offlineConfig.isEmpty()) {
+      tableConfigs.add(JsonUtils.jsonNodeToObject(offlineConfig, TableConfig.class));
+    }
+    JsonNode realtimeConfig = tableConfigsNode.get("REALTIME");
+    if (realtimeConfig != null && !realtimeConfig.isMissingNode() && !realtimeConfig.isEmpty()) {
+      tableConfigs.add(JsonUtils.jsonNodeToObject(realtimeConfig, TableConfig.class));
+    }
+    Schema schema = JsonUtils.jsonNodeToObject(schemaNode, Schema.class);
+    List<Schema> schemas = List.of(schema);
+
+    MultiStageQueryValidationRequest request =
+        new MultiStageQueryValidationRequest("SELECT divairportseqids FROM mytable", tableConfigs, schemas, null, null,
+            false);
+
+    String requestJson = JsonUtils.objectToString(request);
+    JsonNode result = JsonUtils.stringToJsonNode(
+        sendPostRequest(getControllerBaseApiUrl() + "/validateMultiStageQuery", requestJson, null));
+
+    assertTrue(result.isArray(), "Response should be an array");
+    assertEquals(1, result.size(), "Should have exactly one response");
+    JsonNode queryResponse = result.get(0);
+    assertTrue(queryResponse.get("compiledSuccessfully").asBoolean(),
+        "Query should compile successfully in case-sensitive mode");
+    assertTrue(queryResponse.get("errorCode").isNull(), "Error code should be null in case-sensitive mode");
+    assertTrue(queryResponse.get("errorMessage").isNull(), "Error message should be null in case-sensitive mode");
+
+    request =
+        new MultiStageQueryValidationRequest("SELECT divairportseqids FROM mytable", tableConfigs, schemas, null, null,
+            true);
+
+    requestJson = JsonUtils.objectToString(request);
+    result = JsonUtils.stringToJsonNode(
+        sendPostRequest(getControllerBaseApiUrl() + "/validateMultiStageQuery", requestJson, null));
+
+    assertTrue(result.isArray(), "Response should be an array");
+    assertEquals(1, result.size(), "Should have exactly one response");
+    queryResponse = result.get(0);
+    assertTrue(queryResponse.get("compiledSuccessfully").asBoolean(),
+        "Query should compile successfully in case-insensitive mode");
+    assertTrue(queryResponse.get("errorCode").isNull(), "Error code should be null in case-insensitive mode");
+    assertTrue(queryResponse.get("errorMessage").isNull(), "Error message should be null in case-insensitive mode");
   }
 
   private void checkQueryResultForDBTest(String column, String tableName)
@@ -1689,6 +2677,119 @@ public class MultiStageEngineIntegrationTest extends BaseClusterIntegrationTestS
         .hasErrorCode(errorCode);
   }
 
+  /// Verifies that the streaming group-by feature produces correct results when the query option
+  /// streamingGroupByFlushThreshold is set. Compares streaming results against a baseline query without the option.
+  @Test
+  public void testStreamingGroupBy()
+      throws Exception {
+    // Baseline: normal group-by query
+    String baseQuery = "SELECT AirlineID, SUM(Distance), COUNT(*) FROM mytable GROUP BY AirlineID ORDER BY AirlineID";
+    JsonNode baselineResponse = postQuery(baseQuery);
+    JsonNode baselineRows = baselineResponse.get("resultTable").get("rows");
+    assertTrue(baselineRows.size() > 0, "Baseline query should return results");
+
+    // Streaming group-by with a low flush threshold to force multiple flushes
+    String streamingQuery = "SET streamingGroupByFlushThreshold = 5; "
+        + "SELECT AirlineID, SUM(Distance), COUNT(*) FROM mytable GROUP BY AirlineID ORDER BY AirlineID";
+    JsonNode streamingResponse = postQuery(streamingQuery);
+    JsonNode streamingRows = streamingResponse.get("resultTable").get("rows");
+
+    // Results should be identical
+    assertEquals(streamingRows.size(), baselineRows.size(),
+        "Streaming group-by should return same number of groups as baseline");
+    for (int i = 0; i < baselineRows.size(); i++) {
+      assertEquals(streamingRows.get(i).get(0).asLong(), baselineRows.get(i).get(0).asLong(),
+          "AirlineID mismatch at row " + i);
+      assertEquals(streamingRows.get(i).get(1).asDouble(), baselineRows.get(i).get(1).asDouble(), 0.01,
+          "SUM(Distance) mismatch at row " + i);
+      assertEquals(streamingRows.get(i).get(2).asLong(), baselineRows.get(i).get(2).asLong(),
+          "COUNT(*) mismatch at row " + i);
+    }
+  }
+
+  private static final String STREAMING_DISTINCT_OPTION = "SET streamingDistinctFlushThreshold = 2; ";
+
+  /// Verifies that the streaming distinct feature produces correct results when the query option
+  /// streamingDistinctFlushThreshold is set. Compares streaming results against a baseline query without the option.
+  ///
+  /// The threshold is set well below the real cardinality so the leaf flushes several times and the same value is
+  /// emitted in more than one flush window - the case the intermediate stage has to de-duplicate.
+  ///
+  /// NOTE: None of these queries may carry an ORDER BY. The planner pushes collations into the leaf aggregate for
+  /// aggregates with no aggregate calls (PinotAggregateExchangeNodeInsertRule#isGroupTrimmingEnabled), which makes
+  /// the leaf QueryContext order-by non-null and disqualifies the streaming operator - the assertions would then
+  /// compare the blocking path against itself and pass no matter what the new operator does.
+  @Test
+  public void testStreamingDistinct()
+      throws Exception {
+    // Single column
+    assertStreamingDistinctMatchesBaseline("SELECT DISTINCT Carrier FROM mytable LIMIT 1000");
+
+    // Multiple columns
+    assertStreamingDistinctMatchesBaseline("SELECT DISTINCT Carrier, OriginState FROM mytable LIMIT 1000");
+
+    // The GROUP BY spelling of the same thing: an aggregate with no aggregate calls, which the leaf stage rewrites
+    // into a single-stage DISTINCT query (NonAggregationGroupByToDistinctQueryRewriter).
+    assertStreamingDistinctMatchesBaseline("SELECT Carrier FROM mytable GROUP BY Carrier LIMIT 1000");
+  }
+
+  /// The streaming operator must be skipped when the leaf-stage LIMIT is at or below the flush threshold (the limit
+  /// already bounds the table and keeps the early-termination short-circuit) and when the query has an ORDER BY.
+  @Test
+  public void testStreamingDistinctNotUsedWhenGuardsFail()
+      throws Exception {
+    // LIMIT equal to and below the threshold of 2
+    assertStreamingDistinctOperatorUsed("SELECT DISTINCT Carrier FROM mytable LIMIT 2", false);
+    assertStreamingDistinctOperatorUsed("SELECT DISTINCT Carrier FROM mytable LIMIT 1", false);
+    // ORDER BY is pushed into the leaf aggregate, so the leaf sees a bounded top-LIMIT heap
+    assertStreamingDistinctOperatorUsed("SELECT DISTINCT Carrier FROM mytable ORDER BY Carrier LIMIT 1000", false);
+    // Control: same shape, no ORDER BY, LIMIT above the threshold
+    assertStreamingDistinctOperatorUsed("SELECT DISTINCT Carrier FROM mytable LIMIT 1000", true);
+  }
+
+  private void assertStreamingDistinctMatchesBaseline(String query)
+      throws Exception {
+    // Guard against a vacuous comparison: without this, a query that silently takes the blocking path in both runs
+    // would pass whatever the streaming operator did.
+    assertStreamingDistinctOperatorUsed(query, true);
+
+    JsonNode baselineRows = postQuery(query).get("resultTable").get("rows");
+    assertTrue(baselineRows.size() > 0, "Baseline query should return results: " + query);
+
+    JsonNode streamingRows =
+        postQuery(STREAMING_DISTINCT_OPTION + query).get("resultTable").get("rows");
+
+    // Results are unordered, so compare as sorted multisets. This still catches both duplicates and dropped rows.
+    assertEquals(sortedRows(streamingRows), sortedRows(baselineRows),
+        "Streaming distinct returned a different row multiset for: " + query);
+  }
+
+  /// Asserts which leaf-stage combine operator the server actually picks. `explainAskingServers` pulls the
+  /// single-stage leaf plan in under `LeafStageCombineOperator`, where operator names appear in the UpperCamel form
+  /// produced by `BaseOperator#getExplainName()` - so `STREAMING_COMBINE_DISTINCT` renders as
+  /// `StreamingCombineDistinct`. Note `CombineDistinct` is a substring of it, so only the streaming name can be
+  /// tested for presence/absence unambiguously.
+  private void assertStreamingDistinctOperatorUsed(String query, boolean expected)
+      throws Exception {
+    String plan = postQuery("SET explainAskingServers=true; " + STREAMING_DISTINCT_OPTION + "EXPLAIN PLAN FOR " + query)
+        .toString();
+    assertEquals(plan.contains("StreamingCombineDistinct"), expected,
+        "Unexpected combine operator selection for: " + query + "\nPlan: " + plan);
+  }
+
+  private static List<List<String>> sortedRows(JsonNode rows) {
+    List<List<String>> result = new ArrayList<>(rows.size());
+    for (JsonNode row : rows) {
+      List<String> values = new ArrayList<>(row.size());
+      for (JsonNode value : row) {
+        values.add(value.asText());
+      }
+      result.add(values);
+    }
+    result.sort(Comparator.comparing(Object::toString));
+    return result;
+  }
+
   private JsonNode getQueryResultForDBTest(String column, String tableName, @Nullable String database,
       Map<String, String> headers)
       throws Exception {
@@ -1697,11 +2798,164 @@ public class MultiStageEngineIntegrationTest extends BaseClusterIntegrationTestS
     return postQuery(query, headers);
   }
 
+  private void setupDimensionTable()
+      throws Exception {
+    // Set up the dimension table for JOIN tests
+    Schema lookupTableSchema = createSchema(DIM_TABLE_SCHEMA_PATH);
+    addSchema(lookupTableSchema);
+    TableConfig tableConfig = createTableConfig(DIM_TABLE_TABLE_CONFIG_PATH);
+    TenantConfig tenantConfig = new TenantConfig(getBrokerTenant(), getServerTenant(), null);
+    tableConfig.setTenantConfig(tenantConfig);
+    addTableConfig(tableConfig);
+    createAndUploadSegmentFromClasspath(tableConfig, lookupTableSchema, DIM_TABLE_DATA_PATH, FileFormat.CSV,
+        DIM_NUMBER_OF_RECORDS, 60_000);
+  }
+
+  @Test
+  public void testNaturalJoinWithVirtualColumns()
+      throws Exception {
+    String query = "SET excludeVirtualColumns=false; SELECT * FROM mytable a NATURAL JOIN daysOfWeek b LIMIT 5";
+    JsonNode response = postQuery(query);
+    assertNotNull(response.get("exceptions").get(0).get("message"), "Should have an error message");
+  }
+
+  @Test
+  public void testNaturalJoinWithNoVirtualColumns()
+      throws Exception {
+    String query = "SET excludeVirtualColumns=true; SELECT * FROM mytable NATURAL JOIN daysOfWeek LIMIT 5";
+    JsonNode response = postQuery(query);
+    assertEquals(response.get("exceptions").get(0), null);
+    assertNotNull(response.get("resultTable"), "Should have result table");
+  }
+
+  @Test
+  public void testStageStatsPipelineBreaker() {
+    String query = "select * from mytable "
+        + "WHERE DayOfWeek in (select dayid from daysOfWeek)";
+    // Pipeline breaker stats are kept by default. Retry in case a sibling test that overrode the default has just
+    // finished and the reset has not yet propagated to the server.
+    String errorMsg = "Failed to verify presence of pipeline breaker stats after multiple attempts";
+    TestUtils.waitForCondition(() -> {
+      JsonNode response = postQuery(query);
+      assertNotNull(response.get("stageStats"), "Should have stage stats");
+
+      JsonNode receiveNode = response.get("stageStats");
+      Assertions.assertThat(receiveNode.get("type").asText()).isEqualTo("MAILBOX_RECEIVE");
+
+      JsonNode sendNode = receiveNode.get("children").get(0);
+      Assertions.assertThat(sendNode.get("type").asText()).isEqualTo("MAILBOX_SEND");
+
+      JsonNode mytableLeaf = sendNode.get("children").get(0);
+      Assertions.assertThat(mytableLeaf.get("type").asText()).isEqualTo("LEAF");
+      Assertions.assertThat(mytableLeaf.get("table").asText()).isEqualTo("mytable");
+
+      if (mytableLeaf.get("children") == null) {
+        // Sibling test's reset has not yet propagated. Retry.
+        return false;
+      }
+
+      JsonNode pipelineReceive = mytableLeaf.get("children").get(0);
+      Assertions.assertThat(pipelineReceive.get("type").asText()).isEqualTo("MAILBOX_RECEIVE");
+
+      JsonNode pipelineSend = pipelineReceive.get("children").get(0);
+      Assertions.assertThat(pipelineSend.get("type").asText()).isEqualTo("MAILBOX_SEND");
+
+      JsonNode dayOfWeekLeaf = pipelineSend.get("children").get(0);
+      Assertions.assertThat(dayOfWeekLeaf.get("type").asText()).isEqualTo("LEAF");
+      Assertions.assertThat(dayOfWeekLeaf.get("table").asText()).isEqualTo("daysOfWeek");
+      return true;
+    }, 100, 10_000L, errorMsg, Duration.ofSeconds(1));
+  }
+
+  @Test
+  public void testPipelineBreakerKeepsNumGroupsLimitReached() {
+    String query = ""
+        + "SET numGroupsLimit = 1;"
+        + "SELECT * FROM daysOfWeek "
+        + "WHERE dayid in ("
+        + " SELECT DayOfWeek FROM mytable"
+        + " GROUP BY DayOfWeek"
+        + ")";
+
+    // Pipeline breaker stats are kept by default. Retry in case a sibling test that overrode the default has just
+    // finished and the reset has not yet propagated to the server.
+    String errorMsg = "Failed to verify numGroupsLimitReached on a pipeline breaker after multiple attempts";
+    TestUtils.waitForCondition(() -> {
+      JsonNode response = postQuery(query);
+      assertNotNull(response.get("stageStats"), "Should have stage stats");
+
+      JsonNode receiveNode = response.get("stageStats");
+      Assertions.assertThat(receiveNode.get("type").asText()).isEqualTo("MAILBOX_RECEIVE");
+
+      JsonNode sendNode = receiveNode.get("children").get(0);
+      Assertions.assertThat(sendNode.get("type").asText()).isEqualTo("MAILBOX_SEND");
+
+      JsonNode mytableLeaf = sendNode.get("children").get(0);
+      Assertions.assertThat(mytableLeaf.get("type").asText()).isEqualTo("LEAF");
+      Assertions.assertThat(mytableLeaf.get("table").asText()).isEqualToIgnoringCase("daysOfWeek");
+
+      if (mytableLeaf.get("children") == null) {
+        // Sibling test's reset has not yet propagated. Retry.
+        return false;
+      }
+
+      JsonNode pipelineReceive = mytableLeaf.get("children").get(0);
+      Assertions.assertThat(pipelineReceive.get("type").asText()).isEqualTo("MAILBOX_RECEIVE");
+
+      JsonNode pipelineSend = pipelineReceive.get("children").get(0);
+      Assertions.assertThat(pipelineSend.get("type").asText()).isEqualTo("MAILBOX_SEND");
+
+      Assertions.assertThat(response.get("numGroupsLimitReached").asBoolean(false))
+          .describedAs("numGroupsLimitReached should be true even when the limit is reached on a pipeline breaker")
+          .isEqualTo(true);
+      return true;
+    }, 100, 10_000L, errorMsg, Duration.ofSeconds(1));
+  }
+
+  @Test
+  public void testPipelineBreakerWithoutKeepingStats() {
+    HelixConfigScope scope =
+        new HelixConfigScopeBuilder(HelixConfigScope.ConfigScopeProperty.CLUSTER).forCluster(getHelixClusterName())
+            .build();
+    try {
+      // Pipeline breaker stats are kept by default, so explicitly skip them for this test.
+      _helixManager.getConfigAccessor()
+          .set(scope, CommonConstants.MultiStageQueryRunner.KEY_OF_SKIP_PIPELINE_BREAKER_STATS, "true");
+      // let's try several times to give helix time to propagate the config change
+      String errorMsg = "Failed to verify absence of pipeline breaker stats after multiple attempts after 10 attempts";
+      TestUtils.waitForCondition(() -> {
+        String query = "select * from mytable "
+            + "WHERE DayOfWeek in (select dayid from daysOfWeek)";
+        JsonNode response = postQuery(query);
+        assertNotNull(response.get("stageStats"), "Should have stage stats");
+
+        JsonNode receiveNode = response.get("stageStats");
+        Assertions.assertThat(receiveNode.get("type").asText()).isEqualTo("MAILBOX_RECEIVE");
+
+        JsonNode sendNode = receiveNode.get("children").get(0);
+        Assertions.assertThat(sendNode.get("type").asText()).isEqualTo("MAILBOX_SEND");
+
+        JsonNode mytableLeaf = sendNode.get("children").get(0);
+        Assertions.assertThat(mytableLeaf.get("type").asText()).isEqualTo("LEAF");
+        Assertions.assertThat(mytableLeaf.get("table").asText()).isEqualTo("mytable");
+
+        // Once the config change has propagated, there should be no children (pipeline breaker stats) under the leaf
+        // node. Return the result instead of asserting so that waitForCondition keeps retrying while the change is
+        // still propagating (AssertionError would not be caught and retried).
+        return mytableLeaf.get("children") == null;
+      }, 100, 10_000L, errorMsg, Duration.ofSeconds(1));
+    } finally {
+      _helixManager.getConfigAccessor()
+          .set(scope, CommonConstants.MultiStageQueryRunner.KEY_OF_SKIP_PIPELINE_BREAKER_STATS, "false");
+    }
+  }
+
   @AfterClass
   public void tearDown()
       throws Exception {
     dropOfflineTable(DEFAULT_TABLE_NAME);
     dropOfflineTable(TABLE_NAME_WITH_DATABASE);
+    dropOfflineTable(DIM_TABLE);
 
     stopServer();
     stopBroker();

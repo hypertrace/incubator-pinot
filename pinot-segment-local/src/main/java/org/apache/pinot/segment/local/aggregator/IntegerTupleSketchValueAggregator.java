@@ -19,13 +19,16 @@
 package org.apache.pinot.segment.local.aggregator;
 
 import com.google.common.annotations.VisibleForTesting;
+import java.lang.foreign.MemorySegment;
 import java.util.List;
-import org.apache.datasketches.tuple.Sketch;
-import org.apache.datasketches.tuple.Union;
+import javax.annotation.Nullable;
+import org.apache.datasketches.common.Util;
+import org.apache.datasketches.tuple.TupleSketch;
+import org.apache.datasketches.tuple.TupleUnion;
 import org.apache.datasketches.tuple.aninteger.IntegerSummary;
+import org.apache.datasketches.tuple.aninteger.IntegerSummaryDeserializer;
 import org.apache.datasketches.tuple.aninteger.IntegerSummarySetOperations;
 import org.apache.pinot.common.request.context.ExpressionContext;
-import org.apache.pinot.segment.local.utils.CustomSerDeUtils;
 import org.apache.pinot.segment.spi.AggregationFunctionType;
 import org.apache.pinot.spi.data.FieldSpec.DataType;
 import org.apache.pinot.spi.utils.CommonConstants;
@@ -60,21 +63,26 @@ public class IntegerTupleSketchValueAggregator implements ValueAggregator<byte[]
   }
 
   @Override
-  public Object getInitialAggregatedValue(byte[] rawValue) {
-    Sketch<IntegerSummary> initialValue = deserializeAggregatedValue(rawValue);
-    Union tupleUnion = new Union<>(_nominalEntries, new IntegerSummarySetOperations(_mode, _mode));
+  public Object getInitialAggregatedValue(@Nullable byte[] rawValue) {
+    TupleUnion<IntegerSummary> tupleUnion =
+        new TupleUnion<>(_nominalEntries, new IntegerSummarySetOperations(_mode, _mode));
+    if (rawValue == null) {
+      return tupleUnion;
+    }
+    TupleSketch<IntegerSummary> initialValue = deserializeAggregatedValue(rawValue);
     tupleUnion.union(initialValue);
     return tupleUnion;
   }
 
-  private Union extractUnion(Object value) {
+  private TupleUnion<IntegerSummary> extractUnion(Object value) {
     if (value == null) {
-      return new Union<>(_nominalEntries, new IntegerSummarySetOperations(_mode, _mode));
-    } else if (value instanceof Union) {
-      return (Union) value;
-    } else if (value instanceof Sketch) {
-      Sketch sketch = (Sketch) value;
-      Union tupleUnion = new Union<>(_nominalEntries, new IntegerSummarySetOperations(_mode, _mode));
+      return new TupleUnion<>(_nominalEntries, new IntegerSummarySetOperations(_mode, _mode));
+    } else if (value instanceof TupleUnion) {
+      return (TupleUnion<IntegerSummary>) value;
+    } else if (value instanceof TupleSketch) {
+      TupleSketch<IntegerSummary> sketch = (TupleSketch<IntegerSummary>) value;
+      TupleUnion<IntegerSummary> tupleUnion =
+          new TupleUnion<>(_nominalEntries, new IntegerSummarySetOperations(_mode, _mode));
       tupleUnion.union(sketch);
       return tupleUnion;
     } else {
@@ -83,11 +91,11 @@ public class IntegerTupleSketchValueAggregator implements ValueAggregator<byte[]
     }
   }
 
-  private Sketch extractSketch(Object value) {
-    if (value instanceof Union) {
-      return ((Union) value).getResult();
-    } else if (value instanceof Sketch) {
-      return ((Sketch) value);
+  private TupleSketch<IntegerSummary> extractSketch(Object value) {
+    if (value instanceof TupleUnion) {
+      return ((TupleUnion<IntegerSummary>) value).getResult();
+    } else if (value instanceof TupleSketch) {
+      return ((TupleSketch<IntegerSummary>) value);
     } else {
       throw new IllegalStateException(
           "Unsupported data type for Integer Tuple Sketch aggregation: " + value.getClass().getSimpleName());
@@ -96,15 +104,15 @@ public class IntegerTupleSketchValueAggregator implements ValueAggregator<byte[]
 
   @Override
   public Object applyRawValue(Object aggregatedValue, byte[] rawValue) {
-    Union tupleUnion = extractUnion(aggregatedValue);
+    TupleUnion<IntegerSummary> tupleUnion = extractUnion(aggregatedValue);
     tupleUnion.union(deserializeAggregatedValue(rawValue));
     return tupleUnion;
   }
 
   @Override
   public Object applyAggregatedValue(Object value, Object aggregatedValue) {
-    Union tupleUnion = extractUnion(aggregatedValue);
-    Sketch sketch = extractSketch(value);
+    TupleUnion<IntegerSummary> tupleUnion = extractUnion(aggregatedValue);
+    TupleSketch<IntegerSummary> sketch = extractSketch(value);
     tupleUnion.union(sketch);
     return tupleUnion;
   }
@@ -114,35 +122,29 @@ public class IntegerTupleSketchValueAggregator implements ValueAggregator<byte[]
     return deserializeAggregatedValue(serializeAggregatedValue(value));
   }
 
-  /**
-   * Returns the maximum number of storage bytes required for a Compact Integer Tuple Sketch with the given
-   * number of actual entries. Note that this assumes the worst case of the sketch in
-   * estimation mode, which requires storing theta and count.
-   * @return the maximum number of storage bytes required for a Compact Integer Tuple Sketch with the given number
-   * of entries.
-   */
+  @Override
+  public boolean isAggregatedValueFixedSize() {
+    return true;
+  }
+
+  /// Returns the maximum serialized size after unioning at the configured nominal entries. The union rounds the
+  /// nominal entries up to a power of two. In estimation mode the compact sketch has a 24-byte header, followed by
+  /// an 8-byte hash and a 5-byte integer summary (value and mode) for each retained entry.
   @Override
   public int getMaxAggregatedValueByteSize() {
-    if (_nominalEntries == 0) {
-      return 8;
-    }
-    if (_nominalEntries == 1) {
-      return 16;
-    }
-    int longSizeInBytes = Long.BYTES;
-    int intSizeInBytes = Integer.BYTES;
-    return (_nominalEntries * (longSizeInBytes + intSizeInBytes)) + 24;
+    long nominalEntries = Util.ceilingPowerOf2(_nominalEntries);
+    return Math.toIntExact(nominalEntries * (Long.BYTES + Integer.BYTES + Byte.BYTES) + 24);
   }
 
   @Override
   public byte[] serializeAggregatedValue(Object value) {
-    Sketch sketch = extractSketch(value);
+    TupleSketch<IntegerSummary> sketch = extractSketch(value);
     return sketch.compact().toByteArray();
   }
 
   @Override
-  public Sketch<IntegerSummary> deserializeAggregatedValue(byte[] bytes) {
-    return CustomSerDeUtils.DATA_SKETCH_INT_TUPLE_SER_DE.deserialize(bytes);
+  public TupleSketch<IntegerSummary> deserializeAggregatedValue(byte[] bytes) {
+    return TupleSketch.heapifySketch(MemorySegment.ofArray(bytes), new IntegerSummaryDeserializer());
   }
 
   @VisibleForTesting

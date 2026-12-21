@@ -22,7 +22,7 @@ import java.io.IOException;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import org.apache.pinot.controller.helix.ControllerRequestClient;
+import org.apache.pinot.client.admin.PinotAdminException;
 import org.apache.pinot.controller.helix.ControllerTest;
 import org.apache.pinot.spi.data.LogicalTableConfig;
 import org.testng.annotations.AfterMethod;
@@ -31,6 +31,7 @@ import org.testng.annotations.Test;
 
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertTrue;
+import static org.testng.Assert.expectThrows;
 import static org.testng.Assert.fail;
 
 
@@ -58,12 +59,8 @@ public class PinotUserWithAccessLogicalTableResourceTest extends ControllerTest 
   }
 
   @Override
-  public ControllerRequestClient getControllerRequestClient() {
-    if (_controllerRequestClient == null) {
-      _controllerRequestClient =
-          new ControllerRequestClient(_controllerRequestURLBuilder, getHttpClient(), AUTH_HEADER);
-    }
-    return _controllerRequestClient;
+  protected Map<String, String> getAdminClientHeaders() {
+    return AUTH_HEADER;
   }
 
   private void setup(Map<String, Object> properties)
@@ -74,7 +71,6 @@ public class PinotUserWithAccessLogicalTableResourceTest extends ControllerTest 
     startController(configuration);
     addFakeBrokerInstancesToAutoJoinHelixCluster(1, true);
     addFakeServerInstancesToAutoJoinHelixCluster(1, true);
-    _controllerRequestURLBuilder = getControllerRequestURLBuilder();
     // create schema for logical table
     addDummySchema(LOGICAL_TABLE_NAME);
   }
@@ -82,9 +78,8 @@ public class PinotUserWithAccessLogicalTableResourceTest extends ControllerTest 
   @AfterMethod
   private void tearDown() {
     cleanup();
-    String deleteLogicalTableUrl = _controllerRequestURLBuilder.forLogicalTableDelete(LOGICAL_TABLE_NAME);
     try {
-      ControllerTest.sendDeleteRequest(deleteLogicalTableUrl, AUTH_HEADER);
+      deleteLogicalTable(LOGICAL_TABLE_NAME, AUTH_HEADER);
     } catch (Exception e) {
       // ignore
     }
@@ -109,44 +104,34 @@ public class PinotUserWithAccessLogicalTableResourceTest extends ControllerTest 
 
     setup(properties);
 
-    String addLogicalTableUrl = _controllerRequestURLBuilder.forLogicalTableCreate();
-    String getLogicalTableUrl = _controllerRequestURLBuilder.forLogicalTableGet(LOGICAL_TABLE_NAME);
-    String updateLogicalTableUrl = _controllerRequestURLBuilder.forLogicalTableUpdate(LOGICAL_TABLE_NAME);
-    String deleteLogicalTableUrl = _controllerRequestURLBuilder.forLogicalTableDelete(LOGICAL_TABLE_NAME);
-
     List<String> physicalTableNames = List.of("test_table_1");
     List<String> physicalTablesWithType = createHybridTables(physicalTableNames);
-    LogicalTableConfig logicalTableConfig;
 
     // create logical table
-    try {
-      logicalTableConfig = getDummyLogicalTableConfig(LOGICAL_TABLE_NAME, physicalTablesWithType, "DefaultTenant");
-      String resp =
-          ControllerTest.sendPostRequest(addLogicalTableUrl, logicalTableConfig.toSingleLineJsonString(), getHeaders());
-      if (permissions.contains("create")) {
-        assertEquals(resp,
-            "{\"unrecognizedProperties\":{},\"status\":\"" + LOGICAL_TABLE_NAME
-                + " logical table successfully added.\"}");
-        verifyLogicalTableExists(getLogicalTableUrl, logicalTableConfig);
-      } else {
-        fail("Logical Table POST request should have failed");
-      }
-    } catch (Exception e) {
-      assertTrue(e.getMessage().contains("Permission is denied for CREATE"), e.getMessage());
+    LogicalTableConfig initialConfig =
+        getDummyLogicalTableConfig(LOGICAL_TABLE_NAME, physicalTablesWithType, "DefaultTenant");
+    if (permissions.contains("update")) {
+      String resp = createLogicalTable(initialConfig, getHeaders());
+      assertEquals(resp,
+          "{\"unrecognizedProperties\":{},\"status\":\"" + LOGICAL_TABLE_NAME
+              + " logical table successfully added.\"}");
+      verifyLogicalTableExists(LOGICAL_TABLE_NAME, initialConfig);
+    } else {
+      IOException exception = expectThrows(IOException.class, () -> createLogicalTable(initialConfig, getHeaders()));
+      assertTrue(exception.getMessage().contains("Permission is denied for UPDATE"), exception.getMessage());
     }
 
     // update logical table
     try {
       physicalTablesWithType.addAll(createHybridTables(List.of("test_table_2")));
-      logicalTableConfig = getDummyLogicalTableConfig(LOGICAL_TABLE_NAME, physicalTablesWithType, "DefaultTenant");
-      String respUpdate = ControllerTest.sendPutRequest(
-          updateLogicalTableUrl, logicalTableConfig.toSingleLineJsonString(), getHeaders()
-      );
+      LogicalTableConfig logicalTableConfig =
+          getDummyLogicalTableConfig(LOGICAL_TABLE_NAME, physicalTablesWithType, "DefaultTenant");
+      String respUpdate = updateLogicalTable(logicalTableConfig, getHeaders());
       if (permissions.contains("update")) {
         assertEquals(respUpdate,
             "{\"unrecognizedProperties\":{},\"status\":\"" + LOGICAL_TABLE_NAME
                 + " logical table successfully updated.\"}");
-        verifyLogicalTableExists(getLogicalTableUrl, logicalTableConfig);
+        verifyLogicalTableExists(LOGICAL_TABLE_NAME, logicalTableConfig);
       } else {
         fail("Logical Table POST request should have failed");
       }
@@ -156,7 +141,7 @@ public class PinotUserWithAccessLogicalTableResourceTest extends ControllerTest 
 
     // delete logical table
     try {
-      String respDelete = ControllerTest.sendDeleteRequest(deleteLogicalTableUrl, getHeaders());
+      String respDelete = deleteLogicalTable(LOGICAL_TABLE_NAME, getHeaders());
       if (permissions.contains("delete")) {
         assertEquals(respDelete, "{\"status\":\"" + LOGICAL_TABLE_NAME + " logical table successfully deleted.\"}");
       } else {
@@ -167,10 +152,63 @@ public class PinotUserWithAccessLogicalTableResourceTest extends ControllerTest 
     }
   }
 
-  private void verifyLogicalTableExists(String logicalTableNamesGet, LogicalTableConfig logicalTableConfig)
+  private String createLogicalTable(LogicalTableConfig logicalTableConfig, Map<String, String> headers)
       throws IOException {
-    String respGet = ControllerTest.sendGetRequest(logicalTableNamesGet, getHeaders());
-    LogicalTableConfig remoteTable = LogicalTableConfig.fromString(respGet);
+    try {
+      return getOrCreateAdminClient().getLogicalTableClient()
+          .createLogicalTable(logicalTableConfig.toSingleLineJsonString(), headers);
+    } catch (PinotAdminException e) {
+      throw new IOException(e);
+    } catch (RuntimeException e) {
+      throw wrapRuntimeException(e);
+    }
+  }
+
+  private String updateLogicalTable(LogicalTableConfig logicalTableConfig, Map<String, String> headers)
+      throws IOException {
+    try {
+      return getOrCreateAdminClient().getLogicalTableClient()
+          .updateLogicalTable(logicalTableConfig.getTableName(), logicalTableConfig.toSingleLineJsonString(), headers);
+    } catch (PinotAdminException e) {
+      throw new IOException(e);
+    } catch (RuntimeException e) {
+      throw wrapRuntimeException(e);
+    }
+  }
+
+  private String deleteLogicalTable(String logicalTableName, Map<String, String> headers)
+      throws IOException {
+    try {
+      return getOrCreateAdminClient().getLogicalTableClient().deleteLogicalTable(logicalTableName, headers);
+    } catch (PinotAdminException e) {
+      throw new IOException(e);
+    } catch (RuntimeException e) {
+      throw wrapRuntimeException(e);
+    }
+  }
+
+  private String getLogicalTable(String logicalTableName, Map<String, String> headers)
+      throws IOException {
+    try {
+      return getOrCreateAdminClient().getLogicalTableClient().getLogicalTable(logicalTableName, headers);
+    } catch (PinotAdminException e) {
+      throw new IOException(e);
+    } catch (RuntimeException e) {
+      throw wrapRuntimeException(e);
+    }
+  }
+
+  private void verifyLogicalTableExists(String logicalTableName, LogicalTableConfig logicalTableConfig)
+      throws IOException {
+    LogicalTableConfig remoteTable;
+    try {
+      remoteTable = getOrCreateAdminClient().getLogicalTableClient()
+          .getLogicalTableConfig(logicalTableName, getHeaders());
+    } catch (PinotAdminException e) {
+      throw new IOException(e);
+    } catch (RuntimeException e) {
+      throw wrapRuntimeException(e);
+    }
     assertEquals(remoteTable, logicalTableConfig);
   }
 }

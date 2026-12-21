@@ -18,642 +18,657 @@
  */
 package org.apache.pinot.spi.query;
 
-import com.fasterxml.jackson.core.JsonProcessingException;
-import com.google.common.base.Preconditions;
-import com.google.common.base.Supplier;
-import java.util.Map;
+import com.fasterxml.jackson.annotation.JsonIgnore;
+import com.fasterxml.jackson.annotation.JsonInclude;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.google.common.annotations.VisibleForTesting;
+import java.util.Collections;
+import java.util.IdentityHashMap;
+import java.util.Set;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Future;
+import java.util.concurrent.FutureTask;
+import java.util.function.Supplier;
+import java.util.stream.Collectors;
 import javax.annotation.Nullable;
-import org.apache.pinot.spi.env.PinotConfiguration;
+import org.apache.pinot.spi.accounting.ThreadAccountant;
+import org.apache.pinot.spi.accounting.ThreadAccountantUtils;
+import org.apache.pinot.spi.exception.EarlyTerminationException;
+import org.apache.pinot.spi.exception.QueryErrorCode;
+import org.apache.pinot.spi.exception.TerminationException;
 import org.apache.pinot.spi.executor.DecoratorExecutorService;
 import org.apache.pinot.spi.trace.LoggerConstants;
-import org.apache.pinot.spi.utils.CommonConstants;
-import org.apache.pinot.spi.utils.JsonUtils;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.slf4j.MDC;
 
-/**
- * The {@code QueryThreadContext} class is a thread-local context for storing common query-related information
- * associated to the current thread.
- *
- * <p>It is used to pass information between different layers of the query execution stack without changing the
- * method signatures. This is also used to populate the {@link MDC} context for logging.
- *
- * Use {@link #open(String)} to initialize the empty context. As any other {@link AutoCloseable} object, it should be
- * used within a try-with-resources block to ensure the context is properly closed and removed from the thread-local
- * storage.
- *
- * Sometimes it is necessary to copy the state of the {@link QueryThreadContext} from one thread to another. In this
- * case, use the {@link #createMemento()} method to capture the state of the {@link QueryThreadContext} in the current
- * thread and then use the {@link #open(Memento)} method to initialize the context in the target thread with the state
- * captured in the {@link Memento} object. The API may be a bit cumbersome, but it ensures that the state is always
- * copied between threads in a safe way and makes it impossible to use the {@link QueryThreadContext} from another
- * thread by mistake.
- *
- * It is guaranteed that all server and broker threads running SSE and MSE will have this context initialized as soon
- * as the request is received. Ingestion threads that use the query execution stack will also have this context
- * initialized.
- */
-public class QueryThreadContext {
+
+/// The [QueryThreadContext] class is a thread-local context for storing common query-related information associated to
+/// the current thread.
+///
+/// It is used to pass information between different layers of the query execution stack without changing the method
+/// signatures. This is also used to populate the [org.slf4j.MDC] context for logging.
+///
+/// Use [#open] to initialize the empty context. As any other [AutoCloseable] object, it should be used within a
+/// try-with-resources block to ensure the context is properly closed and removed from the thread-local storage and
+/// resource usage accountant.
+///
+/// It is made JSON serializable for debugging purpose only, and should never be serialized in production.
+@JsonInclude(JsonInclude.Include.NON_NULL)
+public class QueryThreadContext implements AutoCloseable {
+  // Check if query should be terminated, and sample resource usage per 8192 records
+  public static final int CHECK_TERMINATION_AND_SAMPLE_USAGE_RECORD_MASK = 0x1FFF;
+
   private static final Logger LOGGER = LoggerFactory.getLogger(QueryThreadContext.class);
-  private static final ThreadLocal<Instance> THREAD_LOCAL = new ThreadLocal<>();
-  public static volatile boolean _strictMode = false;
-  private static final FakeInstance FAKE_INSTANCE = new FakeInstance();
+  private static final ThreadLocal<QueryThreadContext> THREAD_LOCAL = new ThreadLocal<>();
 
-  static {
-    // This is a hack to know if assertions are enabled or not
-    boolean assertEnabled = false;
-    //CHECKSTYLE:OFF
-    assert assertEnabled = true;
-    //CHECKSTYLE:ON
-    _strictMode = assertEnabled;
+  private final QueryExecutionContext _executionContext;
+  @Nullable
+  private final MseWorkerInfo _mseWorkerInfo;
+  private final ThreadAccountant _accountant;
+  // The stats of the query execution served by this thread, replaced by the query executor per execution
+  private RemoteAccessStats _remoteAccessStats;
+  // The resources this thread registered and has not released yet, closed by close(). Only the owning thread reads or
+  // writes it, so it needs no synchronization. Created on the first registration.
+  @Nullable
+  private Set<AutoCloseable> _resources;
+
+  private QueryThreadContext(QueryExecutionContext executionContext, @Nullable MseWorkerInfo mseWorkerInfo,
+      ThreadAccountant accountant, RemoteAccessStats remoteAccessStats) {
+    _executionContext = executionContext;
+    _mseWorkerInfo = mseWorkerInfo;
+    _accountant = accountant;
+    _remoteAccessStats = remoteAccessStats;
+    LoggerConstants.REQUEST_ID_KEY.registerInMdc(Long.toString(executionContext.getRequestId()));
+    LoggerConstants.CORRELATION_ID_KEY.registerInMdc(executionContext.getCid());
+    String queryHash = executionContext.getQueryHash();
+    if (queryHash != null) {
+      LoggerConstants.QUERY_HASH_KEY.registerInMdc(queryHash);
+    }
+    if (mseWorkerInfo != null) {
+      LoggerConstants.STAGE_ID_KEY.registerInMdc(Integer.toString(mseWorkerInfo.getStageId()));
+      LoggerConstants.WORKER_ID_KEY.registerInMdc(Integer.toString(mseWorkerInfo.getWorkerId()));
+      if (!mseWorkerInfo.getUpstreamStageIds().isEmpty()) {
+        LoggerConstants.UPSTREAM_STAGE_IDS_KEY.registerInMdc(
+            mseWorkerInfo.getUpstreamStageIds().stream().sorted().map(String::valueOf)
+                .collect(Collectors.joining(",")));
+      }
+      if (!mseWorkerInfo.getDownstreamStageIds().isEmpty()) {
+        LoggerConstants.DOWNSTREAM_STAGE_IDS_KEY.registerInMdc(
+            mseWorkerInfo.getDownstreamStageIds().stream().sorted().map(String::valueOf)
+                .collect(Collectors.joining(",")));
+      }
+    }
   }
 
-  /**
-   * Private constructor to prevent instantiation.
-   *
-   * Use {@link #open(String)} to initialize the context instead.
-   */
-  private QueryThreadContext() {
+  public QueryExecutionContext getExecutionContext() {
+    return _executionContext;
   }
 
-  /**
-   * Sets the strict mode of the {@link QueryThreadContext} from the given configuration.
-   */
-  public static void onStartup(PinotConfiguration conf) {
-    String mode = conf.getProperty(CommonConstants.Query.CONFIG_OF_QUERY_CONTEXT_MODE);
-    if ("strict".equalsIgnoreCase(mode)) {
-      _strictMode = true;
+  @Nullable
+  public MseWorkerInfo getMseWorkerInfo() {
+    return _mseWorkerInfo;
+  }
+
+  @JsonIgnore
+  public ThreadAccountant getAccountant() {
+    return _accountant;
+  }
+
+  /// Returns the [RemoteAccessStats] of the query execution served by the current thread.
+  public RemoteAccessStats getRemoteAccessStats() {
+    return _remoteAccessStats;
+  }
+
+  /// Sets the [RemoteAccessStats] of the query execution served by the current thread. Tasks submitted afterwards to a
+  /// [#contextAwareExecutorService] share the same instance, so a query executor sets fresh stats when it starts an
+  /// execution and every thread serving it reports into them through [#addRemoteAccesses].
+  public void setRemoteAccessStats(RemoteAccessStats remoteAccessStats) {
+    _remoteAccessStats = remoteAccessStats;
+  }
+
+  private void sampleUsageInternal() {
+    _accountant.sampleUsage();
+  }
+
+  // Blocks the thread if the accountant has activated a pause, then re-checks termination before returning if the
+  // thread actually entered the slow path. The re-check catches the case where the watcher terminated this query
+  // while the thread was paused, allowing the thread to throw immediately instead of proceeding with more work. When
+  // the fast-path is taken (no pause was active), the re-check is skipped since termination was just checked by the
+  // caller.
+  private void waitIfPausedInternal(String scope) {
+    if (_accountant.waitIfPaused()) {
+      checkTerminationInternal(scope);
+    }
+  }
+
+  private void waitIfPausedInternal(Supplier<String> scopeSupplier) {
+    if (_accountant.waitIfPaused()) {
+      checkTerminationInternal(scopeSupplier);
+    }
+  }
+
+  private void waitIfPausedInternal(String scope, long deadlineMs) {
+    if (_accountant.waitIfPaused()) {
+      checkTerminationInternal(scope, deadlineMs);
+    }
+  }
+
+  private void waitIfPausedInternal(Supplier<String> scopeSupplier, long deadlineMs) {
+    if (_accountant.waitIfPaused()) {
+      checkTerminationInternal(scopeSupplier, deadlineMs);
+    }
+  }
+
+  private void checkTerminationInternal(String scope) {
+    checkTerminationInternal(scope, _executionContext.getActiveDeadlineMs());
+  }
+
+  private void checkTerminationInternal(Supplier<String> scopeSupplier) {
+    checkTerminationInternal(scopeSupplier, _executionContext.getActiveDeadlineMs());
+  }
+
+  private void checkTerminationInternal(String scope, long deadlineMs) {
+    TerminationException terminateException = _executionContext.getTerminateException();
+    if (terminateException != null) {
+      throw terminateException;
+    }
+    if (Thread.interrupted()) {
+      throw new EarlyTerminationException("Interrupted on: " + scope);
+    }
+    if (System.currentTimeMillis() >= deadlineMs) {
+      throw QueryErrorCode.EXECUTION_TIMEOUT.asException("Timing out on: " + scope);
+    }
+  }
+
+  private void checkTerminationInternal(Supplier<String> scopeSupplier, long deadlineMs) {
+    TerminationException terminateException = _executionContext.getTerminateException();
+    if (terminateException != null) {
+      throw terminateException;
+    }
+    if (Thread.interrupted()) {
+      throw new EarlyTerminationException("Interrupted on: " + scopeSupplier.get());
+    }
+    if (System.currentTimeMillis() >= deadlineMs) {
+      throw QueryErrorCode.EXECUTION_TIMEOUT.asException("Timing out on: " + scopeSupplier.get());
+    }
+  }
+
+  /// Closes the [QueryThreadContext] and removes it from the thread-local storage and MDC context.
+  @Override
+  public void close() {
+    try {
+      closeResources();
+    } finally {
+      // Runs even when a resource throws an Error, so that a pooled thread never keeps the context of a finished task
+      _accountant.clear();
+      THREAD_LOCAL.remove();
+      LoggerConstants.REQUEST_ID_KEY.unregisterFromMdc();
+      LoggerConstants.CORRELATION_ID_KEY.unregisterFromMdc();
+      LoggerConstants.QUERY_HASH_KEY.unregisterFromMdc();
+      if (_mseWorkerInfo != null) {
+        LoggerConstants.STAGE_ID_KEY.unregisterFromMdc();
+        LoggerConstants.WORKER_ID_KEY.unregisterFromMdc();
+        if (LoggerConstants.UPSTREAM_STAGE_IDS_KEY.isRegistered()) {
+          LoggerConstants.UPSTREAM_STAGE_IDS_KEY.unregisterFromMdc();
+        }
+        if (LoggerConstants.DOWNSTREAM_STAGE_IDS_KEY.isRegistered()) {
+          LoggerConstants.DOWNSTREAM_STAGE_IDS_KEY.unregisterFromMdc();
+        }
+      }
+    }
+  }
+
+  /// Closes every resource that is still registered. A resource that fails to close does not stop the close of the
+  /// others. An [Exception] is logged. The first [Error] is rethrown after every resource is closed.
+  private void closeResources() {
+    if (_resources == null || _resources.isEmpty()) {
       return;
     }
-    if (mode != null && !mode.isEmpty()) {
-      throw new IllegalArgumentException("Invalid value '" + mode + "' for "
-          + CommonConstants.Query.CONFIG_OF_QUERY_CONTEXT_MODE + ". Expected 'strict' or empty");
-    }
-  }
-
-  /**
-   * Returns {@code true} if the {@link QueryThreadContext} is in strict mode.
-   *
-   * In strict mode, if the {@link QueryThreadContext} is not initialized, an {@link IllegalStateException} will be
-   * thrown when setter and getter methods are used.
-   * In non-strict mode, a warning will be logged and the fake instance will be returned.
-   *
-   * @see #onStartup(PinotConfiguration)
-   */
-  public static boolean isStrictMode() {
-    return _strictMode;
-  }
-
-  private static Instance get() {
-    Instance instance = THREAD_LOCAL.get();
-    if (instance == null) {
-      String errorMessage = "QueryThreadContext is not initialized";
-      if (_strictMode) {
-        LOGGER.error(errorMessage);
-        throw new IllegalStateException(errorMessage);
-      } else {
-        LOGGER.debug(errorMessage);
-        // in non-strict mode, return the fake instance
-        return FAKE_INSTANCE;
+    // Detach the set first. A resource that unregisters itself in close() then finds no registry, and cannot modify
+    // the set while it is iterated.
+    Set<AutoCloseable> resources = _resources;
+    _resources = null;
+    LOGGER.debug("Closing {} query resources that their owners did not close", resources.size());
+    Error error = null;
+    for (AutoCloseable resource : resources) {
+      try {
+        resource.close();
+      } catch (Exception e) {
+        LOGGER.warn("Caught exception while closing query resource: {}", resource, e);
+      } catch (Error e) {
+        if (error == null) {
+          error = e;
+        } else {
+          error.addSuppressed(e);
+        }
       }
     }
-    return instance;
-  }
-
-  /**
-   * Returns {@code true} if the {@link QueryThreadContext} is initialized in the current thread.
-   *
-   * Initializing the context means that the {@link #open(String)} method was called and the returned object is not
-   * closed yet.
-   */
-  public static boolean isInitialized() {
-    return THREAD_LOCAL.get() != null;
-  }
-
-  /**
-   * Captures the state of the {@link QueryThreadContext} in the current thread.
-   *
-   * This method is used to capture the state of the {@link QueryThreadContext} in the current thread so that it can be
-   * restored later in another thread.
-   *
-   * @return a {@link Memento} object that captures the state of the {@link QueryThreadContext}
-   * @throws IllegalStateException if the {@link QueryThreadContext} is not initialized
-   * @see #open(Memento)
-   */
-  public static Memento createMemento() {
-    return new Memento(get());
-  }
-
-  /**
-   * Initializes the {@link QueryThreadContext} with default values.
-   *
-   * This method will throw an {@link IllegalStateException} if the {@link QueryThreadContext} is already initialized.
-   * That indicates an error in the code. Older context must be closed before opening a new one.
-   *
-   * @return an {@link AutoCloseable} object that should be used within a try-with-resources block
-   * @throws IllegalStateException if the {@link QueryThreadContext} is already initialized.
-   */
-  public static CloseableContext open() {
-    return open("unknown");
-  }
-
-  public static CloseableContext open(String instanceId) {
-    CloseableContext open = open((Memento) null);
-    get()._instanceId = instanceId;
-    return open;
-  }
-
-  /// Just kept for backward compatibility.
-  @Deprecated
-  public static CloseableContext openFromRequestMetadata(Map<String, String> requestMetadata) {
-    return openFromRequestMetadata("unknown", requestMetadata);
-  }
-
-  public static CloseableContext openFromRequestMetadata(String instanceId, Map<String, String> requestMetadata) {
-    CloseableContext open = open(instanceId);
-    String cid = requestMetadata.get(CommonConstants.Query.Request.MetadataKeys.CORRELATION_ID);
-    long requestId = Long.parseLong(requestMetadata.get(CommonConstants.Query.Request.MetadataKeys.REQUEST_ID));
-    if (cid == null) {
-      cid = Long.toString(requestId);
+    if (error != null) {
+      throw error;
     }
-    QueryThreadContext.setIds(requestId, cid);
-    long timeoutMs = Long.parseLong(requestMetadata.get(CommonConstants.Broker.Request.QueryOptionKey.TIMEOUT_MS));
-    long startTimeMs = System.currentTimeMillis();
-    QueryThreadContext.setStartTimeMs(startTimeMs);
-    QueryThreadContext.setDeadlineMs(startTimeMs + timeoutMs);
-
-    return open;
   }
 
-  /**
-   * Initializes the {@link QueryThreadContext} with the state captured in the given {@link Memento} object, if any.
-   *
-   * This method will throw an {@link IllegalStateException} if the {@link QueryThreadContext} is already initialized.
-   * That indicates an error in the code. Older context must be closed before opening a new one.
-   *
-   * Values that were set in the {@link Memento} object will be set in the {@link QueryThreadContext} and therefore
-   * they couldn't be set again in the current thread (at least until the returned {@link AutoCloseable} is closed).
-   *
-   * @param memento the {@link Memento} object to capture the state from
-   *                (if {@code null}, the context will be initialized with default values)
-   * @return an {@link AutoCloseable} object that should be used within a try-with-resources block
-   * @throws IllegalStateException if the {@link QueryThreadContext} is already initialized.
-   */
-  public static CloseableContext open(@Nullable Memento memento) {
-    if (THREAD_LOCAL.get() != null) {
-      String errorMessage = "QueryThreadContext is already initialized";
-      if (_strictMode) {
-        LOGGER.error(errorMessage);
-        throw new IllegalStateException("QueryThreadContext is already initialized");
-      } else {
-        LOGGER.debug(errorMessage);
-        return FAKE_INSTANCE;
+  /// Opens a new [QueryThreadContext] for the current thread and add it to the thread-local storage.
+  public static QueryThreadContext open(QueryExecutionContext executionContext, ThreadAccountant accountant) {
+    return open(executionContext, null, accountant);
+  }
+
+  /// Opens a new [QueryThreadContext] for the current thread and add it to the thread-local storage.
+  public static QueryThreadContext open(QueryExecutionContext executionContext, @Nullable MseWorkerInfo mseWorkerInfo,
+      ThreadAccountant accountant) {
+    return open(executionContext, mseWorkerInfo, accountant, new RemoteAccessStats());
+  }
+
+  private static QueryThreadContext open(QueryExecutionContext executionContext, @Nullable MseWorkerInfo mseWorkerInfo,
+      ThreadAccountant accountant, RemoteAccessStats remoteAccessStats) {
+    QueryThreadContext threadContext =
+        new QueryThreadContext(executionContext, mseWorkerInfo, accountant, remoteAccessStats);
+    THREAD_LOCAL.set(threadContext);
+    accountant.setupTask(threadContext);
+    return threadContext;
+  }
+
+  @VisibleForTesting
+  public static QueryThreadContext openForSseTest() {
+    return open(QueryExecutionContext.forSseTest(), ThreadAccountantUtils.getNoOpAccountant());
+  }
+
+  @VisibleForTesting
+  public static QueryThreadContext openForMseTest() {
+    return open(QueryExecutionContext.forMseTest(), new MseWorkerInfo(0, 0, Set.of(), Set.of()),
+        ThreadAccountantUtils.getNoOpAccountant());
+  }
+
+  /// Returns the [QueryThreadContext] for the current thread.
+  public static QueryThreadContext get() {
+    QueryThreadContext threadContext = THREAD_LOCAL.get();
+    assert threadContext != null;
+    return threadContext;
+  }
+
+  /// Returns the [QueryThreadContext] for the current thread, or `null` if not available.
+  @Nullable
+  public static QueryThreadContext getIfAvailable() {
+    return THREAD_LOCAL.get();
+  }
+
+  /// Registers a resource that the current thread owns until it closes its [QueryThreadContext]. [#close] closes every
+  /// resource that is still registered. This releases the resource when the query task ends on a timeout, a
+  /// cancellation, an exception or an early termination, and not only when the owner reads to the end. The owner calls
+  /// [#unregisterResource] when it closes the resource itself, which keeps the registry small.
+  ///
+  /// Only the current thread may use the resource, or threads that finish before the current thread closes its
+  /// [QueryThreadContext]: [#close] can free off-heap memory that another thread is still reading.
+  ///
+  /// Rules for the resource and its owner:
+  ///
+  /// - The `close()` method of the resource must be idempotent. An owner that closes the resource on another thread
+  ///   cannot unregister it, so the resource can be closed a second time when the task ends.
+  /// - The owner unregisters the resource in the same [QueryThreadContext] that registered it.
+  /// - [#close] closes the resources in an unspecified order.
+  /// - The `close()` method of the resource must not register new resources. [#close] detaches the registry before
+  ///   it closes the resources, so it does not close a resource registered at that time.
+  ///
+  /// The registry keeps a strong reference to the resource. A resource that its owner abandons stays allocated until
+  /// the task ends, not until the garbage collector runs. So a task that abandons the reads of many segments holds
+  /// the reader contexts of all of them until it ends.
+  ///
+  /// Does nothing when the resource is `null` or the thread has no [QueryThreadContext]. The resource is then released
+  /// only by its owner, or by the garbage collector. This also applies after a nested [#open] on the same thread: the
+  /// close of the inner context removes the thread-local context, and the resources registered after that are not
+  /// tracked.
+  public static void registerResource(@Nullable AutoCloseable resource) {
+    if (resource == null) {
+      return;
+    }
+    QueryThreadContext threadContext = THREAD_LOCAL.get();
+    if (threadContext != null) {
+      if (threadContext._resources == null) {
+        threadContext._resources = Collections.newSetFromMap(new IdentityHashMap<>());
       }
+      threadContext._resources.add(resource);
     }
-
-    Instance context = new Instance();
-    if (memento != null) {
-      context.setStartTimeMs(memento._startTimeMs);
-      context.setDeadlineMs(memento._deadlineMs);
-      context.setBrokerId(memento._brokerId);
-      context.setRequestId(memento._requestId);
-      context.setCid(memento._cid);
-      context.setSql(memento._sql);
-      context.setQueryEngine(memento._queryEngine);
-      context.setInstanceId(memento._instanceId);
-    }
-
-    THREAD_LOCAL.set(context);
-
-    return context;
   }
 
-  /**
-   * Returns a new {@link ExecutorService} whose tasks will be executed with the {@link QueryThreadContext} initialized
-   * with the state of the thread submitting the tasks.
-   *
-   * @param executorService the {@link ExecutorService} to decorate
-   */
+  /// Removes a resource registered with [#registerResource] by the current thread. The caller closes the resource.
+  /// Does nothing when the resource is `null` or the current thread did not register it.
+  public static void unregisterResource(@Nullable AutoCloseable resource) {
+    if (resource == null) {
+      return;
+    }
+    QueryThreadContext threadContext = THREAD_LOCAL.get();
+    if (threadContext != null && threadContext._resources != null) {
+      threadContext._resources.remove(resource);
+    }
+  }
+
+  /// Registers a generic response-metadata entry (arbitrary JSON value) on the current query's
+  /// [QueryExecutionContext], to be surfaced in the query response by the broker (see
+  /// [QueryExecutionContext#getResponseMetadata()]). This is the entry point for code — including
+  /// product extensions — that wants to attach an informational note to the response without a
+  /// dedicated typed field or knowledge of the response object.
+  ///
+  /// Must be called from **broker-side** code: the sink lives in the broker's execution context and
+  /// is not propagated from workers, so an entry registered while running on a server would be
+  /// silently dropped. The `Broker` in the name records that restriction, which is a limit of the
+  /// current implementation rather than of the response field it feeds: when worker-side metadata
+  /// becomes supported, this method can either be renamed or joined by an `addResponseMetadata` that
+  /// servers may call too, with both feeding the same generic `responseMetadata` response field.
+  ///
+  /// No-op when no [QueryThreadContext] is active on the current thread (e.g. tests or planning paths
+  /// that run outside a query context), so callers never need a null check.
+  public static void addResponseBrokerMetadata(String key, JsonNode value) {
+    QueryThreadContext threadContext = getIfAvailable();
+    if (threadContext != null) {
+      threadContext.getExecutionContext().addResponseMetadata(key, value);
+    }
+  }
+
+  /// String convenience for [#addResponseBrokerMetadata(String, JsonNode)] — the common case.
+  public static void addResponseBrokerMetadata(String key, String value) {
+    QueryThreadContext threadContext = getIfAvailable();
+    if (threadContext != null) {
+      threadContext.getExecutionContext().addResponseMetadata(key, value);
+    }
+  }
+
+  /// Records remote accesses (local cache misses) and the bytes they read on the [RemoteAccessStats] of the query
+  /// execution served by the current thread. No-op when the current thread has no [QueryThreadContext], e.g. when the
+  /// remote data is read to load a segment.
+  public static void addRemoteAccesses(long numRemoteAccesses, long remoteAccessBytes) {
+    QueryThreadContext threadContext = THREAD_LOCAL.get();
+    if (threadContext != null) {
+      threadContext._remoteAccessStats.addRemoteAccesses(numRemoteAccesses, remoteAccessBytes);
+    }
+  }
+
+  /// Records direct remote accesses, i.e. reads that went to the remote storage tier directly instead of through the
+  /// buffers fetched for the query, and the bytes they read on the [RemoteAccessStats] of the query execution served
+  /// by the current thread. No-op when the current thread has no [QueryThreadContext].
+  public static void addDirectRemoteAccesses(long numDirectRemoteAccesses, long directRemoteAccessBytes) {
+    QueryThreadContext threadContext = THREAD_LOCAL.get();
+    if (threadContext != null) {
+      threadContext._remoteAccessStats.addDirectRemoteAccesses(numDirectRemoteAccesses, directRemoteAccessBytes);
+    }
+  }
+
+  /// Merges the given stats, e.g. the ones of a released fetch, into the [RemoteAccessStats] of the query execution
+  /// served by the current thread. No-op when the current thread has no [QueryThreadContext].
+  public static void mergeRemoteAccessStats(RemoteAccessStats remoteAccessStats) {
+    QueryThreadContext threadContext = THREAD_LOCAL.get();
+    if (threadContext != null) {
+      threadContext._remoteAccessStats.merge(remoteAccessStats);
+    }
+  }
+
+  /// Returns a new [ExecutorService] whose tasks will be executed with the [QueryThreadContext] initialized with the
+  /// state of the thread submitting the tasks. The [Future] of each task passed to `submit()` is registered for
+  /// cancellation when the query is terminated, until the task is done. Tasks passed to `execute()` are not registered.
   public static ExecutorService contextAwareExecutorService(ExecutorService executorService) {
-    return contextAwareExecutorService(executorService, QueryThreadContext::createMemento);
+    return contextAwareExecutorService(executorService, true);
   }
 
-  /**
-   * Returns a new {@link ExecutorService} whose tasks will be executed with the {@link QueryThreadContext} initialized
-   * with the state captured in the given {@link Memento} object.
-   *
-   * @param executorService the {@link ExecutorService} to decorate
-   * @param mementoSupplier a supplier that provides the {@link Memento} object to capture the state from
-   */
-  public static ExecutorService contextAwareExecutorService(
-      ExecutorService executorService,
-      Supplier<Memento> mementoSupplier) {
+  /// Returns a new [ExecutorService] whose tasks will be executed with the [QueryThreadContext] initialized with the
+  /// state of the thread submitting the tasks.
+  ///
+  /// When tasks are registered for cancellation, `submit()` wraps each task in its own [FutureTask] and passes it to
+  /// `execute()` of the given executor, not to its `submit()`. This makes no difference for executors that implement
+  /// `submit()` as a [FutureTask] plus `execute()`, like `AbstractExecutorService`.
+  /// @param registerTaskForCancellation If true, tasks passed to `submit()` are registered with
+  ///                                    QueryExecutionContext.addTask() and will be cancelled (via Thread.interrupt())
+  ///                                    when the query is terminated. Set to false for executors where interrupt could
+  ///                                    cause corruption
+  public static ExecutorService contextAwareExecutorService(ExecutorService executorService,
+      boolean registerTaskForCancellation) {
     return new DecoratorExecutorService(executorService) {
       @Override
+      public <T> Future<T> submit(Callable<T> task) {
+        if (!registerTaskForCancellation) {
+          return super.submit(task);
+        }
+        QueryExecutionContext executionContext = get().getExecutionContext();
+        return executeRegistered(new RegisteredTask<>(decorate(task), executionContext), executionContext);
+      }
+
+      @Override
+      public <T> Future<T> submit(Runnable task, T result) {
+        if (!registerTaskForCancellation) {
+          return super.submit(task, result);
+        }
+        QueryExecutionContext executionContext = get().getExecutionContext();
+        return executeRegistered(new RegisteredTask<>(decorate(task), result, executionContext), executionContext);
+      }
+
+      @Override
+      public Future<?> submit(Runnable task) {
+        return submit(task, null);
+      }
+
+      /// Registers the task before it is handed to the executor, so that it cannot finish before it is registered.
+      /// If the query is already terminated, [QueryExecutionContext#addTask] cancels the task and it does not run.
+      private <T> Future<T> executeRegistered(RegisteredTask<T> task, QueryExecutionContext executionContext) {
+        executionContext.addTask(task);
+        if (task.isCancelled()) {
+          return task;
+        }
+        try {
+          _executorService.execute(task);
+        } catch (RuntimeException e) {
+          executionContext.removeTask(task);
+          throw e;
+        }
+        return task;
+      }
+
+      @Override
       protected <T> Callable<T> decorate(Callable<T> task) {
-        Memento memento = mementoSupplier.get();
-        return () -> {
-          try (CloseableContext ignored = open(memento)) {
-            return task.call();
-          }
-        };
+        // NOTE: When registerTaskForCancellation is false, the task may not come from query execution, in which case
+        //       the thread context might not be set up.
+        QueryThreadContext parentThreadContext = registerTaskForCancellation ? get() : getIfAvailable();
+        if (parentThreadContext != null) {
+          // Captured at submission, so that the task reports into the execution that submitted it
+          RemoteAccessStats remoteAccessStats = parentThreadContext._remoteAccessStats;
+          return () -> {
+            try (QueryThreadContext ignore = open(parentThreadContext._executionContext,
+                parentThreadContext._mseWorkerInfo, parentThreadContext._accountant, remoteAccessStats)) {
+              return task.call();
+            }
+          };
+        } else {
+          return task;
+        }
       }
 
       @Override
       protected Runnable decorate(Runnable task) {
-        Memento memento = mementoSupplier.get();
-        return () -> {
-          try (CloseableContext ignored = open(memento)) {
-            task.run();
-          }
-        };
+        // NOTE: When registerTaskForCancellation is false, the task may not come from query execution, in which case
+        //       the thread context might not be set up.
+        QueryThreadContext parentThreadContext = registerTaskForCancellation ? get() : getIfAvailable();
+        if (parentThreadContext != null) {
+          // Captured at submission, so that the task reports into the execution that submitted it
+          RemoteAccessStats remoteAccessStats = parentThreadContext._remoteAccessStats;
+          return () -> {
+            try (QueryThreadContext ignore = open(parentThreadContext._executionContext,
+                parentThreadContext._mseWorkerInfo, parentThreadContext._accountant, remoteAccessStats)) {
+              task.run();
+            }
+          };
+        } else {
+          return task;
+        }
       }
     };
   }
 
-  /**
-   * Returns the start time of the query in milliseconds.
-   *
-   * The default value of 0 means the start time is not set.
-   * @throws IllegalStateException if the {@link QueryThreadContext} is not initialized
-   */
-  public static long getStartTimeMs() {
-    return get().getStartTimeMs();
-  }
+  /// A task registered with the [QueryExecutionContext] for cancellation. It removes itself from the context once it is
+  /// done, so that the context does not keep its result reachable.
+  private static final class RegisteredTask<T> extends FutureTask<T> {
+    private final QueryExecutionContext _executionContext;
 
-  /**
-   * Sets the start time of the query in milliseconds since epoch.
-   *
-   * The start time can only be set once.
-   * @throws IllegalStateException if start time is already set or if the {@link QueryThreadContext} is not initialized
-   */
-  public static void setStartTimeMs(long startTimeMs) {
-    get().setStartTimeMs(startTimeMs);
-  }
-
-  /**
-   * Returns the deadline time of the query in milliseconds since epoch.
-   *
-   * The default value of 0 means the deadline is not set.
-   * @throws IllegalStateException if the {@link QueryThreadContext} is not initialized
-   */
-  public static long getDeadlineMs() {
-    return get().getDeadlineMs();
-  }
-
-  /**
-   * Sets the deadline time of the query in milliseconds since epoch.
-   *
-   * The deadline can only be set once.
-   * @throws IllegalStateException if deadline is already set or if the {@link QueryThreadContext} is not initialized
-   */
-  public static void setDeadlineMs(long deadlineMs) {
-    get().setDeadlineMs(deadlineMs);
-  }
-
-  /**
-   * Returns the timeout of the query in milliseconds.
-   *
-   * The default value of 0 means the timeout is not set.
-   * @throws IllegalStateException if the {@link QueryThreadContext} is not initialized
-   */
-  public static String getBrokerId() {
-    return get().getBrokerId();
-  }
-
-  /**
-   * Sets the broker id of the query.
-   *
-   * The broker id can only be set once.
-   * @throws IllegalStateException if broker id is already set or if the {@link QueryThreadContext} is not initialized
-   */
-  public static void setBrokerId(String brokerId) {
-    get().setBrokerId(brokerId);
-  }
-
-  /**
-   * Returns the request id of the query.
-   *
-   * The request id is used to identify query phases across different systems.
-   * Contrary to the correlation id, a single logical query can have multiple request ids.
-   * This is because the request id is changed at different stages of the query (e.g. real-time and offline parts of
-   * the query or different leaf operations in MSE).
-   *
-   * Also remember that neither request nor correlation id are guaranteed to be unique.
-   *
-   * The default value of 0 means the request id is not set.
-   * @throws IllegalStateException if the {@link QueryThreadContext} is not initialized
-   */
-  public static long getRequestId() {
-    return get().getRequestId();
-  }
-
-  /**
-   * Returns the correlation id of the query.
-   *
-   * Correlation id is used to track queries across different systems.
-   * This id can be supplied by the client or generated by the system (usually the broker). It is not guaranteed to be
-   * unique. Users can use the same correlation id for multiple queries to track a single logical workflow on their
-   * side.
-   *
-   * What is guaranteed is that the correlation id will be consistent across all the phases of the query. Remember that
-   * it is not the case for the request id, which can change at different stages of the query (e.g. real-time and
-   * offline parts of the query or different leaf operations in MSE).
-   *
-   * Also remember that neither request nor correlation id are guaranteed to be unique.
-   *
-   * The default value of {@code null} means the correlation id is not set.
-   * @throws IllegalStateException if the {@link QueryThreadContext} is not initialized
-   */
-  public static String getCid() {
-    return get().getCid();
-  }
-
-  /**
-   * Sets the request id and correlation id of the query.
-   *
-   * Both requests can only be set once.
-   *
-   * Setting this value also registers it in the MDC context with the key {@link LoggerConstants#REQUEST_ID_KEY} and
-   * {@link LoggerConstants#CORRELATION_ID_KEY}.
-   * @throws IllegalStateException if any of the ids are already set or if the {@link QueryThreadContext} is not
-   * initialized
-   */
-  public static void setIds(long requestId, String cid) {
-    Instance instance = get();
-    instance.setRequestId(requestId);
-    instance.setCid(cid);
-  }
-
-  /**
-   * Returns the SQL of the query.
-   *
-   * The default value of {@code null} means the SQL is not set.
-   * @throws IllegalStateException if the {@link QueryThreadContext} is not initialized
-   */
-  public static String getSql() {
-    return get().getSql();
-  }
-
-  /**
-   * Sets the SQL of the query.
-   *
-   * The SQL can only be set once.
-   * @throws IllegalStateException if sql is already set or if the {@link QueryThreadContext} is not initialized
-   */
-  public static void setSql(String sql) {
-    get().setSql(sql);
-  }
-
-  /**
-   * Returns the query engine that is being used.
-   *
-   * The default value of {@code null} means the query engine is not set.
-   * @throws IllegalStateException if the {@link QueryThreadContext} is not initialized
-   */
-  public static String getQueryEngine() {
-    return get().getQueryEngine();
-  }
-
-  /**
-   * Sets the query engine that is being used.
-   *
-   * The query engine can only be set once.
-   * @throws IllegalStateException if query engine is already set or if the {@link QueryThreadContext} is not
-   * initialized
-   */
-  public static void setQueryEngine(String queryEngine) {
-    get().setQueryEngine(queryEngine);
-  }
-
-  /**
-   * Returns the instanceid of the query.
-   *
-   * This is usually the id that identifies the server, broker, controller, etc.
-   *
-   * The default value of {@code null} means the instanceid is not set.
-   * @throws IllegalStateException if the {@link QueryThreadContext} is not initialized
-   */
-  public static String getInstanceId() {
-    return get().getInstanceId();
-  }
-
-  /**
-   * This private class stores the actual state of the {@link QueryThreadContext} in a safe way.
-   *
-   * As part of the paranoid design of the {@link QueryThreadContext}, this class is used to store the state of the
-   * {@link QueryThreadContext} in a way that is safe to copy between threads.
-   * Callers never have access to this class directly, but only through the {@link QueryThreadContext} static methods.
-   * This is designed this way to ensure that the state is always copied between threads in a safe way.
-   * Given it is impossible for a caller to access this class directly, it can never be copied from one thread to
-   * another by mistake.
-   * This forces to use the {@link Memento} class to capture the state of the {@link QueryThreadContext} in the current
-   * thread and then use the {@link #open(Memento)} method to initialize the context in the target thread with the state
-   * captured in the {@link Memento} object.
-   */
-  private static class Instance implements CloseableContext {
-    private long _startTimeMs;
-    private long _deadlineMs;
-    private String _brokerId;
-    private long _requestId;
-    private String _cid;
-    private String _sql;
-    private String _queryEngine;
-    private String _instanceId;
-
-    public long getStartTimeMs() {
-      return _startTimeMs;
+    RegisteredTask(Callable<T> callable, QueryExecutionContext executionContext) {
+      super(callable);
+      _executionContext = executionContext;
     }
 
-    public void setStartTimeMs(long startTimeMs) {
-      Preconditions.checkState(getStartTimeMs() == 0, "Start time already set to %s, cannot set again",
-          getStartTimeMs());
-      _startTimeMs = startTimeMs;
-    }
-
-    public long getDeadlineMs() {
-      return _deadlineMs;
-    }
-
-    public void setDeadlineMs(long deadlineMs) {
-      Preconditions.checkState(getDeadlineMs() == 0, "Deadline already set to %s, cannot set again",
-          getDeadlineMs());
-      _deadlineMs = deadlineMs;
-    }
-
-    public String getBrokerId() {
-      return _brokerId;
-    }
-
-    public void setBrokerId(String brokerId) {
-      Preconditions.checkState(getBrokerId() == null, "Broker id already set to %s, cannot set again",
-          getBrokerId());
-      _brokerId = brokerId;
-    }
-
-    public long getRequestId() {
-      return _requestId;
-    }
-
-    public void setRequestId(long requestId) {
-      Preconditions.checkState(getRequestId() == 0, "Request id already set to %s, cannot set again", getRequestId());
-      LoggerConstants.REQUEST_ID_KEY.registerInMdc(Long.toString(requestId));
-      _requestId = requestId;
-    }
-
-    public String getCid() {
-      return _cid;
-    }
-
-    public void setCid(String cid) {
-      Preconditions.checkState(getCid() == null, "Correlation id already set to %s, cannot set again",
-          getCid());
-      LoggerConstants.CORRELATION_ID_KEY.registerInMdc(cid);
-      _cid = cid;
-    }
-
-    public String getSql() {
-      return _sql;
-    }
-
-    public void setSql(String sql) {
-      Preconditions.checkState(getSql() == null, "SQL already set to %s, cannot set again",
-          getSql());
-      _sql = sql;
-    }
-
-    public String getQueryEngine() {
-      return _queryEngine;
-    }
-
-    public void setQueryEngine(String queryType) {
-      Preconditions.checkState(getQueryEngine() == null, "Query type already set to %s, cannot set again",
-          getQueryEngine());
-      _queryEngine = queryType;
-    }
-
-    public void setInstanceId(String instanceId) {
-      Preconditions.checkState(_instanceId == null, "Service id already set to %s, cannot set again",
-          getInstanceId());
-      _instanceId = instanceId;
-    }
-
-    public String getInstanceId() {
-      return _instanceId;
+    RegisteredTask(Runnable runnable, @Nullable T result, QueryExecutionContext executionContext) {
+      super(runnable, result);
+      _executionContext = executionContext;
     }
 
     @Override
-    public String toString() {
-      try {
-        return JsonUtils.objectToString(this);
-      } catch (JsonProcessingException e) {
-        return "Failed to convert QueryThreadContext to JSON: " + e.getMessage();
-      }
-    }
-
-    /**
-     * Closes the {@link QueryThreadContext} and removes it from the thread-local storage and MDC context.
-     */
-    @Override
-    public void close() {
-      THREAD_LOCAL.remove();
-      if (_requestId != 0) {
-        LoggerConstants.REQUEST_ID_KEY.unregisterFromMdc();
-      }
-      if (_cid != null) {
-        LoggerConstants.CORRELATION_ID_KEY.unregisterFromMdc();
-      }
+    protected void done() {
+      _executionContext.removeTask(this);
     }
   }
 
-  private static class FakeInstance extends Instance {
-    @Override
-    public void setStartTimeMs(long startTimeMs) {
-      LOGGER.debug("Setting start time to {} in a fake context", startTimeMs);
-    }
-
-    @Override
-    public void setDeadlineMs(long deadlineMs) {
-      LOGGER.debug("Setting deadline to {} in a fake context", deadlineMs);
-    }
-
-    @Override
-    public void setBrokerId(String brokerId) {
-      LOGGER.debug("Setting broker id to {} in a fake context", brokerId);
-    }
-
-    @Override
-    public void setRequestId(long requestId) {
-      LOGGER.debug("Setting request id to {} in a fake context", requestId);
-    }
-
-    @Override
-    public void setCid(String cid) {
-      LOGGER.debug("Setting correlation id to {} in a fake context", cid);
-    }
-
-    @Override
-    public void setSql(String sql) {
-      LOGGER.debug("Setting SQL to {} in a fake context", sql);
-    }
-
-    @Override
-    public void setQueryEngine(String queryType) {
-      LOGGER.debug("Setting query type to {} in a fake context", queryType);
-    }
-
-    @Override
-    public void setInstanceId(String instanceId) {
-      LOGGER.debug("Setting instance id to {} in a fake context", instanceId);
-    }
-
-    @Override
-    public void close() {
-      // Do nothing
+  /// Checks if the query should be terminated.
+  /// @param scopeSupplier Supplier for the scope description to include in the exception message if the query is
+  ///                      terminated.
+  public static void checkTermination(Supplier<String> scopeSupplier) {
+    QueryThreadContext threadContext = THREAD_LOCAL.get();
+    // NOTE: In production code, threadContext should never be null. It might be null in tests when QueryThreadContext
+    //       is not set up.
+    if (threadContext != null) {
+      threadContext.checkTerminationInternal(scopeSupplier);
+      threadContext.waitIfPausedInternal(scopeSupplier);
     }
   }
 
-  /**
-   * The {@code Memento} class is used to capture the state of the {@link QueryThreadContext} for saving and restoring
-   * the state.
-   *
-   * Although the <a href="https://en.wikipedia.org/wiki/Memento_pattern">Memento Design Pattern</a> is usually used to
-   * keep state private, here we are using it to be sure {@link QueryThreadContext} can only be copied from threads in
-   * a safe way.
-   *
-   * Given the only way to create a {@link QueryThreadContext} with known state is through the {@link Memento} class,
-   * we can be sure that the state is always copied between threads. The alternative would be to create an
-   * {@link #open(String)} method that accepts a {@link QueryThreadContext} as an argument, but that would allow the
-   * receiver thread to use the received {@link QueryThreadContext} directly, which is not safe because it belongs to
-   * another thread.
-   */
-  public static class Memento {
-    private final long _startTimeMs;
-    private final long _deadlineMs;
-    private final String _brokerId;
-    private final long _requestId;
-    private final String _cid;
-    private final String _sql;
-    private final String _queryEngine;
-    private final String _instanceId;
-
-    private Memento(Instance instance) {
-      _startTimeMs = instance.getStartTimeMs();
-      _deadlineMs = instance.getDeadlineMs();
-      _brokerId = instance.getBrokerId();
-      _requestId = instance.getRequestId();
-      _cid = instance.getCid();
-      _sql = instance.getSql();
-      _queryEngine = instance.getQueryEngine();
-      _instanceId = instance.getInstanceId();
+  /// Checks if the query should be terminated.
+  /// @param scopeSupplier Supplier for the scope description to include in the exception message if the query is
+  ///                      terminated.
+  /// @param deadlineMs    Deadline in milliseconds to check for query timeout.
+  public static void checkTermination(Supplier<String> scopeSupplier, long deadlineMs) {
+    QueryThreadContext threadContext = THREAD_LOCAL.get();
+    // NOTE: In production code, threadContext should never be null. It might be null in tests when QueryThreadContext
+    //       is not set up.
+    if (threadContext != null) {
+      threadContext.checkTerminationInternal(scopeSupplier, deadlineMs);
+      threadContext.waitIfPausedInternal(scopeSupplier, deadlineMs);
     }
   }
 
-  public interface CloseableContext extends AutoCloseable {
-    @Override
-    void close();
+  /// Samples the resource usage for the current thread and account it to the query.
+  public static void sampleUsage() {
+    QueryThreadContext threadContext = THREAD_LOCAL.get();
+    // NOTE: In production code, threadContext should never be null. It might be null in tests when QueryThreadContext
+    //       is not set up.
+    if (threadContext != null) {
+      threadContext.sampleUsageInternal();
+    }
+  }
+
+  /// Checks if the query should be terminated, and samples the resource usage for the current thread and account it
+  /// to the query.
+  public static void checkTerminationAndSampleUsage(String scope) {
+    QueryThreadContext threadContext = THREAD_LOCAL.get();
+    // NOTE: In production code, threadContext should never be null. It might be null in tests when QueryThreadContext
+    //       is not set up.
+    if (threadContext != null) {
+      threadContext.checkTerminationInternal(scope);
+      threadContext.sampleUsageInternal();
+      threadContext.waitIfPausedInternal(scope);
+    }
+  }
+
+  /// Checks if the query should be terminated, and samples the resource usage for the current thread and account it
+  /// to the query.
+  public static void checkTerminationAndSampleUsage(Supplier<String> scopeSupplier) {
+    QueryThreadContext threadContext = THREAD_LOCAL.get();
+    // NOTE: In production code, threadContext should never be null. It might be null in tests when QueryThreadContext
+    //       is not set up.
+    if (threadContext != null) {
+      threadContext.checkTerminationInternal(scopeSupplier);
+      threadContext.sampleUsageInternal();
+      threadContext.waitIfPausedInternal(scopeSupplier);
+    }
+  }
+
+  /// Checks if the query should be terminated, and samples the resource usage for the current thread and account it
+  /// to the query.
+  public static void checkTerminationAndSampleUsage(String scope, long deadlineMs) {
+    QueryThreadContext threadContext = THREAD_LOCAL.get();
+    // NOTE: In production code, threadContext should never be null. It might be null in tests when QueryThreadContext
+    //       is not set up.
+    if (threadContext != null) {
+      threadContext.checkTerminationInternal(scope, deadlineMs);
+      threadContext.sampleUsageInternal();
+      threadContext.waitIfPausedInternal(scope, deadlineMs);
+    }
+  }
+
+  /// Checks if the query should be terminated, and samples the resource usage for the current thread and account it
+  /// to the query.
+  public static void checkTerminationAndSampleUsage(Supplier<String> scopeSupplier, long deadlineMs) {
+    QueryThreadContext threadContext = THREAD_LOCAL.get();
+    // NOTE: In production code, threadContext should never be null. It might be null in tests when QueryThreadContext
+    //       is not set up.
+    if (threadContext != null) {
+      threadContext.checkTerminationInternal(scopeSupplier, deadlineMs);
+      threadContext.sampleUsageInternal();
+      threadContext.waitIfPausedInternal(scopeSupplier, deadlineMs);
+    }
+  }
+
+  /// Checks if the query should be terminated, and samples the resource usage for the current thread and account it
+  /// to the query periodically based on the number of records processed.
+  public static void checkTerminationAndSampleUsagePeriodically(int numRecordsProcessed, String scope) {
+    if ((numRecordsProcessed & CHECK_TERMINATION_AND_SAMPLE_USAGE_RECORD_MASK) == 0) {
+      checkTerminationAndSampleUsage(scope);
+    }
+  }
+
+  /// Checks if the query should be terminated, and samples the resource usage for the current thread and account it
+  /// to the query periodically based on the number of records processed.
+  public static void checkTerminationAndSampleUsagePeriodically(int numRecordsProcessed, String scope,
+      long deadlineMs) {
+    if ((numRecordsProcessed & CHECK_TERMINATION_AND_SAMPLE_USAGE_RECORD_MASK) == 0) {
+      checkTerminationAndSampleUsage(scope, deadlineMs);
+    }
+  }
+
+  /// Returns the [TerminationException] if the query associated to the current thread has been terminated, or `null`
+  /// otherwise.
+  @Nullable
+  public static TerminationException getTerminateException() {
+    QueryThreadContext threadContext = THREAD_LOCAL.get();
+    // NOTE: In production code, threadContext should never be null. It might be null in tests when QueryThreadContext
+    //       is not set up.
+    return threadContext != null ? threadContext.getExecutionContext().getTerminateException() : null;
+  }
+
+  public static class MseWorkerInfo {
+    private final int _stageId;
+    private final int _workerId;
+    private final Set<Integer> _upstreamStageIds;
+    private final Set<Integer> _downstreamStageIds;
+
+    public MseWorkerInfo(int stageId, int workerId) {
+      this(stageId, workerId, Set.of(), Set.of());
+    }
+
+    public MseWorkerInfo(int stageId, int workerId, Set<Integer> upstreamStageIds, Set<Integer> downstreamStageIds) {
+      _stageId = stageId;
+      _workerId = workerId;
+      _upstreamStageIds = upstreamStageIds;
+      _downstreamStageIds = downstreamStageIds;
+    }
+
+    public int getStageId() {
+      return _stageId;
+    }
+
+    public int getWorkerId() {
+      return _workerId;
+    }
+
+    public Set<Integer> getUpstreamStageIds() {
+      return _upstreamStageIds;
+    }
+
+    public Set<Integer> getDownstreamStageIds() {
+      return _downstreamStageIds;
+    }
   }
 }

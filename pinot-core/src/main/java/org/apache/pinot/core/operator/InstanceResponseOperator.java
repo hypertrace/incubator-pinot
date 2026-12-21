@@ -18,27 +18,25 @@
  */
 package org.apache.pinot.core.operator;
 
-import java.util.Collections;
 import java.util.List;
-import org.apache.commons.lang3.StringUtils;
 import org.apache.pinot.common.datatable.DataTable.MetadataKey;
+import org.apache.pinot.common.utils.config.QueryOptionsUtils;
 import org.apache.pinot.core.common.Operator;
 import org.apache.pinot.core.operator.blocks.InstanceResponseBlock;
 import org.apache.pinot.core.operator.blocks.results.BaseResultsBlock;
-import org.apache.pinot.core.operator.blocks.results.ExceptionResultsBlock;
 import org.apache.pinot.core.operator.combine.BaseCombineOperator;
 import org.apache.pinot.core.query.request.context.QueryContext;
 import org.apache.pinot.segment.spi.FetchContext;
 import org.apache.pinot.segment.spi.SegmentContext;
-import org.apache.pinot.spi.accounting.ThreadResourceUsageProvider;
-import org.apache.pinot.spi.exception.EarlyTerminationException;
-import org.apache.pinot.spi.exception.QueryErrorCode;
-import org.apache.pinot.spi.exception.QueryErrorMessage;
-import org.apache.pinot.spi.trace.Tracing;
+import org.apache.pinot.spi.accounting.ThreadResourceSnapshot;
+import org.apache.pinot.spi.query.QueryThreadContext;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 
 public class InstanceResponseOperator extends BaseOperator<InstanceResponseBlock> {
   private static final String EXPLAIN_NAME = "INSTANCE_RESPONSE";
+  private static final Logger LOGGER = LoggerFactory.getLogger(InstanceResponseOperator.class);
 
   protected final BaseCombineOperator<?> _combineOperator;
   protected final List<SegmentContext> _segmentContexts;
@@ -49,6 +47,14 @@ public class InstanceResponseOperator extends BaseOperator<InstanceResponseBlock
   protected long _threadCpuTimeNs;
   protected long _threadMemAllocatedBytes;
   protected long _systemActivitiesCpuTimeNs;
+
+  // Main thread usage summed over every getBaseBlock() call. A streaming response calls it once per streamed block,
+  // and a combine that runs on the main thread does its work in those calls, not only in the last one. The wall clock
+  // excludes the time spent sending blocks between calls, while worker threads may keep running then, so the derived
+  // system activities time can only be under-reported (it is clamped at 0).
+  private long _mainThreadCpuTimeNs;
+  private long _mainThreadMemAllocatedBytes;
+  private long _mainThreadWallClockTimeNs;
 
   public InstanceResponseOperator(BaseCombineOperator<?> combineOperator, List<SegmentContext> segmentContexts,
       List<FetchContext> fetchContexts, QueryContext queryContext) {
@@ -84,10 +90,15 @@ public class InstanceResponseOperator extends BaseOperator<InstanceResponseBlock
     return Math.max(systemActivitiesCpuTimeNs, 0);
   }
 
+  /// Do not check termination in combine operator to ensure [#nextBlock()] returns a results block instead of
+  /// throwing exception.
+  @Override
+  protected void checkTermination() {
+  }
+
   @Override
   protected InstanceResponseBlock getNextBlock() {
-    BaseResultsBlock baseResultsBlock = getBaseBlock();
-    return buildInstanceResponseBlock(baseResultsBlock);
+    return buildInstanceResponseBlock(getBaseBlock());
   }
 
   protected InstanceResponseBlock buildInstanceResponseBlock(BaseResultsBlock baseResultsBlock) {
@@ -97,24 +108,30 @@ public class InstanceResponseOperator extends BaseOperator<InstanceResponseBlock
         String.valueOf(_threadMemAllocatedBytes));
     instanceResponseBlock.addMetadata(MetadataKey.SYSTEM_ACTIVITIES_CPU_TIME_NS.getName(),
         String.valueOf(_systemActivitiesCpuTimeNs));
+    Integer implicitLimit = QueryOptionsUtils.getLiteModeImplicitLeafStageLimit(
+        _queryContext.getQueryOptions());
+    // false-positive when table has exactly implicitLimit rows
+    if (implicitLimit != null && baseResultsBlock.getNumRows() >= implicitLimit) {
+      instanceResponseBlock.addMetadata(
+          MetadataKey.LITE_MODE_LEAF_STAGE_LIMIT_REACHED.getName(), "true");
+    }
     return instanceResponseBlock;
   }
 
   protected BaseResultsBlock getBaseBlock() {
     long startWallClockTimeNs = System.nanoTime();
-    ThreadResourceUsageProvider mainThreadResourceUsageProvider = new ThreadResourceUsageProvider();
+    ThreadResourceSnapshot resourceSnapshot = new ThreadResourceSnapshot();
 
     BaseResultsBlock resultsBlock = getCombinedResults();
 
-    // No-ops if CPU time measurement and/or memory allocation measurements are not enabled.
-    long mainThreadCpuTimeNs = mainThreadResourceUsageProvider.getThreadTimeNs();
-    long mainThreadMemAllocatedBytes = mainThreadResourceUsageProvider.getThreadAllocatedBytes();
+    _mainThreadCpuTimeNs += resourceSnapshot.getCpuTimeNs();
+    _mainThreadMemAllocatedBytes += resourceSnapshot.getAllocatedBytes();
+    _mainThreadWallClockTimeNs += System.nanoTime() - startWallClockTimeNs;
 
-    long totalWallClockTimeNs = System.nanoTime() - startWallClockTimeNs;
-
+    // The worker totals are not summed: they are running totals for the whole query, complete on the last block.
     calculateResourceUsage(resultsBlock.getNumServerThreads(), resultsBlock.getExecutionThreadCpuTimeNs(),
-        mainThreadCpuTimeNs, resultsBlock.getExecutionThreadMemAllocatedBytes(), mainThreadMemAllocatedBytes,
-        totalWallClockTimeNs);
+        _mainThreadCpuTimeNs, resultsBlock.getExecutionThreadMemAllocatedBytes(), _mainThreadMemAllocatedBytes,
+        _mainThreadWallClockTimeNs);
 
     return resultsBlock;
   }
@@ -128,16 +145,11 @@ public class InstanceResponseOperator extends BaseOperator<InstanceResponseBlock
             numServerThreads);
   }
 
-
   protected BaseResultsBlock getCombinedResults() {
     try {
       prefetchAll();
+      // Combine operator should never throw exception
       return _combineOperator.nextBlock();
-    } catch (EarlyTerminationException e) {
-      Exception killedErrorMsg = Tracing.getThreadAccountant().getErrorStatus();
-      QueryErrorMessage errMsg = QueryErrorMessage.safeMsg(QueryErrorCode.QUERY_CANCELLATION,
-          "Cancelled while combining results" + (killedErrorMsg == null ? StringUtils.EMPTY : " " + killedErrorMsg));
-      return new ExceptionResultsBlock(errMsg);
     } finally {
       releaseAll();
     }
@@ -149,9 +161,12 @@ public class InstanceResponseOperator extends BaseOperator<InstanceResponseBlock
     }
   }
 
+  /// Releases the fetched buffers of all the segments, and reports their remote accesses to the query execution.
   public void releaseAll() {
     for (int i = 0; i < _fetchContextSize; i++) {
-      _segmentContexts.get(i).getIndexSegment().release(_fetchContexts.get(i));
+      FetchContext fetchContext = _fetchContexts.get(i);
+      _segmentContexts.get(i).getIndexSegment().release(fetchContext);
+      QueryThreadContext.mergeRemoteAccessStats(fetchContext.getRemoteAccessStats());
     }
   }
 
@@ -162,6 +177,6 @@ public class InstanceResponseOperator extends BaseOperator<InstanceResponseBlock
 
   @Override
   public List<Operator> getChildOperators() {
-    return Collections.singletonList(_combineOperator);
+    return List.of(_combineOperator);
   }
 }

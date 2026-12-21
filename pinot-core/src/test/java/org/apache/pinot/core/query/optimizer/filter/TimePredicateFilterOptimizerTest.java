@@ -206,9 +206,25 @@ public class TimePredicateFilterOptimizerTest {
     testInvalidFilterOptimizer("453630 = datetrunc('DAY', col)");
   }
 
-  /**
-   * Helper method to test optimizing DATE_TRUNC on the given filter.
-   */
+  @Test
+  public void testDateTruncOptimizerDefaultOutputUnit() {
+    // Without the output unit argument, DATETRUNC returns values in the input unit, so the literal is in the input unit
+    testDateTrunc("datetrunc('DAY', col, 'MICROSECONDS') >= 1620777600000000",
+        new Range("1620777600000000", true, Long.MAX_VALUE, true));
+    testDateTrunc("datetrunc('DAY', col, 'MICROSECONDS') < 1620777600000000",
+        new Range(Long.MIN_VALUE, true, "1620777600000000", false));
+    testDateTrunc("datetrunc('DAY', col, 'SECONDS') = 1620777600", new Range("1620777600", true, "1620863999", true));
+    testDateTrunc("datetrunc('DAY', col, 'SECONDS') BETWEEN 1620777600 AND 1620863999",
+        new Range("1620777600", true, "1620863999", true));
+
+    // Same with the time zone argument
+    testDateTrunc("datetrunc('DAY', col, 'MICROSECONDS', 'UTC') >= 1620777600000000",
+        new Range("1620777600000000", true, Long.MAX_VALUE, true));
+    testDateTrunc("datetrunc('DAY', col, 'SECONDS', 'UTC') = 1620777600",
+        new Range("1620777600", true, "1620863999", true));
+  }
+
+  /// Helper method to test optimizing DATE_TRUNC on the given filter.
   private void testDateTrunc(String filterString, Range expectedRange) {
     Expression originalExpression = CalciteSqlParser.compileToExpression(filterString);
     Expression optimizedFilterExpression =
@@ -223,9 +239,7 @@ public class TimePredicateFilterOptimizerTest {
     assertEquals(rangeString, expectedRange.getRangeString());
   }
 
-  /**
-   * Helper method to test no-op TIME_CONVERT filter (same input and output time unit).
-   */
+  /// Helper method to test no-op TIME_CONVERT filter (same input and output time unit).
   private void testNoOpTimeConvert(String filterString) {
     Expression originalExpression = CalciteSqlParser.compileToExpression(filterString);
     Function originalFunction = originalExpression.getFunctionCall();
@@ -244,9 +258,7 @@ public class TimePredicateFilterOptimizerTest {
     }
   }
 
-  /**
-   * Helper method to test optimizing TIME_CONVERT/DATE_TIME_CONVERT on the given filter.
-   */
+  /// Helper method to test optimizing TIME_CONVERT/DATE_TIME_CONVERT on the given filter.
   private void testTimeConvert(String filterString, Range expectedRange) {
     Expression originalExpression = CalciteSqlParser.compileToExpression(filterString);
     Expression optimizedFilterExpression =
@@ -261,9 +273,7 @@ public class TimePredicateFilterOptimizerTest {
     assertEquals(rangeString, expectedRange.getRangeString());
   }
 
-  /**
-   * Helper method to test optimizing TIME_CONVERT/DATE_TIME_CONVERT/DATE_TRUNC with invalid time in filter.
-   */
+  /// Helper method to test optimizing TIME_CONVERT/DATE_TIME_CONVERT/DATE_TRUNC with invalid time in filter.
   private void testInvalidFilterOptimizer(String filterString) {
     Expression originalExpression = CalciteSqlParser.compileToExpression(filterString);
     Expression optimizedFilterExpression =

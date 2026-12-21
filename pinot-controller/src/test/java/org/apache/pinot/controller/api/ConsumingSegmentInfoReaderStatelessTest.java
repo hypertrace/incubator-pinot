@@ -26,7 +26,6 @@ import com.sun.net.httpserver.HttpHandler;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.util.Arrays;
-import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -60,9 +59,7 @@ import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertTrue;
 
 
-/**
- * Tests the {@link ConsumingSegmentInfoReader}
- */
+/// Tests the [ConsumingSegmentInfoReader]
 @Test(groups = "stateless")
 public class ConsumingSegmentInfoReaderStatelessTest {
   private static final Logger LOGGER = LoggerFactory.getLogger(ConsumingSegmentInfoReaderStatelessTest.class);
@@ -70,6 +67,9 @@ public class ConsumingSegmentInfoReaderStatelessTest {
   private static final String TABLE_NAME = "myTable_REALTIME";
   private static final String SEGMENT_NAME_PARTITION_0 = "table__0__29__12345";
   private static final String SEGMENT_NAME_PARTITION_1 = "table__1__32__12345";
+  private static final String DECODER_CLASS = "org.apache.pinot.plugin.inputformat.json.JSONMessageDecoder";
+  // A distinct decoder for partition 1 fixtures so the passthrough assertion catches a cross-wired/hardcoded value.
+  private static final String DECODER_CLASS_ALT = "org.apache.pinot.plugin.inputformat.avro.KafkaAvroMessageDecoder";
   private static final int TIMEOUT_MSEC = 10000;
   private static final int EXTENDED_TIMEOUT_FACTOR = 100;
 
@@ -91,52 +91,52 @@ public class ConsumingSegmentInfoReaderStatelessTest {
     partitionToOffset1.put("1", "150");
     FakeConsumingInfoServer s0 = new FakeConsumingInfoServer(Lists.newArrayList(
         new SegmentConsumerInfo(SEGMENT_NAME_PARTITION_0, "CONSUMING", 0, partitionToOffset0,
-            new SegmentConsumerInfo.PartitionOffsetInfo(partitionToOffset0, Collections.emptyMap(),
-                Collections.emptyMap(), Collections.emptyMap())),
+            new SegmentConsumerInfo.PartitionOffsetInfo(partitionToOffset0, Map.of(),
+                Map.of(), Map.of()), DECODER_CLASS),
         new SegmentConsumerInfo(SEGMENT_NAME_PARTITION_1, "CONSUMING", 0, partitionToOffset1,
-            new SegmentConsumerInfo.PartitionOffsetInfo(partitionToOffset1, Collections.emptyMap(),
-                Collections.emptyMap(), Collections.emptyMap()))));
+            new SegmentConsumerInfo.PartitionOffsetInfo(partitionToOffset1, Map.of(),
+                Map.of(), Map.of()), DECODER_CLASS_ALT)));
     s0.start(uriPath, createHandler(200, s0._consumerInfos, 0));
     _serverMap.put("server0", s0);
 
     // server1 - 1 consumer each for p0 and p1. CONSUMING.
     FakeConsumingInfoServer s1 = new FakeConsumingInfoServer(Lists.newArrayList(
         new SegmentConsumerInfo(SEGMENT_NAME_PARTITION_0, "CONSUMING", 0, partitionToOffset0,
-            new SegmentConsumerInfo.PartitionOffsetInfo(partitionToOffset0, Collections.emptyMap(),
-                Collections.emptyMap(), Collections.emptyMap())),
+            new SegmentConsumerInfo.PartitionOffsetInfo(partitionToOffset0, Map.of(),
+                Map.of(), Map.of()), DECODER_CLASS),
         new SegmentConsumerInfo(SEGMENT_NAME_PARTITION_1, "CONSUMING", 0, partitionToOffset1,
-            new SegmentConsumerInfo.PartitionOffsetInfo(partitionToOffset1, Collections.emptyMap(),
-                Collections.emptyMap(), Collections.emptyMap()))));
+            new SegmentConsumerInfo.PartitionOffsetInfo(partitionToOffset1, Map.of(),
+                Map.of(), Map.of()), DECODER_CLASS_ALT)));
     s1.start(uriPath, createHandler(200, s1._consumerInfos, 0));
     _serverMap.put("server1", s1);
 
     // server2 - p1 consumer CONSUMING. p0 consumer NOT_CONSUMING
     FakeConsumingInfoServer s2 = new FakeConsumingInfoServer(Lists.newArrayList(
         new SegmentConsumerInfo(SEGMENT_NAME_PARTITION_0, "NOT_CONSUMING", 0, partitionToOffset0,
-            new SegmentConsumerInfo.PartitionOffsetInfo(partitionToOffset0, Collections.emptyMap(),
-                Collections.emptyMap(), Collections.emptyMap())),
+            new SegmentConsumerInfo.PartitionOffsetInfo(partitionToOffset0, Map.of(),
+                Map.of(), Map.of()), DECODER_CLASS),
         new SegmentConsumerInfo(SEGMENT_NAME_PARTITION_1, "CONSUMING", 0, partitionToOffset1,
-            new SegmentConsumerInfo.PartitionOffsetInfo(partitionToOffset1, Collections.emptyMap(),
-                Collections.emptyMap(), Collections.emptyMap()))));
+            new SegmentConsumerInfo.PartitionOffsetInfo(partitionToOffset1, Map.of(),
+                Map.of(), Map.of()), DECODER_CLASS_ALT)));
     s2.start(uriPath, createHandler(200, s2._consumerInfos, 0));
     _serverMap.put("server2", s2);
 
     // server3 - 1 consumer for p1. No consumer for p0
     FakeConsumingInfoServer s3 = new FakeConsumingInfoServer(Lists.newArrayList(
         new SegmentConsumerInfo(SEGMENT_NAME_PARTITION_1, "CONSUMING", 0, partitionToOffset1,
-            new SegmentConsumerInfo.PartitionOffsetInfo(partitionToOffset1, Collections.emptyMap(),
-                Collections.emptyMap(), Collections.emptyMap()))));
+            new SegmentConsumerInfo.PartitionOffsetInfo(partitionToOffset1, Map.of(),
+                Map.of(), Map.of()), DECODER_CLASS_ALT)));
     s3.start(uriPath, createHandler(200, s3._consumerInfos, 0));
     _serverMap.put("server3", s3);
 
     // server4 - unreachable/error/timeout
     FakeConsumingInfoServer s4 = new FakeConsumingInfoServer(Lists.newArrayList(
         new SegmentConsumerInfo(SEGMENT_NAME_PARTITION_0, "CONSUMING", 0, partitionToOffset0,
-            new SegmentConsumerInfo.PartitionOffsetInfo(partitionToOffset0, Collections.emptyMap(),
-                Collections.emptyMap(), Collections.emptyMap())),
+            new SegmentConsumerInfo.PartitionOffsetInfo(partitionToOffset0, Map.of(),
+                Map.of(), Map.of()), DECODER_CLASS),
         new SegmentConsumerInfo(SEGMENT_NAME_PARTITION_1, "CONSUMING", 0, partitionToOffset1,
-            new SegmentConsumerInfo.PartitionOffsetInfo(partitionToOffset1, Collections.emptyMap(),
-                Collections.emptyMap(), Collections.emptyMap()))));
+            new SegmentConsumerInfo.PartitionOffsetInfo(partitionToOffset1, Map.of(),
+                Map.of(), Map.of()), DECODER_CLASS_ALT)));
     s4.start(uriPath, createHandler(200, s4._consumerInfos, TIMEOUT_MSEC * EXTENDED_TIMEOUT_FACTOR));
     _serverMap.put("server4", s4);
   }
@@ -166,9 +166,7 @@ public class ConsumingSegmentInfoReaderStatelessTest {
     };
   }
 
-  /**
-   * Server to return fake consuming segment info
-   */
+  /// Server to return fake consuming segment info
   private static class FakeConsumingInfoServer extends FakeHttpServer {
     List<SegmentConsumerInfo> _consumerInfos;
 
@@ -231,14 +229,12 @@ public class ConsumingSegmentInfoReaderStatelessTest {
   public void testEmptyTable()
       throws InvalidConfigException {
     ConsumingSegmentInfoReader.ConsumingSegmentsInfoMap consumingSegmentsInfoMap =
-        testRunner(new String[]{}, Collections.emptySet(), TABLE_NAME);
-    checkIngestionStatus(new String[]{}, Collections.emptySet(), TableStatus.IngestionState.HEALTHY);
+        testRunner(new String[]{}, Set.of(), TABLE_NAME);
+    checkIngestionStatus(new String[]{}, Set.of(), TableStatus.IngestionState.HEALTHY);
     assertTrue(consumingSegmentsInfoMap._segmentToConsumingInfoMap.isEmpty());
   }
 
-  /**
-   * 2 servers, 2 partitions, 2 replicas, all CONSUMING
-   */
+  /// 2 servers, 2 partitions, 2 replicas, all CONSUMING
   @Test
   public void testHappyPath()
       throws InvalidConfigException {
@@ -263,9 +259,7 @@ public class ConsumingSegmentInfoReaderStatelessTest {
     }
   }
 
-  /**
-   * 2 servers, 2 partitions, 2 replicas. p0 consumer in NOT_CONSUMING
-   */
+  /// 2 servers, 2 partitions, 2 replicas. p0 consumer in NOT_CONSUMING
   @Test
   public void testNotConsumingState()
       throws InvalidConfigException {
@@ -293,9 +287,7 @@ public class ConsumingSegmentInfoReaderStatelessTest {
     }
   }
 
-  /**
-   * 1 servers, 2 partitions, 1 replicas. No consumer for p0. CONSUMING state in idealstate.
-   */
+  /// 1 servers, 2 partitions, 1 replicas. No consumer for p0. CONSUMING state in idealstate.
   @Test
   public void testNoConsumerButConsumingInIdealState()
       throws InvalidConfigException {
@@ -315,9 +307,7 @@ public class ConsumingSegmentInfoReaderStatelessTest {
         ConsumerState.CONSUMING.toString(), "1", "150");
   }
 
-  /**
-   * 1 servers, 2 partitions, 1 replicas. No consumer for p0. OFFLINE state in idealstate.
-   */
+  /// 1 servers, 2 partitions, 1 replicas. No consumer for p0. OFFLINE state in idealstate.
   @Test
   public void testNoConsumerOfflineInIdealState()
       throws InvalidConfigException {
@@ -338,9 +328,7 @@ public class ConsumingSegmentInfoReaderStatelessTest {
         ConsumerState.CONSUMING.toString(), "1", "150");
   }
 
-  /**
-   * 2 servers, 2 partitions, 2 replicas. server4 times out.
-   */
+  /// 2 servers, 2 partitions, 2 replicas. server4 times out.
   @Test
   public void testErrorFromServer()
       throws InvalidConfigException {
@@ -367,5 +355,52 @@ public class ConsumingSegmentInfoReaderStatelessTest {
     assertTrue(serverNames.contains(info._serverName));
     assertEquals(info._consumerState, consumerState);
     assertEquals(info._partitionOffsetInfo._currentOffsetsMap.get(partition), offset);
+    // decoderClassName from the server-side DTO must survive the controller-aggregate reader passthrough. Partition 0
+    // and 1 fixtures use different decoders, so this also catches a cross-wired or hardcoded value.
+    assertEquals(info._decoderClassName, partition.equals("0") ? DECODER_CLASS : DECODER_CLASS_ALT);
+  }
+
+  /// An older server may return a payload without the decoderClassName field; it must deserialize to null rather
+  /// than failing, preserving rolling-upgrade compatibility.
+  @Test
+  public void testDecoderClassNameMissingDeserializesToNull()
+      throws IOException {
+    SegmentConsumerInfo info = JsonUtils.stringToObject(
+        "{\"segmentName\":\"seg\",\"consumerState\":\"CONSUMING\",\"lastConsumedTimestamp\":0,"
+            + "\"partitionToOffsetMap\":{}}", SegmentConsumerInfo.class);
+    assertNull(info.getDecoderClassName());
+  }
+
+  /// The pre-decoderClassName `SegmentConsumerInfo` constructor must remain source/binary compatible for DTO builders
+  /// outside this repo, and delegate with a null decoder class name.
+  @Test
+  public void testLegacyConstructorDelegatesWithNullDecoderClassName() {
+    SegmentConsumerInfo.PartitionOffsetInfo offsetInfo =
+        new SegmentConsumerInfo.PartitionOffsetInfo(Map.of(), Map.of(), Map.of(), Map.of());
+    assertNull(new SegmentConsumerInfo("seg", "CONSUMING", 0, Map.of(), offsetInfo).getDecoderClassName());
+  }
+
+  /// Jackson must resolve exactly one creator for each DTO (`SegmentConsumerInfo` also has a legacy constructor) and
+  /// round-trip the decoder class name.
+  @Test
+  public void testDecoderClassNameJsonRoundTrip()
+      throws IOException {
+    SegmentConsumerInfo serverInfo = JsonUtils.stringToObject(JsonUtils.objectToString(
+        new SegmentConsumerInfo("seg", "CONSUMING", 0, Map.of(),
+            new SegmentConsumerInfo.PartitionOffsetInfo(Map.of(), Map.of(), Map.of(), Map.of()), DECODER_CLASS)),
+        SegmentConsumerInfo.class);
+    assertEquals(serverInfo.getDecoderClassName(), DECODER_CLASS);
+
+    ConsumingSegmentInfoReader.ConsumingSegmentInfo controllerInfo = JsonUtils.stringToObject(JsonUtils.objectToString(
+        new ConsumingSegmentInfoReader.ConsumingSegmentInfo("server0", "CONSUMING", 0, Map.of(),
+            new ConsumingSegmentInfoReader.PartitionOffsetInfo(Map.of(), Map.of(), Map.of(), Map.of()),
+            DECODER_CLASS)), ConsumingSegmentInfoReader.ConsumingSegmentInfo.class);
+    assertEquals(controllerInfo._decoderClassName, DECODER_CLASS);
+
+    // A payload from an older server (no decoderClassName) must still deserialize through the same creator.
+    ConsumingSegmentInfoReader.ConsumingSegmentInfo legacyPayload = JsonUtils.stringToObject(
+        "{\"serverName\":\"server0\",\"consumerState\":\"CONSUMING\",\"lastConsumedTimestamp\":0}",
+        ConsumingSegmentInfoReader.ConsumingSegmentInfo.class);
+    assertNull(legacyPayload._decoderClassName);
   }
 }

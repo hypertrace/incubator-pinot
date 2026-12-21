@@ -29,9 +29,10 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import javax.annotation.Nullable;
+import org.apache.avro.Schema.Field;
+import org.apache.avro.Schema.Type;
 import org.apache.avro.file.DataFileWriter;
 import org.apache.avro.generic.GenericData;
-import org.apache.avro.generic.GenericDatumWriter;
 import org.apache.pinot.spi.config.table.FieldConfig;
 import org.apache.pinot.spi.config.table.TableConfig;
 import org.apache.pinot.spi.config.table.TableType;
@@ -41,10 +42,12 @@ import org.apache.pinot.spi.utils.builder.TableConfigBuilder;
 import org.apache.pinot.util.TestUtils;
 import org.testng.annotations.Test;
 
+import static org.apache.avro.Schema.create;
+import static org.apache.avro.Schema.createUnion;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertTrue;
-import static org.testng.AssertJUnit.fail;
+import static org.testng.Assert.fail;
 
 
 @Test(suiteName = "CustomClusterIntegrationTest")
@@ -52,22 +55,17 @@ public class TextIndicesTest extends CustomDataQueryClusterIntegrationTest {
   private static final ObjectMapper OBJECT_MAPPER = new ObjectMapper();
   private static final String DEFAULT_TABLE_NAME = "TextIndicesTest";
 
+  private static final String TEXT_COLUMN_NULL_NAME = "nullable_skills";
   private static final String TEXT_COLUMN_NAME = "skills";
   private static final String TEXT_COLUMN_NAME_CASE_SENSITIVE = "skills_case_sensitive";
-  private static final String TEXT_COLUMN_NAME_NATIVE = "skills_native";
   private static final String TIME_COLUMN_NAME = "millisSinceEpoch";
   private static final int NUM_SKILLS = 28;
   private static final int NUM_MATCHING_SKILLS = 4;
   private static final int NUM_RECORDS = NUM_SKILLS * 1000;
   private static final int NUM_MATCHING_RECORDS = NUM_MATCHING_SKILLS * 1000;
-  private static final int NUM_MATCHING_RECORDS_NATIVE = 7000;
 
   private static final String TEST_TEXT_COLUMN_QUERY =
       "SELECT COUNT(*) FROM %s WHERE TEXT_MATCH(skills, '\"machine learning\" AND spark')";
-
-  private static final String TEST_TEXT_COLUMN_QUERY_NATIVE =
-      "SELECT COUNT(*) FROM %s WHERE TEXT_CONTAINS(skills_native, 'm.*') AND TEXT_CONTAINS(skills_native, "
-          + "'spark')";
 
   @Override
   public String getTimeColumnName() {
@@ -82,7 +80,7 @@ public class TextIndicesTest extends CustomDataQueryClusterIntegrationTest {
 
   @Override
   protected List<String> getNoDictionaryColumns() {
-    return List.of(TEXT_COLUMN_NAME, TEXT_COLUMN_NAME_CASE_SENSITIVE);
+    return List.of(TEXT_COLUMN_NULL_NAME, TEXT_COLUMN_NAME, TEXT_COLUMN_NAME_CASE_SENSITIVE);
   }
 
   @Override
@@ -93,6 +91,12 @@ public class TextIndicesTest extends CustomDataQueryClusterIntegrationTest {
     } catch (JsonProcessingException e) {
       throw new RuntimeException(e);
     }
+
+    FieldConfig nullableTextConfig =
+        new FieldConfig(TEXT_COLUMN_NULL_NAME, FieldConfig.EncodingType.RAW, null, null, null, null, textColumnIndexes,
+            null,
+            null);
+
     FieldConfig textColumnFieldConfig =
         new FieldConfig(TEXT_COLUMN_NAME, FieldConfig.EncodingType.RAW, null, null, null, null, textColumnIndexes, null,
             null);
@@ -113,24 +117,7 @@ public class TextIndicesTest extends CustomDataQueryClusterIntegrationTest {
     FieldConfig textColumnCaseSensitiveFieldConfig =
         new FieldConfig(TEXT_COLUMN_NAME_CASE_SENSITIVE, FieldConfig.EncodingType.RAW, null, null, null, null,
             textColumnCaseSensitiveIndexes, null, null);
-
-    ObjectNode textColumnNativeIndexes;
-    try {
-      textColumnNativeIndexes = (ObjectNode) OBJECT_MAPPER.readTree(
-          "{"
-              + "  \"text\": "
-              + "  {"
-              + "    \"fst\": \"NATIVE\""
-              + "  }"
-              + "}"
-      );
-    } catch (JsonProcessingException e) {
-      throw new RuntimeException(e);
-    }
-    FieldConfig textColumnNativeFieldConfig =
-        new FieldConfig(TEXT_COLUMN_NAME_NATIVE, FieldConfig.EncodingType.RAW, null, null, null, null,
-            textColumnNativeIndexes, null, null);
-    return Arrays.asList(textColumnFieldConfig, textColumnCaseSensitiveFieldConfig, textColumnNativeFieldConfig);
+    return Arrays.asList(nullableTextConfig, textColumnFieldConfig, textColumnCaseSensitiveFieldConfig);
   }
 
   @Override
@@ -140,10 +127,15 @@ public class TextIndicesTest extends CustomDataQueryClusterIntegrationTest {
 
   @Override
   public Schema createSchema() {
-    return new Schema.SchemaBuilder().setSchemaName(getTableName())
+    return new Schema.SchemaBuilder()
+        .setSchemaName(getTableName())
+        .setEnableColumnBasedNullHandling(true)
+        .addDimensionField(TEXT_COLUMN_NULL_NAME, FieldSpec.DataType.STRING, field -> {
+          field.setNullable(true);
+          field.setDefaultNullValue(null);
+        })
         .addSingleValueDimension(TEXT_COLUMN_NAME, FieldSpec.DataType.STRING)
         .addSingleValueDimension(TEXT_COLUMN_NAME_CASE_SENSITIVE, FieldSpec.DataType.STRING)
-        .addSingleValueDimension(TEXT_COLUMN_NAME_NATIVE, FieldSpec.DataType.STRING)
         .addDateTime(TIME_COLUMN_NAME, FieldSpec.DataType.LONG, "1:MILLISECONDS:EPOCH", "1:MILLISECONDS").build();
   }
 
@@ -167,39 +159,48 @@ public class TextIndicesTest extends CustomDataQueryClusterIntegrationTest {
     }
     assertEquals(skills.size(), NUM_SKILLS);
 
-    File avroFile = new File(_tempDir, "data.avro");
     org.apache.avro.Schema avroSchema = org.apache.avro.Schema.createRecord("myRecord", null, null, false);
-    avroSchema.setFields(Arrays.asList(new org.apache.avro.Schema.Field(TEXT_COLUMN_NAME,
-            org.apache.avro.Schema.create(org.apache.avro.Schema.Type.STRING), null, null),
-        new org.apache.avro.Schema.Field(TEXT_COLUMN_NAME_CASE_SENSITIVE,
-            org.apache.avro.Schema.create(org.apache.avro.Schema.Type.STRING), null, null),
-        new org.apache.avro.Schema.Field(TEXT_COLUMN_NAME_NATIVE,
-            org.apache.avro.Schema.create(org.apache.avro.Schema.Type.STRING), null, null),
-        new org.apache.avro.Schema.Field(TIME_COLUMN_NAME,
-            org.apache.avro.Schema.create(org.apache.avro.Schema.Type.LONG), null, null)));
-    try (DataFileWriter<GenericData.Record> fileWriter = new DataFileWriter<>(new GenericDatumWriter<>(avroSchema))) {
-      fileWriter.create(avroSchema, avroFile);
+    avroSchema.setFields(Arrays.asList(
+        new Field(TEXT_COLUMN_NULL_NAME, createUnion(create(Type.NULL), create(Type.STRING)), null, null),
+        new Field(TEXT_COLUMN_NAME,
+            create(Type.STRING), null, null),
+        new Field(TEXT_COLUMN_NAME_CASE_SENSITIVE,
+            create(Type.STRING), null, null),
+        new Field(TIME_COLUMN_NAME,
+            create(Type.LONG), null, null)));
+    try (AvroFilesAndWriters avroFilesAndWriters = createAvroFilesAndWriters(avroSchema)) {
+      List<DataFileWriter<GenericData.Record>> writers = avroFilesAndWriters.getWriters();
       for (int i = 0; i < NUM_RECORDS; i++) {
         GenericData.Record record = new GenericData.Record(avroSchema);
+        record.put(TEXT_COLUMN_NULL_NAME, i % 2 == 0 ? null : skills.get(i % NUM_SKILLS));
         record.put(TEXT_COLUMN_NAME, skills.get(i % NUM_SKILLS));
         record.put(TEXT_COLUMN_NAME_CASE_SENSITIVE, skills.get(i % NUM_SKILLS));
-        record.put(TEXT_COLUMN_NAME_NATIVE, skills.get(i % NUM_SKILLS));
         record.put(TIME_COLUMN_NAME, System.currentTimeMillis());
-        fileWriter.append(record);
+        writers.get(i % getNumAvroFiles()).append(record);
       }
+      return avroFilesAndWriters.getAvroFiles();
     }
-    return List.of(avroFile);
   }
 
   @Override
   public TableConfig createOfflineTableConfig() {
-    return new TableConfigBuilder(TableType.OFFLINE).setTableName(getTableName())
-        .setTimeColumnName(getTimeColumnName()).setSortedColumn(getSortedColumn())
-        .setInvertedIndexColumns(getInvertedIndexColumns()).setNoDictionaryColumns(getNoDictionaryColumns())
-        .setRangeIndexColumns(getRangeIndexColumns()).setBloomFilterColumns(getBloomFilterColumns())
-        .setFieldConfigList(getFieldConfigs()).setNumReplicas(getNumReplicas()).setSegmentVersion(getSegmentVersion())
-        .setLoadMode(getLoadMode()).setTaskConfig(getTaskConfig()).setIngestionConfig(getIngestionConfig())
-        .setQueryConfig(getQueryConfig()).setNullHandlingEnabled(getNullHandlingEnabled()).build();
+    return new TableConfigBuilder(TableType.OFFLINE)
+        .setTableName(getTableName())
+        .setTimeColumnName(getTimeColumnName())
+        .setSortedColumn(getSortedColumn())
+        .setInvertedIndexColumns(getInvertedIndexColumns())
+        .setNoDictionaryColumns(getNoDictionaryColumns())
+        .setRangeIndexColumns(getRangeIndexColumns())
+        .setBloomFilterColumns(getBloomFilterColumns())
+        .setFieldConfigList(getFieldConfigs())
+        .setNumReplicas(getNumReplicas())
+        .setSegmentVersion(getSegmentVersion())
+        .setLoadMode(getLoadMode())
+        .setTaskConfig(getTaskConfig())
+        .setIngestionConfig(getIngestionConfig())
+        .setQueryConfig(getQueryConfig())
+        .setNullHandlingEnabled(false)
+        .build();
   }
 
   @Test(dataProvider = "useBothQueryEngines")
@@ -224,23 +225,6 @@ public class TextIndicesTest extends CustomDataQueryClusterIntegrationTest {
         return false;
       }
     }, 10_000L, "Failed to reach expected number of matching records");
-  }
-
-  @Test(dataProvider = "useBothQueryEngines")
-  public void testTextSearchCountQueryNative(boolean useMultiStageQueryEngine)
-      throws Exception {
-    setUseMultiStageQueryEngine(useMultiStageQueryEngine);
-    // Keep posting queries until all records are consumed
-    long previousResult = 0;
-    while (getCurrentCountStarResult() < NUM_RECORDS) {
-      long result = getTextColumnQueryResult(String.format(TEST_TEXT_COLUMN_QUERY_NATIVE, getTableName()));
-      assertTrue(result >= previousResult);
-      previousResult = result;
-      Thread.sleep(100);
-    }
-
-    assertEquals(getTextColumnQueryResult(String.format(TEST_TEXT_COLUMN_QUERY_NATIVE, getTableName())),
-        NUM_MATCHING_RECORDS_NATIVE);
   }
 
   @Test(dataProvider = "useBothQueryEngines")

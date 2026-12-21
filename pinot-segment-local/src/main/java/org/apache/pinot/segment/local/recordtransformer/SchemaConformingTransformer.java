@@ -29,13 +29,14 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
-import javax.annotation.Nonnull;
 import javax.annotation.Nullable;
 import org.apache.pinot.common.metrics.ServerGauge;
 import org.apache.pinot.common.metrics.ServerMeter;
 import org.apache.pinot.common.metrics.ServerMetrics;
+import org.apache.pinot.common.utils.ThrottledLogger;
 import org.apache.pinot.segment.local.utils.Base64Utils;
 import org.apache.pinot.spi.config.table.TableConfig;
+import org.apache.pinot.spi.config.table.ingestion.IngestionConfig;
 import org.apache.pinot.spi.config.table.ingestion.SchemaConformingTransformerConfig;
 import org.apache.pinot.spi.data.DimensionFieldSpec;
 import org.apache.pinot.spi.data.FieldSpec;
@@ -46,117 +47,118 @@ import org.apache.pinot.spi.metrics.PinotMeter;
 import org.apache.pinot.spi.recordtransformer.RecordTransformer;
 import org.apache.pinot.spi.stream.StreamDataDecoderImpl;
 import org.apache.pinot.spi.utils.JsonUtils;
+import org.apache.pinot.spi.utils.Utf8Utils;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 
-/**
- * This transformer transforms records with varied structures so that they can be stored in a Pinot table.
- * Since the records do not have uniform structure, it is impractical to store each field in its own table column.
- * In high level, if a field exists in the table schema, this transformer puts the value to the corresponding column.
- * For those fields which do not exist in the table schema, it stores them in a type of catchall field in a json map.
- * For example, consider this record:
- * <pre>
- * {
- *   "a": 1,
- *   "b": "2",
- *   "c": {
- *     "d": 3,
- *     "x": {
- *       "y": 9,
- *     }
- *   }
- * }
- * </pre>
- * And let's say the table's schema is:
- * <ul>
- *   <li>a</li>
- *   <li>c</li>
- *   <li>c.d</li>
- * </ul>
- * <p>
- * The record would be transformed into the following (refer to {@link SchemaConformingTransformerConfig} for
- * default constant values) where json_data is the catch-all field:
- * <pre>
- * {
- *   "a": 1,
- *   "c.d": 3,
- *   "json_data": {
- *     "b": "2",
- *     "c": {
- *       "x": {
- *         "y": 9
- *       }
- *     }
- *   }
- * }
- * Apart from the basic transformation above, this transformer today also does the following additional tasks (which in
- * future can be decoupled from this transformer):
- *    1. Put all field + value pair in a special column "_mergedTextIndex" to facilitate full text indexing and search.
- *    This extra step can be enabled via mergedTextIndexFieldSpec.
- *    2. Allow users to tag certain fields in the input record not to be included in the catch-all field.
- * </pre>
- * <p>
- */
+/// This transformer transforms records with varied structures so that they can be stored in a Pinot table.
+/// Since the records do not have uniform structure, it is impractical to store each field in its own table column.
+/// In high level, if a field exists in the table schema, this transformer puts the value to the corresponding column.
+/// For those fields which do not exist in the table schema, it stores them in a type of catchall field in a json map.
+/// For example, consider this record:
+///
+/// ```
+/// {
+///   "a": 1,
+///   "b": "2",
+///   "c": {
+///     "d": 3,
+///     "x": {
+///       "y": 9,
+///     }
+///   }
+/// }
+/// ```
+///
+/// And let's say the table's schema is:
+///
+/// - a
+/// - c
+/// - c.d
+///
+/// The record would be transformed into the following (refer to [SchemaConformingTransformerConfig] for
+/// default constant values) where json_data is the catch-all field:
+///
+/// ```
+/// {
+///   "a": 1,
+///   "c.d": 3,
+///   "json_data": {
+///     "b": "2",
+///     "c": {
+///       "x": {
+///         "y": 9
+///       }
+///     }
+///   }
+/// }
+/// Apart from the basic transformation above, this transformer today also does the following additional tasks (which in
+/// future can be decoupled from this transformer):
+///    1. Put all field + value pair in a special column "_mergedTextIndex" to facilitate full text indexing and search.
+///    This extra step can be enabled via mergedTextIndexFieldSpec.
+///    2. Allow users to tag certain fields in the input record not to be included in the catch-all field.
+/// ```
 public class SchemaConformingTransformer implements RecordTransformer {
   private static final Logger _logger = LoggerFactory.getLogger(SchemaConformingTransformer.class);
   private static final int MAXIMUM_LUCENE_DOCUMENT_SIZE = 32766;
-  private static final List<String> MERGED_TEXT_INDEX_SUFFIX_TO_EXCLUDE = Arrays.asList("_logtype", "_dictionaryVars",
-      "_encodedVars");
+  private static final List<String> MERGED_TEXT_INDEX_SUFFIX_TO_EXCLUDE =
+      List.of("_logtype", "_dictionaryVars", "_encodedVars");
 
-  private final boolean _continueOnError;
+  private final String _tableName;
+  private final SchemaConformingTransformerConfig _transformerConfig;
   private final DataType _indexableExtrasFieldType;
   private final DataType _unindexableExtrasFieldType;
   private final DimensionFieldSpec _mergedTextIndexFieldSpec;
-  private final SchemaConformingTransformerConfig _transformerConfig;
-  @Nullable
-  ServerMetrics _serverMetrics = null;
-  private SchemaTreeNode _schemaTree;
-  @Nullable
-  private PinotMeter _realtimeMergedTextIndexTruncatedDocumentSizeMeter = null;
-  private String _tableName;
-  private int _jsonKeyValueSeparatorByteCount;
-  private long _mergedTextIndexDocumentBytesCount = 0L;
-  private long _mergedTextIndexDocumentCount = 0L;
-  private GenericRow _reusedOutputRecord = new GenericRow();
-  private Map<String, Object> _reusedMergedTextIndexMap = new HashMap<>();
-  private Map<String, Object> _reusedIndexableExtras = new HashMap<>();
-  private Map<String, Object> _reusedUnindexableExtras = new HashMap<>();
+  private final SchemaTreeNode _schemaTree;
+  private final int _jsonKeyValueSeparatorByteCount;
+  private final boolean _continueOnError;
+  private final ServerMetrics _serverMetrics;
+  private final ThrottledLogger _throttledLogger;
 
-  public SchemaConformingTransformer(TableConfig tableConfig, Schema schema) {
-    if (null == tableConfig.getIngestionConfig() || null == tableConfig.getIngestionConfig()
-        .getSchemaConformingTransformerConfig()) {
-      _continueOnError = false;
-      _transformerConfig = null;
-      _indexableExtrasFieldType = null;
-      _unindexableExtrasFieldType = null;
-      _mergedTextIndexFieldSpec = null;
-      return;
-    }
+  private final GenericRow _reusedOutputRecord = new GenericRow();
+  private final Map<String, Object> _reusedMergedTextIndexMap = new HashMap<>();
+  private final Map<String, Object> _reusedIndexableExtras = new HashMap<>();
+  private final Map<String, Object> _reusedUnindexableExtras = new HashMap<>();
 
-    _continueOnError = tableConfig.getIngestionConfig().isContinueOnError();
-    _transformerConfig = tableConfig.getIngestionConfig().getSchemaConformingTransformerConfig();
+  @Nullable
+  private PinotMeter _realtimeMergedTextIndexTruncatedDocumentSizeMeter;
+  private long _mergedTextIndexDocumentBytesCount;
+  private long _mergedTextIndexDocumentCount;
+
+  private SchemaConformingTransformer(TableConfig tableConfig, Schema schema) {
+    _tableName = tableConfig.getTableName();
+    IngestionConfig ingestionConfig = tableConfig.getIngestionConfig();
+    assert ingestionConfig != null;
+    _transformerConfig = ingestionConfig.getSchemaConformingTransformerConfig();
+    assert _transformerConfig != null;
     String indexableExtrasFieldName = _transformerConfig.getIndexableExtrasField();
     _indexableExtrasFieldType =
-        indexableExtrasFieldName == null ? null : getAndValidateExtrasFieldType(schema,
-            indexableExtrasFieldName);
+        indexableExtrasFieldName != null ? getAndValidateExtrasFieldType(schema, indexableExtrasFieldName) : null;
     String unindexableExtrasFieldName = _transformerConfig.getUnindexableExtrasField();
     _unindexableExtrasFieldType =
-        unindexableExtrasFieldName == null ? null : getAndValidateExtrasFieldType(schema,
-            unindexableExtrasFieldName);
+        unindexableExtrasFieldName != null ? getAndValidateExtrasFieldType(schema, unindexableExtrasFieldName) : null;
     _mergedTextIndexFieldSpec = schema.getDimensionSpec(_transformerConfig.getMergedTextIndexField());
-    _tableName = tableConfig.getTableName();
     _schemaTree = validateSchemaAndCreateTree(schema, _transformerConfig);
+    _jsonKeyValueSeparatorByteCount = Utf8Utils.encodedLength(_transformerConfig.getJsonKeyValueSeparator());
+    _continueOnError = ingestionConfig.isContinueOnError();
     _serverMetrics = ServerMetrics.get();
-    _jsonKeyValueSeparatorByteCount = _transformerConfig.getJsonKeyValueSeparator()
-        .getBytes(java.nio.charset.StandardCharsets.UTF_8).length;
+    _throttledLogger = new ThrottledLogger(_logger, ingestionConfig);
   }
 
-  /**
-   * Validates the schema against the given transformer's configuration.
-   */
-  public static void validateSchema(@Nonnull Schema schema,
-      @Nonnull SchemaConformingTransformerConfig transformerConfig) {
+  /// Returns a [ComplexTypeTransformer] if it is defined in the table config, `null` otherwise.
+  @Nullable
+  public static SchemaConformingTransformer create(TableConfig tableConfig, Schema schema) {
+    IngestionConfig ingestionConfig = tableConfig.getIngestionConfig();
+    if (ingestionConfig != null && ingestionConfig.getSchemaConformingTransformerConfig() != null) {
+      return new SchemaConformingTransformer(tableConfig, schema);
+    } else {
+      return null;
+    }
+  }
+
+  /// Validates the schema against the given transformer's configuration.
+  public static void validateSchema(Schema schema, SchemaConformingTransformerConfig transformerConfig) {
     validateSchemaFieldNames(schema.getPhysicalColumnNames(), transformerConfig);
 
     String indexableExtrasFieldName = transformerConfig.getIndexableExtrasField();
@@ -176,8 +178,7 @@ public class SchemaConformingTransformer implements RecordTransformer {
     }
     Set<String> preserveFieldNames = transformerConfig.getFieldPathsToPreserveInput();
     for (String preserveFieldName : preserveFieldNames) {
-      Preconditions.checkState(
-          columnNameToJsonKeyPathMap.containsValue(preserveFieldName)
+      Preconditions.checkState(columnNameToJsonKeyPathMap.containsValue(preserveFieldName)
               || schema.getFieldSpecFor(preserveFieldName) != null,
           "Preserved path '%s' doesn't exist in columnNameToJsonKeyPathMap or schema", preserveFieldName);
     }
@@ -185,20 +186,16 @@ public class SchemaConformingTransformer implements RecordTransformer {
     validateSchemaAndCreateTree(schema, transformerConfig);
   }
 
-  /**
-   * Heuristic filter to detect whether a byte array is longer than a specified length and contains only base64
-   * characters so that we treat it as encoded binary data.
-   * @param bytes array to check
-   * @param minLength byte array shorter than this length will not be treated as encoded binary data
-   * @return true if the input bytes is base64 encoded binary data by the heuristic above, false otherwise
-   */
+  /// Heuristic filter to detect whether a byte array is longer than a specified length and contains only base64
+  /// characters so that we treat it as encoded binary data.
+  /// @param bytes array to check
+  /// @param minLength byte array shorter than this length will not be treated as encoded binary data
+  /// @return true if the input bytes is base64 encoded binary data by the heuristic above, false otherwise
   public static boolean base64ValueFilter(final byte[] bytes, int minLength) {
     return bytes.length >= minLength && Base64Utils.isBase64IgnoreTrailingPeriods(bytes);
   }
 
-  /**
-   * Validates that none of the schema fields have names that conflict with the transformer's configuration.
-   */
+  /// Validates that none of the schema fields have names that conflict with the transformer's configuration.
   private static void validateSchemaFieldNames(Set<String> schemaFields,
       SchemaConformingTransformerConfig transformerConfig) {
     // Validate that none of the columns in the schema end with unindexableFieldSuffix
@@ -219,17 +216,14 @@ public class SchemaConformingTransformer implements RecordTransformer {
     }
   }
 
-  /**
-   * Validates the schema with a {@link SchemaConformingTransformerConfig} instance and creates a tree representing
-   * the fields in the schema to be used when transforming input records. Refer to {@link SchemaTreeNode} for details.
-   * @throws IllegalArgumentException if schema validation fails in:
-   * <ul>
-   *   <li>One of the fields in the schema has a name which when interpreted as a JSON path, corresponds to an object
-   *   with an empty sub-key. E.g., the field name "a..b" corresponds to the JSON {"a": {"": {"b": ...}}}</li>
-   * </ul>
-   */
-  private static SchemaTreeNode validateSchemaAndCreateTree(@Nonnull Schema schema,
-      @Nonnull SchemaConformingTransformerConfig transformerConfig)
+  /// Validates the schema with a [SchemaConformingTransformerConfig] instance and creates a tree representing
+  /// the fields in the schema to be used when transforming input records. Refer to [SchemaTreeNode] for details.
+  /// @throws IllegalArgumentException if schema validation fails in:
+  ///
+  /// - One of the fields in the schema has a name which when interpreted as a JSON path, corresponds to an object
+  ///   with an empty sub-key. E.g., the field name "a..b" corresponds to the JSON {"a": {"": {"b": ...}}}
+  private static SchemaTreeNode validateSchemaAndCreateTree(Schema schema,
+      SchemaConformingTransformerConfig transformerConfig)
       throws IllegalArgumentException {
     Set<String> schemaFields = schema.getPhysicalColumnNames();
     Map<String, String> jsonKeyPathToColumnNameMap = new HashMap<>();
@@ -263,10 +257,8 @@ public class SchemaConformingTransformer implements RecordTransformer {
     return rootNode;
   }
 
-  /**
-   * @return The field type for the given extras field
-   */
-  private static DataType getAndValidateExtrasFieldType(Schema schema, @Nonnull String extrasFieldName) {
+  /// @return The field type for the given extras field
+  private static DataType getAndValidateExtrasFieldType(Schema schema, String extrasFieldName) {
     FieldSpec fieldSpec = schema.getFieldSpecFor(extrasFieldName);
     Preconditions.checkState(null != fieldSpec, "Field '%s' doesn't exist in schema", extrasFieldName);
     DataType fieldDataType = fieldSpec.getDataType();
@@ -275,13 +267,11 @@ public class SchemaConformingTransformer implements RecordTransformer {
     return fieldDataType;
   }
 
-  /**
-   * Given a JSON path (e.g. "k1.k2.k3"), returns all the sub-keys (e.g. ["k1", "k2", "k3"])
-   * @param key The complete key
-   * @param firstKeySeparatorIdx The index of the first key separator in {@code key}
-   * @param subKeys Returns the sub-keys
-   * @throws IllegalArgumentException if any sub-key is empty
-   */
+  /// Given a JSON path (e.g. "k1.k2.k3"), returns all the sub-keys (e.g. \["k1", "k2", "k3"\])
+  /// @param key The complete key
+  /// @param firstKeySeparatorIdx The index of the first key separator in `key`
+  /// @param subKeys Returns the sub-keys
+  /// @throws IllegalArgumentException if any sub-key is empty
   private static void getAndValidateSubKeys(String key, int firstKeySeparatorIdx, List<String> subKeys)
       throws IllegalArgumentException {
     int subKeyBeginIdx = 0;
@@ -312,112 +302,129 @@ public class SchemaConformingTransformer implements RecordTransformer {
   }
 
   @Override
-  public boolean isNoOp() {
-    return null == _transformerConfig;
+  public List<GenericRow> transform(List<GenericRow> records) {
+    int numRecords = records.size();
+    if (numRecords == 0) {
+      return records;
+    }
+    // Reuse fields for single record transformation
+    if (numRecords == 1) {
+      _reusedOutputRecord.clear();
+      _reusedMergedTextIndexMap.clear();
+      _reusedIndexableExtras.clear();
+      _reusedUnindexableExtras.clear();
+      processRecord(records.get(0), _reusedOutputRecord, _reusedMergedTextIndexMap, _reusedIndexableExtras,
+          _reusedUnindexableExtras);
+      return List.of(_reusedOutputRecord);
+    }
+    List<GenericRow> outputRecords = new ArrayList<>(numRecords);
+    for (int i = 0; i < numRecords; i++) {
+      GenericRow outputRecord = new GenericRow();
+      Map<String, Object> mergedTextIndexMap = new HashMap<>();
+      Map<String, Object> indexableExtras = new HashMap<>();
+      Map<String, Object> unindexableExtras = new HashMap<>();
+      processRecord(records.get(i), outputRecord, mergedTextIndexMap, indexableExtras, unindexableExtras);
+      outputRecords.add(outputRecord);
+    }
+    return outputRecords;
   }
 
-  @Nullable
-  @Override
-  public GenericRow transform(GenericRow record) {
-    _reusedOutputRecord.clear();
-    _reusedMergedTextIndexMap.clear();
-    _reusedIndexableExtras.clear();
-    _reusedUnindexableExtras.clear();
-
+  private void processRecord(GenericRow record, GenericRow outputRecord, Map<String, Object> mergedTextIndexMap,
+      Map<String, Object> indexableExtras, Map<String, Object> unindexableExtras) {
     try {
+      if (record.isIncomplete()) {
+        outputRecord.markIncomplete();
+      }
+
       List<String> jsonPath = new ArrayList<>();
       for (Map.Entry<String, Object> recordEntry : record.getFieldToValueMap().entrySet()) {
         String recordKey = recordEntry.getKey();
         Object recordValue = recordEntry.getValue();
         jsonPath.add(recordKey);
-        processField(_schemaTree, jsonPath, recordValue, true, _reusedOutputRecord,
-            _reusedMergedTextIndexMap, _reusedIndexableExtras, _reusedUnindexableExtras);
+        processField(_schemaTree, jsonPath, recordValue, true, outputRecord, mergedTextIndexMap, indexableExtras,
+            unindexableExtras);
         jsonPath.remove(jsonPath.size() - 1);
       }
 
-      putExtrasField(_transformerConfig.getIndexableExtrasField(), _indexableExtrasFieldType,
-          _reusedIndexableExtras, _reusedOutputRecord);
-      putExtrasField(_transformerConfig.getUnindexableExtrasField(), _unindexableExtrasFieldType,
-          _reusedUnindexableExtras, _reusedOutputRecord);
+      putExtrasField(_transformerConfig.getIndexableExtrasField(), _indexableExtrasFieldType, indexableExtras,
+          outputRecord);
+      putExtrasField(_transformerConfig.getUnindexableExtrasField(), _unindexableExtrasFieldType, unindexableExtras,
+          outputRecord);
 
       // Generate merged text index. This optional step puts all field + value pairs in the input record in a special
       // column "_mergedTextIndex" to perform full text indexing and search.
-      if (null != _mergedTextIndexFieldSpec && !_reusedMergedTextIndexMap.isEmpty()) {
-        List<String> luceneDocuments = getLuceneDocumentsFromMergedTextIndexMap(_reusedMergedTextIndexMap);
+      if (_mergedTextIndexFieldSpec != null && !mergedTextIndexMap.isEmpty()) {
+        List<String> luceneDocuments = getLuceneDocumentsFromMergedTextIndexMap(mergedTextIndexMap);
         if (_mergedTextIndexFieldSpec.isSingleValueField()) {
-          _reusedOutputRecord.putValue(_mergedTextIndexFieldSpec.getName(), String.join(" ", luceneDocuments));
+          outputRecord.putValue(_mergedTextIndexFieldSpec.getName(), String.join(" ", luceneDocuments));
         } else {
-          _reusedOutputRecord.putValue(_mergedTextIndexFieldSpec.getName(), luceneDocuments);
+          outputRecord.putValue(_mergedTextIndexFieldSpec.getName(), luceneDocuments);
         }
       }
     } catch (Exception e) {
       if (!_continueOnError) {
         throw e;
       }
-      _logger.error("Couldn't transform record: {}", record.toString(), e);
-      _reusedOutputRecord.putValue(GenericRow.INCOMPLETE_RECORD_KEY, true);
+      _throttledLogger.warn("Couldn't transform record", e);
+      outputRecord.markIncomplete();
     }
-
-    return _reusedOutputRecord;
   }
 
-  /**
-   * The method traverses the record and schema tree at the same time. It would check the specs of record key/value
-   * pairs with the corresponding schema tree node and {#link SchemaConformingTransformerConfig}. Finally drop or put
-   * them into the output record with the following logics:
-   * Taking example:
-   * {
-   *   "a": 1,
-   *   "b": {
-   *     "c": 2,
-   *     "d": 3,
-   *     "d_noIdx": 4
-   *   }
-   *   "b_noIdx": {
-   *     "c": 5,
-   *     "d": 6,
-   *   }
-   * }
-   * with column "a", "b", "b.c" in schema
-   * There are two types of output:
-   *  - flattened keys with values, e.g.,
-   *    - keyPath as column and value as leaf node, e.g., "a": 1, "b.c": 2. However, "b" is not a leaf node, so it would
-   *    be skipped
-   *    - __mergedTestIdx storing ["1:a", "2:b.c", "3:b.d"] as a string array
-   *  - structured Json format, e.g.,
-   *    - indexableFields/json_data: {"a": 1, "b": {"c": 2, "d": 3}}
-   *    - unindexableFields/json_data_noIdx: {"b": {"d_noIdx": 4} ,"b_noIdx": {"c": 5, "d": 6}}
-   * Expected behavior:
-   *  - If the current key is special, it would be added to the outputRecord and skip subtree
-   *  - If the keyJsonPath is in fieldPathsToDrop, it and its subtree would be skipped
-   *  - At leaf node (base case in recursion):
-   *    - Parse keyPath and value and add as flattened result to outputRecord
-   *    - Return structured fields as ExtraFieldsContainer
-   *   (leaf node is defined as node not as "Map" type. Leaf node is possible to be collection of or array of "Map". But
-   *   for simplicity, we still treat it as leaf node and do not traverse its children)
-   *  - For non-leaf node
-   *    - Construct ExtraFieldsContainer based on children's result and return
-   *
-   * @param parentNode The parent node in the schema tree which might or might not has a child with the given key. If
-   *                  parentNode is null, it means the current key is out of the schema tree.
-   * @param jsonPath The key json path split by "."
-   * @param value The value of the current field
-   * @param isIndexable Whether the current field is indexable
-   * @param outputRecord The output record updated during traverse
-   * @param mergedTextIndexMap The merged text index map updated during traverse
-   * @return ExtraFieldsContainer carries the indexable and unindexable fields of the current node as well as its
-   * subtree
-   */
-  private void processField(SchemaTreeNode parentNode, List<String> jsonPath, Object value,
-      boolean isIndexable, GenericRow outputRecord, Map<String, Object> mergedTextIndexMap,
-      Map<String, Object> indexableExtras, Map<String, Object> unindexableExtras) {
+  /// The method traverses the record and schema tree at the same time. It would check the specs of record key/value
+  /// pairs with the corresponding schema tree node and {#link SchemaConformingTransformerConfig}. Finally drop or put
+  /// them into the output record with the following logics:
+  /// Taking example:
+  /// {
+  ///   "a": 1,
+  ///   "b": {
+  ///     "c": 2,
+  ///     "d": 3,
+  ///     "d_noIdx": 4
+  ///   }
+  ///   "b_noIdx": {
+  ///     "c": 5,
+  ///     "d": 6,
+  ///   }
+  /// }
+  /// with column "a", "b", "b.c" in schema
+  /// There are two types of output:
+  ///  - flattened keys with values, e.g.,
+  ///    - keyPath as column and value as leaf node, e.g., "a": 1, "b.c": 2. However, "b" is not a leaf node, so it
+  ///    would be skipped
+  ///    - \_\_mergedTestIdx storing \["1:a", "2:b.c", "3:b.d"\] as a string array
+  ///  - structured Json format, e.g.,
+  ///    - indexableFields/json_data: {"a": 1, "b": {"c": 2, "d": 3}}
+  ///    - unindexableFields/json_data_noIdx: {"b": {"d_noIdx": 4} ,"b_noIdx": {"c": 5, "d": 6}}
+  /// Expected behavior:
+  ///  - If the current key is special, it would be added to the outputRecord and skip subtree
+  ///  - If the keyJsonPath is in fieldPathsToDrop, it and its subtree would be skipped
+  ///  - At leaf node (base case in recursion):
+  ///    - Parse keyPath and value and add as flattened result to outputRecord
+  ///    - Return structured fields as ExtraFieldsContainer
+  ///   (leaf node is defined as node not as "Map" type. Leaf node is possible to be collection of or array of "Map".
+  ///   But for simplicity, we still treat it as leaf node and do not traverse its children)
+  ///  - For non-leaf node
+  ///    - Construct ExtraFieldsContainer based on children's result and return
+  ///
+  /// @param parentNode The parent node in the schema tree which might or might not has a child with the given key. If
+  ///                  parentNode is null, it means the current key is out of the schema tree.
+  /// @param jsonPath The key json path split by "."
+  /// @param value The value of the current field
+  /// @param isIndexable Whether the current field is indexable
+  /// @param outputRecord The output record updated during traverse
+  /// @param mergedTextIndexMap The merged text index map updated during traverse
+  /// @return ExtraFieldsContainer carries the indexable and unindexable fields of the current node as well as its
+  /// subtree
+  private void processField(SchemaTreeNode parentNode, List<String> jsonPath, Object value, boolean isIndexable,
+      GenericRow outputRecord, Map<String, Object> mergedTextIndexMap, Map<String, Object> indexableExtras,
+      Map<String, Object> unindexableExtras) {
     // Common variables
     boolean storeIndexableExtras = _transformerConfig.getIndexableExtrasField() != null;
     boolean storeUnindexableExtras = _transformerConfig.getUnindexableExtrasField() != null;
     String key = jsonPath.get(jsonPath.size() - 1);
 
     // Base case
-    if (StreamDataDecoderImpl.isSpecialKeyType(key) || GenericRow.isSpecialKeyType(key)) {
+    if (StreamDataDecoderImpl.isSpecialKeyType(key)) {
       outputRecord.putValue(key, value);
       return;
     }
@@ -489,13 +496,11 @@ public class SchemaConformingTransformer implements RecordTransformer {
     }
   }
 
-  /**
-   * Generate a Lucene document based on the provided key-value pair.
-   * The index document follows this format: "val" + jsonKeyValueSeparator + "key".
-   * @param kv                               used to generate text index documents
-   * @param indexDocuments                   a list to store the generated index documents
-   * @param mergedTextIndexDocumentMaxLength which we enforce via truncation during document generation
-   */
+  /// Generate a Lucene document based on the provided key-value pair.
+  /// The index document follows this format: "val" + jsonKeyValueSeparator + "key".
+  /// @param kv                               used to generate text index documents
+  /// @param indexDocuments                   a list to store the generated index documents
+  /// @param mergedTextIndexDocumentMaxLength which we enforce via truncation during document generation
   public void generateTextIndexLuceneDocument(Map.Entry<String, Object> kv, List<String> indexDocuments,
       Integer mergedTextIndexDocumentMaxLength) {
     String key = kv.getKey();
@@ -546,8 +551,8 @@ public class SchemaConformingTransformer implements RecordTransformer {
     // of ":" or the specified Json key value separator character
     int valueTruncationLength = mergedTextIndexDocumentMaxLength - _jsonKeyValueSeparatorByteCount - key.length();
     if (val.length() > valueTruncationLength) {
-      _realtimeMergedTextIndexTruncatedDocumentSizeMeter = _serverMetrics
-          .addMeteredTableValue(_tableName, ServerMeter.REALTIME_MERGED_TEXT_IDX_TRUNCATED_DOCUMENT_SIZE,
+      _realtimeMergedTextIndexTruncatedDocumentSizeMeter =
+          _serverMetrics.addMeteredTableValue(_tableName, ServerMeter.REALTIME_MERGED_TEXT_IDX_TRUNCATED_DOCUMENT_SIZE,
               key.length() + _jsonKeyValueSeparatorByteCount + val.length(),
               _realtimeMergedTextIndexTruncatedDocumentSizeMeter);
       val = val.substring(0, valueTruncationLength);
@@ -577,9 +582,7 @@ public class SchemaConformingTransformer implements RecordTransformer {
     }
   }
 
-  /**
-   * Converts (if necessary) and adds the given extras field to the output record
-   */
+  /// Converts (if necessary) and adds the given extras field to the output record
   private void putExtrasField(String fieldName, DataType fieldType, Map<String, Object> field,
       GenericRow outputRecord) {
     if (null == field || field.isEmpty()) {
@@ -603,20 +606,20 @@ public class SchemaConformingTransformer implements RecordTransformer {
   }
 
   private List<String> getLuceneDocumentsFromMergedTextIndexMap(Map<String, Object> mergedTextIndexMap) {
-    final Integer mergedTextIndexDocumentMaxLength = _transformerConfig.getMergedTextIndexDocumentMaxLength();
-    final @Nullable
+    Integer mergedTextIndexDocumentMaxLength = _transformerConfig.getMergedTextIndexDocumentMaxLength();
     List<String> luceneDocuments = new ArrayList<>();
-    mergedTextIndexMap.entrySet().stream()
+    mergedTextIndexMap.entrySet()
+        .stream()
         .filter(kv -> null != kv.getKey() && null != kv.getValue())
         .filter(kv -> !_transformerConfig.getMergedTextIndexPathToExclude().contains(kv.getKey()))
         .filter(kv -> !base64ValueFilter(kv.getValue().toString().getBytes(),
             _transformerConfig.getMergedTextIndexBinaryDocumentDetectionMinLength()))
         .filter(kv -> _transformerConfig.getMergedTextIndexPrefixToExclude().stream()
             .noneMatch(prefix -> kv.getKey().startsWith(prefix)))
-        .filter(kv -> !MERGED_TEXT_INDEX_SUFFIX_TO_EXCLUDE.stream()
-            .anyMatch(suffix -> kv.getKey().endsWith(suffix))).forEach(kv -> {
-      generateTextIndexLuceneDocument(kv, luceneDocuments, mergedTextIndexDocumentMaxLength);
-    });
+        .filter(kv -> !MERGED_TEXT_INDEX_SUFFIX_TO_EXCLUDE.stream().anyMatch(suffix -> kv.getKey().endsWith(suffix)))
+        .forEach(kv -> {
+          generateTextIndexLuceneDocument(kv, luceneDocuments, mergedTextIndexDocumentMaxLength);
+        });
     return luceneDocuments;
   }
 
@@ -639,33 +642,30 @@ public class SchemaConformingTransformer implements RecordTransformer {
           + _transformerConfig.getJsonKeyValueSeparator() + key
           + _transformerConfig.getMergedTextIndexEndOfDocAnchor());
     } else {
-      documents.add(_transformerConfig.getMergedTextIndexBeginOfDocAnchor() + key
-          + _transformerConfig.getJsonKeyValueSeparator() + value
-          + _transformerConfig.getMergedTextIndexEndOfDocAnchor());
+      documents.add(
+          _transformerConfig.getMergedTextIndexBeginOfDocAnchor() + key + _transformerConfig.getJsonKeyValueSeparator()
+              + value + _transformerConfig.getMergedTextIndexEndOfDocAnchor());
     }
   }
 }
 
-/**
- * SchemaTreeNode represents the tree node when we construct the schema tree. The node could be either leaf node or
- * non-leaf node. Both types of node could hold the volumn as a column in the schema.
- * For example, the schema with columns a, b, c, d.e, d.f, x.y, x.y.z, x.y.w will have the following tree structure:
- * root -- a*
- *      -- b*
- *      -- c*
- *      -- d -- e*
- *           -- f*
- *      -- x* -- y* -- z*
- *                  -- w*
- * where node with "*" could represent a valid column in the schema.
- */
+/// SchemaTreeNode represents the tree node when we construct the schema tree. The node could be either leaf node or
+/// non-leaf node. Both types of node could hold the volumn as a column in the schema.
+/// For example, the schema with columns a, b, c, d.e, d.f, x.y, x.y.z, x.y.w will have the following tree structure:
+/// root -- a\*
+///      -- b\*
+///      -- c\*
+///      -- d -- e\*
+///           -- f\*
+///      -- x\* -- y\* -- z\*
+///                  -- w\*
+/// where node with "\*" could represent a valid column in the schema.
 class SchemaTreeNode {
   private boolean _isColumn;
   private final Map<String, SchemaTreeNode> _children;
   // Taking the example of key "x.y.z", the keyName will be "z" and the parentPath will be "x.y"
   // Root node would have keyName as "" and parentPath as null
   // Root node's children will have keyName as the first level key and parentPath as ""
-  @Nonnull
   private final String _keyName;
   @Nullable
   private String _columnName;
@@ -698,12 +698,10 @@ class SchemaTreeNode {
     return _children.containsKey(key);
   }
 
-  /**
-   * If does not have the child node, add a child node to the current node and return the child node.
-   * If the child node already exists, return the existing child node.
-   * @param key
-   * @return
-   */
+  /// If does not have the child node, add a child node to the current node and return the child node.
+  /// If the child node already exists, return the existing child node.
+  /// @param key
+  /// @return
   public SchemaTreeNode getAndCreateChild(String key, Schema schema) {
     SchemaTreeNode child = _children.get(key);
     if (child == null) {

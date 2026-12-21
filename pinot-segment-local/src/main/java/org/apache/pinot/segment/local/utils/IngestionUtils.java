@@ -32,9 +32,9 @@ import org.apache.commons.lang3.StringUtils;
 import org.apache.pinot.common.auth.AuthProviderUtils;
 import org.apache.pinot.common.request.context.ExpressionContext;
 import org.apache.pinot.common.request.context.RequestContextUtils;
-import org.apache.pinot.segment.local.recordtransformer.ComplexTypeTransformer;
+import org.apache.pinot.segment.local.recordtransformer.RecordTransformerUtils;
 import org.apache.pinot.segment.local.segment.creator.TransformPipeline;
-import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriverImpl;
+import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriver;
 import org.apache.pinot.segment.spi.creator.SegmentGeneratorConfig;
 import org.apache.pinot.segment.spi.creator.name.FixedSegmentNameGenerator;
 import org.apache.pinot.segment.spi.creator.name.NormalizedDateSegmentNameGenerator;
@@ -45,13 +45,10 @@ import org.apache.pinot.spi.auth.AuthProvider;
 import org.apache.pinot.spi.config.table.TableConfig;
 import org.apache.pinot.spi.config.table.ingestion.AggregationConfig;
 import org.apache.pinot.spi.config.table.ingestion.BatchIngestionConfig;
-import org.apache.pinot.spi.config.table.ingestion.ComplexTypeConfig;
 import org.apache.pinot.spi.config.table.ingestion.IngestionConfig;
 import org.apache.pinot.spi.data.DateTimeFieldSpec;
 import org.apache.pinot.spi.data.DateTimeFormatSpec;
 import org.apache.pinot.spi.data.Schema;
-import org.apache.pinot.spi.data.readers.GenericRow;
-import org.apache.pinot.spi.data.readers.RecordExtractor;
 import org.apache.pinot.spi.data.readers.RecordReaderFactory;
 import org.apache.pinot.spi.env.PinotConfiguration;
 import org.apache.pinot.spi.filesystem.LocalPinotFS;
@@ -69,9 +66,7 @@ import org.apache.pinot.spi.utils.retry.AttemptsExceededException;
 import org.apache.pinot.spi.utils.retry.RetriableOperationException;
 
 
-/**
- * Helper methods for ingestion
- */
+/// Helper methods for ingestion
 public final class IngestionUtils {
 
   private static final PinotFS LOCAL_PINOT_FS = new LocalPinotFS();
@@ -79,13 +74,11 @@ public final class IngestionUtils {
   private IngestionUtils() {
   }
 
-  /**
-   * Create {@link SegmentGeneratorConfig} using tableConfig and schema.
-   * All properties are taken from the 1st Map in tableConfig -> ingestionConfig -> batchIngestionConfig ->
-   * batchConfigMaps
-   * @param tableConfig tableConfig with the batchConfigMap set
-   * @param schema pinot schema
-   */
+  /// Create [SegmentGeneratorConfig] using tableConfig and schema.
+  /// All properties are taken from the 1st Map in tableConfig -> ingestionConfig -> batchIngestionConfig ->
+  /// batchConfigMaps
+  /// @param tableConfig tableConfig with the batchConfigMap set
+  /// @param schema pinot schema
   public static SegmentGeneratorConfig generateSegmentGeneratorConfig(TableConfig tableConfig, Schema schema)
       throws IOException, ClassNotFoundException {
     Preconditions.checkNotNull(tableConfig.getIngestionConfig(),
@@ -98,10 +91,8 @@ public final class IngestionUtils {
         tableConfig.getIngestionConfig().getBatchIngestionConfig());
   }
 
-  /**
-   * Create {@link SegmentGeneratorConfig} using tableConfig, schema and batchIngestionConfig.
-   * The provided batchIngestionConfig will take precedence over the one in tableConfig
-   */
+  /// Create [SegmentGeneratorConfig] using tableConfig, schema and batchIngestionConfig.
+  /// The provided batchIngestionConfig will take precedence over the one in tableConfig
   public static SegmentGeneratorConfig generateSegmentGeneratorConfig(TableConfig tableConfig, Schema schema,
       BatchIngestionConfig batchIngestionConfig)
       throws ClassNotFoundException, IOException {
@@ -182,25 +173,20 @@ public final class IngestionUtils {
     }
   }
 
-  /**
-   * Builds a segment using given {@link SegmentGeneratorConfig}
-   * @return segment name
-   */
+  /// Builds a segment using given [SegmentGeneratorConfig]
+  /// @return segment name
   public static String buildSegment(SegmentGeneratorConfig segmentGeneratorConfig)
       throws Exception {
-    SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
-    driver.init(segmentGeneratorConfig);
+    SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(segmentGeneratorConfig);
     driver.build();
     return driver.getSegmentName();
   }
 
-  /**
-   * Uploads the segments from the provided segmentTar URIs to the table, using push details from the batchConfig
-   * @param tableNameWithType name of the table to upload the segment
-   * @param batchConfig batchConfig with details about push such as controllerURI, pushAttempts, pushParallelism, etc
-   * @param segmentTarURIs list of URI for the segment tar files
-   * @param authProvider auth provider
-   */
+  /// Uploads the segments from the provided segmentTar URIs to the table, using push details from the batchConfig
+  /// @param tableNameWithType name of the table to upload the segment
+  /// @param batchConfig batchConfig with details about push such as controllerURI, pushAttempts, pushParallelism, etc
+  /// @param segmentTarURIs list of URI for the segment tar files
+  /// @param authProvider auth provider
   public static void uploadSegment(String tableNameWithType, BatchConfig batchConfig, List<URI> segmentTarURIs,
       @Nullable AuthProvider authProvider)
       throws Exception {
@@ -287,9 +273,7 @@ public final class IngestionUtils {
     return spec;
   }
 
-  /**
-   * Creates an instance of the PinotFS using the fileURI and fs properties from BatchConfig
-   */
+  /// Creates an instance of the PinotFS using the fileURI and fs properties from BatchConfig
   public static PinotFS getOutputPinotFS(BatchConfig batchConfig, URI fileURI) {
     String fileURIScheme = (fileURI == null) ? null : fileURI.getScheme();
     if (fileURIScheme == null) {
@@ -306,13 +290,11 @@ public final class IngestionUtils {
     PinotFSFactory.register(fileURIScheme, fsClass, fsProps);
   }
 
-  /**
-   * Extracts all fields required by the {@link RecordExtractor} from the given TableConfig and Schema.
-   * Fields for ingestion come from 2 places:
-   * 1. The schema
-   * 2. The ingestion config in the table config. The ingestion config (e.g. filter, complexType) can have fields which
-   * are not in the schema.
-   */
+  /// Returns the fields for the [org.apache.pinot.spi.data.readers.RecordExtractor] to extract from the input records,
+  /// or an empty set to extract every field.
+  ///
+  /// These are the input columns of the transform pipeline, whose output records are also read for the arguments of
+  /// the ingestion aggregations.
   public static Set<String> getFieldsForRecordExtractor(TableConfig tableConfig, Schema schema) {
     IngestionConfig ingestionConfig = tableConfig.getIngestionConfig();
     if (ingestionConfig != null && ingestionConfig.getSchemaConformingTransformerConfig() != null) {
@@ -321,58 +303,18 @@ public final class IngestionUtils {
       return Set.of();
     }
 
-    Set<String> fields = new HashSet<>();
+    Set<String> aggregationColumns = new HashSet<>();
     if (ingestionConfig != null) {
       List<AggregationConfig> aggregationConfigs = ingestionConfig.getAggregationConfigs();
       if (aggregationConfigs != null) {
         for (AggregationConfig aggregationConfig : aggregationConfigs) {
           ExpressionContext expressionContext =
               RequestContextUtils.getExpression(aggregationConfig.getAggregationFunction());
-          expressionContext.getColumns(fields);
+          expressionContext.getColumns(aggregationColumns);
         }
       }
     }
-    fields.addAll(new TransformPipeline(tableConfig, schema).getInputColumns());
-    return getFieldsToReadWithComplexType(fields, ingestionConfig);
-  }
-
-  /**
-   * Extracts the root-level names from the fields, to support the complex-type handling. For example,
-   * a field a.b.c will return the top-level name a.
-   */
-  private static Set<String> getFieldsToReadWithComplexType(Set<String> fieldsToRead, IngestionConfig ingestionConfig) {
-    if (ingestionConfig == null || ingestionConfig.getComplexTypeConfig() == null) {
-      // do nothing
-      return fieldsToRead;
-    }
-    ComplexTypeConfig complexTypeConfig = ingestionConfig.getComplexTypeConfig();
-    Set<String> result = new HashSet<>();
-    String delimiter = complexTypeConfig.getDelimiter() == null ? ComplexTypeTransformer.DEFAULT_DELIMITER
-        : complexTypeConfig.getDelimiter();
-    for (String field : fieldsToRead) {
-      result.add(StringUtils.splitByWholeSeparator(field, delimiter)[0]);
-    }
-    return result;
-  }
-
-  /**
-   * Returns false if the record contains key {@link GenericRow#SKIP_RECORD_KEY} with value true
-   */
-  public static boolean shouldIngestRow(GenericRow genericRow) {
-    return !Boolean.TRUE.equals(genericRow.getValue(GenericRow.SKIP_RECORD_KEY));
-  }
-
-  public static Long extractTimeValue(Comparable time) {
-    if (time != null) {
-      if (time instanceof Number) {
-        return ((Number) time).longValue();
-      } else {
-        String stringValue = time.toString();
-        if (StringUtils.isNumeric(stringValue)) {
-          return Long.parseLong(stringValue);
-        }
-      }
-    }
-    return null;
+    return new TransformPipeline(tableConfig.getTableName(),
+        RecordTransformerUtils.getDefaultTransformers(tableConfig, schema), aggregationColumns).getInputColumns();
   }
 }

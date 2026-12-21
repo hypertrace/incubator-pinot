@@ -26,11 +26,14 @@ import java.io.InputStreamReader;
 import java.net.URL;
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Random;
+import java.util.UUID;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import org.apache.commons.io.FileUtils;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.lucene.analysis.Analyzer;
@@ -48,6 +51,8 @@ import org.apache.lucene.search.Query;
 import org.apache.lucene.search.SearcherManager;
 import org.apache.lucene.store.Directory;
 import org.apache.lucene.store.FSDirectory;
+import org.apache.pinot.common.response.broker.BrokerResponseNative;
+import org.apache.pinot.common.response.broker.QueryProcessingException;
 import org.apache.pinot.common.response.broker.ResultTable;
 import org.apache.pinot.common.utils.DataSchema;
 import org.apache.pinot.common.utils.DataSchema.ColumnDataType;
@@ -55,8 +60,7 @@ import org.apache.pinot.core.operator.BaseOperator;
 import org.apache.pinot.core.operator.blocks.results.AggregationResultsBlock;
 import org.apache.pinot.core.operator.query.SelectionOnlyOperator;
 import org.apache.pinot.segment.local.indexsegment.immutable.ImmutableSegmentLoader;
-import org.apache.pinot.segment.local.realtime.impl.invertedindex.RealtimeLuceneTextIndex;
-import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriverImpl;
+import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriver;
 import org.apache.pinot.segment.local.segment.index.loader.IndexLoadingConfig;
 import org.apache.pinot.segment.local.segment.index.text.CaseAwareStandardAnalyzer;
 import org.apache.pinot.segment.local.segment.readers.GenericRowRecordReader;
@@ -75,39 +79,35 @@ import org.testng.annotations.AfterClass;
 import org.testng.annotations.BeforeClass;
 import org.testng.annotations.Test;
 
-import static org.testng.Assert.assertEquals;
-import static org.testng.Assert.assertNotEquals;
-import static org.testng.Assert.assertNotNull;
-import static org.testng.Assert.assertTrue;
+import static org.testng.Assert.*;
 
 
-/**
- * Functional tests for text search feature.
- * The tests use two kinds of input data
- * (1) Skills file
- * (2) Query log file
- * The test table has a SKILLS column and QUERY_LOG column. Text index is created
- * on each of these columns.
- */
+/// Functional tests for text search feature.
+/// The tests use two kinds of input data
+/// (1) Skills file
+/// (2) Query log file
+/// The test table has a SKILLS column and QUERY_LOG column. Text index is created
+/// on each of these columns.
 public class TextSearchQueriesTest extends BaseQueriesTest {
-  private static final File INDEX_DIR = new File(FileUtils.getTempDirectory(), "TextSearchQueriesTest");
-  private static final String TABLE_NAME = "MyTable";
+  private static final File INDEX_DIR =
+      new File(FileUtils.getTempDirectory(), "TextSearchQueriesTest-" + UUID.randomUUID());
+  protected static final String TABLE_NAME = "MyTable";
   private static final String SEGMENT_NAME = "testSegment";
 
-  private static final String QUERY_LOG_TEXT_COL_NAME = "QUERY_LOG_TEXT_COL";
-  private static final String SKILLS_TEXT_COL_NAME = "SKILLS_TEXT_COL";
-  private static final String SKILLS_TEXT_COL_DICT_NAME = "SKILLS_TEXT_COL_DICT";
-  private static final String SKILLS_TEXT_COL_MULTI_TERM_NAME = "SKILLS_TEXT_COL_1";
-  private static final String SKILLS_TEXT_NO_RAW_NAME = "SKILLS_TEXT_COL_2";
-  private static final String SKILLS_TEXT_MV_COL_NAME = "SKILLS_TEXT_MV_COL";
-  private static final String SKILLS_TEXT_MV_COL_DICT_NAME = "SKILLS_TEXT_MV_COL_DICT";
-  private static final String INT_COL_NAME = "INT_COL";
+  protected static final String QUERY_LOG_TEXT_COL_NAME = "QUERY_LOG_TEXT_COL";
+  protected static final String SKILLS_TEXT_COL_NAME = "SKILLS_TEXT_COL";
+  protected static final String SKILLS_TEXT_COL_DICT_NAME = "SKILLS_TEXT_COL_DICT";
+  protected static final String SKILLS_TEXT_COL_MULTI_TERM_NAME = "SKILLS_TEXT_COL_1";
+  protected static final String SKILLS_TEXT_NO_RAW_NAME = "SKILLS_TEXT_COL_2";
+  protected static final String SKILLS_TEXT_MV_COL_NAME = "SKILLS_TEXT_MV_COL";
+  protected static final String SKILLS_TEXT_MV_COL_DICT_NAME = "SKILLS_TEXT_MV_COL_DICT";
+  protected static final String INT_COL_NAME = "INT_COL";
 
-  private static final List<String> RAW_TEXT_INDEX_COLUMNS =
+  protected static final List<String> RAW_TEXT_INDEX_COLUMNS =
       Arrays.asList(QUERY_LOG_TEXT_COL_NAME, SKILLS_TEXT_COL_NAME, SKILLS_TEXT_COL_MULTI_TERM_NAME,
           SKILLS_TEXT_NO_RAW_NAME, SKILLS_TEXT_MV_COL_NAME);
 
-  private static final List<String> DICT_TEXT_INDEX_COLUMNS =
+  protected static final List<String> DICT_TEXT_INDEX_COLUMNS =
       Arrays.asList(SKILLS_TEXT_COL_DICT_NAME, SKILLS_TEXT_MV_COL_DICT_NAME);
 
   private static final int INT_BASE_VALUE = 1000;
@@ -124,16 +124,27 @@ public class TextSearchQueriesTest extends BaseQueriesTest {
       .addMetric(INT_COL_NAME, FieldSpec.DataType.INT)
       .build();
 
-  private static final TableConfig TABLE_CONFIG = new TableConfigBuilder(TableType.OFFLINE)
-      .setTableName(TABLE_NAME)
-      .setNoDictionaryColumns(RAW_TEXT_INDEX_COLUMNS)
-      .setInvertedIndexColumns(DICT_TEXT_INDEX_COLUMNS)
-      .setFieldConfigList(createFieldConfigs())
-      .build();
+  private TableConfig _tableConfig;
 
   private IndexSegment _indexSegment;
   private List<IndexSegment> _indexSegments;
-  private TableConfig _tableConfig;
+
+  private TableConfig getTableConfig() {
+    if (_tableConfig == null) {
+      _tableConfig = initTableConfig();
+    }
+
+    return _tableConfig;
+  }
+
+  protected TableConfig initTableConfig() {
+    return new TableConfigBuilder(TableType.OFFLINE)
+        .setTableName(TABLE_NAME)
+        .setNoDictionaryColumns(RAW_TEXT_INDEX_COLUMNS)
+        .setInvertedIndexColumns(DICT_TEXT_INDEX_COLUMNS)
+        .setFieldConfigList(createFieldConfigs())
+        .build();
+  }
 
   @Override
   protected String getFilter() {
@@ -155,14 +166,14 @@ public class TextSearchQueriesTest extends BaseQueriesTest {
       throws Exception {
     FileUtils.deleteQuietly(INDEX_DIR);
     buildSegment();
-    IndexLoadingConfig indexLoadingConfig = new IndexLoadingConfig(TABLE_CONFIG, SCHEMA);
+    IndexLoadingConfig indexLoadingConfig = new IndexLoadingConfig(getTableConfig(), SCHEMA);
     ImmutableSegment immutableSegment =
         ImmutableSegmentLoader.load(new File(INDEX_DIR, SEGMENT_NAME), indexLoadingConfig);
     _indexSegment = immutableSegment;
     _indexSegments = Arrays.asList(immutableSegment, immutableSegment);
   }
 
-  private static List<FieldConfig> createFieldConfigs() {
+  protected List<FieldConfig> createFieldConfigs() {
     List<FieldConfig> fieldConfigs = new ArrayList<>();
     fieldConfigs.add(new FieldConfig(QUERY_LOG_TEXT_COL_NAME, FieldConfig.EncodingType.DICTIONARY,
         List.of(FieldConfig.IndexType.TEXT), null, null));
@@ -178,7 +189,8 @@ public class TextSearchQueriesTest extends BaseQueriesTest {
         Map.of(FieldConfig.TEXT_INDEX_USE_AND_FOR_MULTI_TERM_QUERIES, "true")));
     fieldConfigs.add(new FieldConfig(SKILLS_TEXT_NO_RAW_NAME, FieldConfig.EncodingType.DICTIONARY,
         List.of(FieldConfig.IndexType.TEXT), null,
-        Map.of(FieldConfig.TEXT_INDEX_NO_RAW_DATA, "true", FieldConfig.TEXT_INDEX_RAW_VALUE, "ILoveCoding")));
+        Map.of(FieldConfig.TEXT_INDEX_NO_RAW_DATA, "true",
+            FieldConfig.TEXT_INDEX_RAW_VALUE, "ILoveCoding")));
     fieldConfigs.add(new FieldConfig(SKILLS_TEXT_MV_COL_NAME, FieldConfig.EncodingType.DICTIONARY,
         List.of(FieldConfig.IndexType.TEXT), null, null));
     fieldConfigs.add(new FieldConfig(SKILLS_TEXT_MV_COL_DICT_NAME, FieldConfig.EncodingType.DICTIONARY,
@@ -195,12 +207,11 @@ public class TextSearchQueriesTest extends BaseQueriesTest {
   private void buildSegment()
       throws Exception {
     List<GenericRow> rows = createTestData();
-    SegmentGeneratorConfig config = new SegmentGeneratorConfig(TABLE_CONFIG, SCHEMA);
+    SegmentGeneratorConfig config = new SegmentGeneratorConfig(getTableConfig(), SCHEMA);
     config.setOutDir(INDEX_DIR.getPath());
     config.setSegmentName(SEGMENT_NAME);
-    SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
     try (RecordReader recordReader = new GenericRowRecordReader(rows)) {
-      driver.init(config, recordReader);
+      SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(config, recordReader);
       driver.build();
     }
   }
@@ -294,10 +305,8 @@ public class TextSearchQueriesTest extends BaseQueriesTest {
     testTextSearchSelectQueryHelper(query3, 0, false, new ArrayList<>());
   }
 
-  /**
-   * Tests for phrase, term, regex, composite (using AND/OR) text search queries.
-   * Both selection and aggregation queries are used.
-   */
+  /// Tests for phrase, term, regex, composite (using AND/OR) text search queries.
+  /// Both selection and aggregation queries are used.
   @Test
   public void testTextSearch()
       throws Exception {
@@ -831,13 +840,15 @@ public class TextSearchQueriesTest extends BaseQueriesTest {
             + " LIMIT 50000";
     testTextSearchAggregationQueryHelper(query, expected.size());
     // configurable default value is used
-    query =
-        "SELECT INT_COL, SKILLS_TEXT_COL_2 FROM MyTable WHERE TEXT_MATCH(SKILLS_TEXT_COL_2, '\"distributed systems\" "
-            + "AND Java AND C++') LIMIT 50000";
-    expected = new ArrayList<>();
-    expected.add(new Object[]{1005, "ILoveCoding"});
-    expected.add(new Object[]{1017, "ILoveCoding"});
-    testTextSearchSelectQueryHelper(query, expected.size(), false, expected);
+    if (queryDefault()) {
+      query =
+          "SELECT INT_COL, SKILLS_TEXT_COL_2 FROM MyTable WHERE TEXT_MATCH(SKILLS_TEXT_COL_2, '\"distributed systems\" "
+              + "AND Java AND C++') LIMIT 50000";
+      expected = new ArrayList<>();
+      expected.add(new Object[]{1005, "ILoveCoding"});
+      expected.add(new Object[]{1017, "ILoveCoding"});
+      testTextSearchSelectQueryHelper(query, expected.size(), false, expected);
+    }
 
     // TEST 22: composite phrase and term query using boolean operator OR
     // Search in SKILLS_TEXT_COL column to look for documents where each document MUST contain ANY of the following
@@ -1043,10 +1054,8 @@ public class TextSearchQueriesTest extends BaseQueriesTest {
     testTextSearchAggregationQueryHelper(query, expected.size());
   }
 
-  /**
-   * Tests for combining (using AND/OR)
-   * the execution of text match filters with other filters.
-   */
+  /// Tests for combining (using AND/OR)
+  /// the execution of text match filters with other filters.
   @Test
   public void testTextSearchWithAdditionalFilter()
       throws Exception {
@@ -1344,10 +1353,8 @@ public class TextSearchQueriesTest extends BaseQueriesTest {
     testTextSearchAggregationQueryHelper(query, expected.size());
   }
 
-  /**
-   * Test NotFilterOperator with index based doc id iterator (text_match)
-   * @throws Exception
-   */
+  /// Test NotFilterOperator with index based doc id iterator (text_match)
+  /// @throws Exception
   @Test
   public void testTextSearchWithInverse()
       throws Exception {
@@ -1362,11 +1369,9 @@ public class TextSearchQueriesTest extends BaseQueriesTest {
     testTextSearchSelectQueryHelper(query, 28, false, expected);
   }
 
-  /**
-   * Test the reference counting mechanism of {@link SearcherManager}
-   * used by {@link RealtimeLuceneTextIndex}
-   * for near realtime text search.
-   */
+  /// Test the reference counting mechanism of [SearcherManager]
+  /// used by [org.apache.pinot.segment.local.realtime.impl.invertedindex.RealtimeLuceneTextIndex]
+  /// for near realtime text search.
   @Test
   public void testLuceneRealtimeWithSearcherManager()
       throws Exception {
@@ -1532,11 +1537,9 @@ public class TextSearchQueriesTest extends BaseQueriesTest {
     indexWriter.close();
   }
 
-  /**
-   * Test the realtime search by verifying that realtime reader is able
-   * to see monotonically increasing number of uncommitted documents
-   * added to the index.
-   */
+  /// Test the realtime search by verifying that realtime reader is able
+  /// to see monotonically increasing number of uncommitted documents
+  /// added to the index.
   @Test
   public void testLuceneRealtimeWithoutSearcherManager()
       throws Exception {
@@ -1592,31 +1595,29 @@ public class TextSearchQueriesTest extends BaseQueriesTest {
   public void testMultiThreadedLuceneRealtime()
       throws Exception {
     File indexFile = new File(INDEX_DIR.getPath() + "/realtime-test3.index");
-    Directory indexDirectory = FSDirectory.open(indexFile.toPath());
-    Analyzer analyzer = new CaseAwareStandardAnalyzer();
-    // create and open a writer
-    IndexWriterConfig indexWriterConfig = new IndexWriterConfig(analyzer);
-    indexWriterConfig.setRAMBufferSizeMB(500);
-    IndexWriter indexWriter = new IndexWriter(indexDirectory, indexWriterConfig);
+    try (Directory indexDirectory = FSDirectory.open(indexFile.toPath());
+        Analyzer analyzer = new CaseAwareStandardAnalyzer()) {
+      // create and open a writer
+      IndexWriterConfig indexWriterConfig = new IndexWriterConfig(analyzer);
+      indexWriterConfig.setRAMBufferSizeMB(500);
+      try (IndexWriter indexWriter = new IndexWriter(indexDirectory, indexWriterConfig);
+          SearcherManager searcherManager = new SearcherManager(indexWriter, false, false, null);
+          ControlledRealTimeReopenThread<IndexSearcher> controlledRealTimeReopenThread =
+              new ControlledRealTimeReopenThread<>(indexWriter, searcherManager, 0.01, 0.01)) {
+        controlledRealTimeReopenThread.start();
 
-    // create an NRT index reader
-    SearcherManager searcherManager = new SearcherManager(indexWriter, false, false, null);
-
-    // background thread to refresh NRT reader
-    ControlledRealTimeReopenThread controlledRealTimeReopenThread =
-        new ControlledRealTimeReopenThread(indexWriter, searcherManager, 0.01, 0.01);
-    controlledRealTimeReopenThread.start();
-
-    // start writer and reader
-    Thread writer = new Thread(new RealtimeWriter(indexWriter));
-    Thread realtimeReader = new Thread(new RealtimeReader(searcherManager, analyzer));
-
-    writer.start();
-    realtimeReader.start();
-
-    writer.join();
-    realtimeReader.join();
-    controlledRealTimeReopenThread.join();
+        // Start the writer and reader, and propagate worker failures back to the test thread.
+        ExecutorService executorService = Executors.newFixedThreadPool(2);
+        try {
+          Future<?> writer = executorService.submit(new RealtimeWriter(indexWriter));
+          Future<?> realtimeReader = executorService.submit(new RealtimeReader(searcherManager, analyzer));
+          writer.get();
+          realtimeReader.get();
+        } finally {
+          executorService.shutdownNow();
+        }
+      }
+    }
   }
 
   private static class RealtimeWriter implements Runnable {
@@ -1663,9 +1664,8 @@ public class TextSearchQueriesTest extends BaseQueriesTest {
       } finally {
         try {
           _indexWriter.commit();
-          _indexWriter.close();
         } catch (Exception e) {
-          throw new RuntimeException("Failed to commit/close the index writer");
+          throw new RuntimeException("Failed to commit the index writer");
         }
       }
     }
@@ -1690,16 +1690,19 @@ public class TextSearchQueriesTest extends BaseQueriesTest {
         // in the index
         while (count < 1000) {
           IndexSearcher indexSearcher = _searcherManager.acquire();
-          int hits = indexSearcher.search(query, Integer.MAX_VALUE).scoreDocs.length;
-          // TODO: see how we can make this more deterministic
-          if (count > 200) {
-            // we should see an increasing number of hits
-            assertTrue(hits > 0);
-            assertTrue(hits >= prevHits);
+          try {
+            int hits = indexSearcher.search(query, Integer.MAX_VALUE).scoreDocs.length;
+            // TODO: see how we can make this more deterministic
+            if (count > 200) {
+              // we should see an increasing number of hits
+              assertTrue(hits > 0);
+              assertTrue(hits >= prevHits);
+            }
+            count++;
+            prevHits = hits;
+          } finally {
+            _searcherManager.release(indexSearcher);
           }
-          count++;
-          prevHits = hits;
-          _searcherManager.release(indexSearcher);
           Thread.sleep(1);
         }
       } catch (Exception e) {
@@ -1980,9 +1983,27 @@ public class TextSearchQueriesTest extends BaseQueriesTest {
     testInterSegmentAggregationQueryHelper(query, 4);
   }
 
+  /// `count(*)` with only a TEXT_MATCH filter is routed by [org.apache.pinot.core.plan.AggregationPlanNode]
+  /// to [org.apache.pinot.core.operator.query.FastFilteredCountOperator], which asks the filter for a count
+  /// instead of materializing matching doc ids.
+  ///
+  /// Named explicitly because [TextSearchMultiColIndexQueriesTest] extends this class and so runs it against
+  /// a multi-column text index, exercising the column-aware
+  /// [org.apache.pinot.segment.spi.index.reader.MultiColumnTextIndexReader#getNumMatchingDocs] path. That
+  /// coverage was previously only incidental, inside a broader test.
+  @Test
+  public void testCountStarWithTextMatchIsServedByTheFilterCount() {
+    // Same predicates and expected counts as testInterSegment, kept here as a standalone count-only case.
+    testInterSegmentAggregationQueryHelper("SELECT count(*) FROM MyTable WHERE "
+        + "TEXT_MATCH(SKILLS_TEXT_COL, '\"Machine learning\" AND \"Tensor flow\"')", 12);
+    // A shape Lucene cannot count from index metadata, so it exercises the collecting branch.
+    testInterSegmentAggregationQueryHelper("SELECT count(*) FROM MyTable WHERE "
+        + "TEXT_MATCH(SKILLS_TEXT_COL, '(\"distributed systems\" AND apache) OR (Java AND C++)')", 36);
+  }
+
   private void testInterSegmentAggregationQueryHelper(String query, long expectedCount) {
     DataSchema expectedDataSchema = new DataSchema(new String[]{"count(*)"}, new ColumnDataType[]{ColumnDataType.LONG});
-    List<Object[]> expectedRows = Collections.singletonList(new Object[]{expectedCount});
+    List<Object[]> expectedRows = List.<Object[]>of(new Object[]{expectedCount});
     QueriesTestUtils.testInterSegmentsResult(getBrokerResponse(query),
         new ResultTable(expectedDataSchema, expectedRows));
   }
@@ -1992,5 +2013,404 @@ public class TextSearchQueriesTest extends BaseQueriesTest {
         new ColumnDataType[]{ColumnDataType.INT, ColumnDataType.STRING});
     QueriesTestUtils.testInterSegmentsResult(getBrokerResponse(query),
         new ResultTable(expectedDataSchema, expectedRows));
+  }
+
+  protected boolean queryDefault() {
+    return true;
+  }
+
+  // tests to test text search with options
+  @Test
+  public void testTextSearchWithOptions()
+      throws Exception {
+    // Test regex pattern with CLASSIC parser
+    List<Object[]> expected = new ArrayList<>();
+    expected.add(new Object[]{
+        1010, "Distributed systems, Java, realtime streaming systems, Machine learning, spark, Kubernetes, distributed "
+          + "storage, concurrency, multi-threading"
+    });
+    expected.add(new Object[]{
+        1019,
+        "C++, Java, Python, realtime streaming systems, Machine learning, spark, Kubernetes, transaction processing, "
+            + "distributed storage, concurrency, multi-threading, apache airflow"
+    });
+
+    String query = "SELECT INT_COL, SKILLS_TEXT_COL FROM " + TABLE_NAME + " WHERE TEXT_MATCH(" + SKILLS_TEXT_COL_NAME
+        + ", 'realtime streaming system', 'parser=MATCHPHRASE') LIMIT 50000";
+    testTextSearchSelectQueryHelper(query, 0, false, expected);
+
+    query = "SELECT INT_COL, SKILLS_TEXT_COL FROM " + TABLE_NAME + " WHERE TEXT_MATCH(" + SKILLS_TEXT_COL_NAME
+        + ", 'realtime streaming system', 'parser=MATCHPHRASE,enablePrefixMatch=true') LIMIT 50000";
+    testTextSearchSelectQueryHelper(query, expected.size(), false, expected);
+
+    List<Object[]> expected1 = new ArrayList<>();
+    expected1.add(new Object[]{
+        1010, "Distributed systems, Java, realtime streaming systems, Machine learning, spark, Kubernetes, distributed "
+          + "storage, concurrency, multi-threading"
+    });
+    String query1 = "SELECT INT_COL, SKILLS_TEXT_COL FROM " + TABLE_NAME + " WHERE TEXT_MATCH(" + SKILLS_TEXT_COL_NAME
+        + ", '*ava realtime streaming system*', 'parser=CLASSIC,allowLeadingWildcard=true,defaultOperator=AND') LIMIT "
+        + "50000";
+    testTextSearchSelectQueryHelper(query1, expected.size(), false, expected);
+
+    // Test regex pattern with AND operator
+    String query2 = "SELECT INT_COL, SKILLS_TEXT_COL FROM " + TABLE_NAME + " WHERE TEXT_MATCH(" + SKILLS_TEXT_COL_NAME
+        + ", '*ava realtime streaming system* AND *chine learn*', 'parser=CLASSIC,allowLeadingWildcard=true,"
+        + "defaultOperator=AND') LIMIT 50000";
+    testTextSearchSelectQueryHelper(query2, expected.size(), false, expected);
+
+    // Test regex pattern with AND operator (no match)
+    String query3 = "SELECT INT_COL, SKILLS_TEXT_COL FROM " + TABLE_NAME + " WHERE TEXT_MATCH(" + SKILLS_TEXT_COL_NAME
+        + ", '\"*ava realtime streaming system*\" AND \"*chine learner*\"', 'parser=CLASSIC,"
+        + "allowLeadingWildcard=true') LIMIT 50000";
+    testTextSearchSelectQueryHelper(query3, 0, false, new ArrayList<>());
+
+    // Test regex pattern with OR operator
+    String query4 = "SELECT INT_COL, SKILLS_TEXT_COL FROM " + TABLE_NAME + " WHERE TEXT_MATCH(" + SKILLS_TEXT_COL_NAME
+        + ", '\"*ava realtime streaming system*\" OR \"*chine learner*\"', 'parser=COMPLEX,"
+        + "allowLeadingWildcard=true') LIMIT 50000";
+    testTextSearchSelectQueryHelper(query4, expected1.size(), false, expected1);
+
+    // Test regex pattern with multiple wildcards
+    String query5 = "SELECT INT_COL, SKILLS_TEXT_COL FROM " + TABLE_NAME + " WHERE TEXT_MATCH(" + SKILLS_TEXT_COL_NAME
+        + ", '*ava* AND *stream* AND *learn*', 'parser=CLASSIC,allowLeadingWildcard=true') LIMIT 50000";
+    testTextSearchSelectQueryHelper(query5, expected.size(), false, expected);
+
+    // Test regex pattern with invalid parser type (should fall back to default)
+    String query6 = "SELECT INT_COL, SKILLS_TEXT_COL FROM " + TABLE_NAME + " WHERE TEXT_MATCH(" + SKILLS_TEXT_COL_NAME
+        + ", '*ealtime streaming system*', 'parser=INVALID,allowLeadingWildcard=true,defaultOperator=AND') LIMIT 50000";
+    testTextSearchSelectQueryHelper(query6, expected.size(), false, expected);
+
+    // Test regex pattern with multiple options (should merge options)
+    String query7 = "SELECT INT_COL, SKILLS_TEXT_COL FROM " + TABLE_NAME + " WHERE TEXT_MATCH(" + SKILLS_TEXT_COL_NAME
+        + ", '*ealtime streaming system*', 'parser=CLASSIC,allowLeadingWildcard=true,defaultOperator=AND,"
+        + "allowLeadingWildcard=true') LIMIT 50000";
+    testTextSearchSelectQueryHelper(query7, expected.size(), false, expected);
+
+    // Test regex pattern with STANDARD parser
+    String query8 = "SELECT INT_COL, SKILLS_TEXT_COL FROM " + TABLE_NAME + " WHERE TEXT_MATCH(" + SKILLS_TEXT_COL_NAME
+        + ", '*ealtime streaming system*', 'parser=STANDARD,allowLeadingWildcard=true,defaultOperator=AND') LIMIT "
+        + "50000";
+    testTextSearchSelectQueryHelper(query8, expected.size(), false, expected);
+  }
+
+  @Test
+  public void testMatchPhraseQueryParser()
+      throws Exception {
+    // Test case 1: "Tensor flow" - should match 3 documents
+    List<Object[]> expectedTensorFlow = new ArrayList<>();
+    expectedTensorFlow.add(new Object[]{
+        1004, "Machine learning, Tensor flow, Java, Stanford university,"
+    });
+    expectedTensorFlow.add(new Object[]{
+        1007, "C++, Python, Tensor flow, database kernel, storage, indexing and transaction processing, building "
+          + "large scale systems, Machine learning"
+    });
+    expectedTensorFlow.add(new Object[]{
+        1016, "CUDA, GPU processing, Tensor flow, Pandas, Python, Jupyter notebook, spark, Machine learning, building"
+          + " high performance scalable systems"
+    });
+
+    // Test exact phrase "Tensor flow" with default settings (slop=0, inOrder=true)
+    String queryExactPhrase =
+        "SELECT INT_COL, SKILLS_TEXT_COL FROM " + TABLE_NAME + " WHERE TEXT_MATCH(" + SKILLS_TEXT_COL_NAME
+            + ", 'Tensor flow', 'parser=MATCHPHRASE,enablePrefixMatch=true') LIMIT 50000";
+    testTextSearchSelectQueryHelper(queryExactPhrase, 3, false, expectedTensorFlow);
+
+    // Test "Tensor database" with slop=1 (should allow one position gap)
+    List<Object[]> expectedTensorDatabase = new ArrayList<>();
+    expectedTensorDatabase.add(new Object[]{
+        1007, "C++, Python, Tensor flow, database kernel, storage, indexing and transaction processing, building "
+          + "large scale systems, Machine learning"
+    });
+
+    String querySlop1 =
+        "SELECT INT_COL, SKILLS_TEXT_COL FROM " + TABLE_NAME + " WHERE TEXT_MATCH(" + SKILLS_TEXT_COL_NAME
+            + ", 'Tensor database', 'parser=MATCHPHRASE,enablePrefixMatch=true,slop=1') LIMIT 50000";
+    testTextSearchSelectQueryHelper(querySlop1, 1, false, expectedTensorDatabase);
+
+    // Test "Tensor flow" with inOrder=false (should allow any order)
+    String queryInOrderFalse =
+        "SELECT INT_COL, SKILLS_TEXT_COL FROM " + TABLE_NAME + " WHERE TEXT_MATCH(" + SKILLS_TEXT_COL_NAME
+            + ", 'Tensor flow', 'parser=MATCHPHRASE,enablePrefixMatch=true,inOrder=false') LIMIT 50000";
+    testTextSearchSelectQueryHelper(queryInOrderFalse, 3, false, expectedTensorFlow);
+
+    // Test "Tensor flow" with both slop=1 and inOrder=false
+    String querySlopAndInOrder =
+        "SELECT INT_COL, SKILLS_TEXT_COL FROM " + TABLE_NAME + " WHERE TEXT_MATCH(" + SKILLS_TEXT_COL_NAME
+            + ", 'flow Tensor', 'parser=MATCHPHRASE,enablePrefixMatch=true,inOrder=false') LIMIT 50000";
+    testTextSearchSelectQueryHelper(querySlopAndInOrder, 3, false, expectedTensorFlow);
+  }
+
+  // ===== TEST CASES FOR AND/OR FILTER OPERATORS =====
+  @Test
+  public void testTextSearchWithOptionsAndOrOperators()
+      throws Exception {
+    // Test 1: Single filter operator with AND - exactly 2 documents
+    List<Object[]> expectedSingleAnd = new ArrayList<>();
+    expectedSingleAnd.add(new Object[]{
+        1005,
+        "Distributed systems, Java, C++, Go, distributed query engines for analytics and data warehouses, Machine "
+            + "learning, spark, Kubernetes, transaction processing"
+    });
+    expectedSingleAnd.add(new Object[]{
+        1017,
+        "Distributed systems, Apache Kafka, publish-subscribe, building and deploying large scale production systems,"
+            + " concurrency, multi-threading, C++, CPU processing, Java"
+    });
+
+    String querySingleAnd =
+        "SELECT INT_COL, SKILLS_TEXT_COL FROM " + TABLE_NAME + " WHERE TEXT_MATCH(" + SKILLS_TEXT_COL_NAME
+            + ", '\"distributed systems\" AND Java AND C++', 'parser=CLASSIC,defaultOperator=AND') LIMIT "
+            + "50000";
+    testTextSearchSelectQueryHelper(querySingleAnd, expectedSingleAnd.size(), false, expectedSingleAnd);
+
+    // Test 2: Single filter operator with OR - exactly 2 documents
+    List<Object[]> expectedSingleOr = new ArrayList<>();
+    expectedSingleOr.add(new Object[]{
+        1005,
+        "Distributed systems, Java, C++, Go, distributed query engines for analytics and data warehouses, Machine "
+            + "learning, spark, Kubernetes, transaction processing"
+    });
+    expectedSingleOr.add(new Object[]{
+        1017,
+        "Distributed systems, Apache Kafka, publish-subscribe, building and deploying large scale production systems,"
+            + " concurrency, multi-threading, C++, CPU processing, Java"
+    });
+
+    String querySingleOr =
+        "SELECT INT_COL, SKILLS_TEXT_COL FROM " + TABLE_NAME + " WHERE TEXT_MATCH(" + SKILLS_TEXT_COL_NAME
+            + ", '\"distributed systems\" AND (Java AND C++)', 'parser=CLASSIC,defaultOperator=AND') LIMIT "
+            + "50000";
+    testTextSearchSelectQueryHelper(querySingleOr, expectedSingleOr.size(), false, expectedSingleOr);
+
+    // Test 3: Aggregation queries with options
+    String queryAggAnd = "SELECT COUNT(*) FROM " + TABLE_NAME + " WHERE TEXT_MATCH(" + SKILLS_TEXT_COL_NAME
+        + ", '\"distributed systems\" AND Java AND C++', 'parser=CLASSIC,defaultOperator=AND')";
+    testTextSearchAggregationQueryHelper(queryAggAnd, expectedSingleAnd.size());
+  }
+
+  @Test
+  public void testTextSearchWithOptionsWildcardOperators()
+      throws Exception {
+    // Test with wildcard support - exactly 3 documents (not 2 as originally expected)
+    List<Object[]> expectedWildcardAnd = new ArrayList<>();
+    expectedWildcardAnd.add(new Object[]{
+        1010, "Distributed systems, Java, realtime streaming systems, Machine learning, spark, Kubernetes, distributed "
+          + "storage, concurrency, multi-threading"
+    });
+    expectedWildcardAnd.add(new Object[]{
+        1018,
+        "Realtime stream processing, publish subscribe, columnar processing for data warehouses, concurrency, Java, "
+            + "multi-threading, C++,"
+    });
+    expectedWildcardAnd.add(new Object[]{
+        1019,
+        "C++, Java, Python, realtime streaming systems, Machine learning, spark, Kubernetes, transaction processing, "
+            + "distributed storage, concurrency, multi-threading, apache airflow"
+    });
+
+    String queryWildcardAnd =
+        "SELECT INT_COL, SKILLS_TEXT_COL FROM " + TABLE_NAME + " WHERE TEXT_MATCH(" + SKILLS_TEXT_COL_NAME
+            + ", '*ava* AND *stream*', 'parser=CLASSIC,allowLeadingWildcard=true,defaultOperator=AND') "
+            + "LIMIT 50000";
+    testTextSearchSelectQueryHelper(queryWildcardAnd, expectedWildcardAnd.size(), false, expectedWildcardAnd);
+
+    // Test with different parser types
+    String queryStandardParser =
+        "SELECT INT_COL, SKILLS_TEXT_COL FROM " + TABLE_NAME + " WHERE TEXT_MATCH(" + SKILLS_TEXT_COL_NAME
+            + ", '*ava* AND *stream*', 'parser=STANDARD,allowLeadingWildcard=true,defaultOperator=AND') "
+            + "LIMIT 50000";
+    testTextSearchSelectQueryHelper(queryStandardParser, expectedWildcardAnd.size(), false, expectedWildcardAnd);
+  }
+
+  // ===== TEST CASES FOR MULTIPLE TEXT_MATCH WITH AND/OR FILTER OPERATORS =====
+  @Test
+  public void testMultipleTextMatchWithOptionsAndOrOperators()
+      throws Exception {
+    // Test 1: Multiple TEXT_MATCH with AND operator - exactly 2 documents
+    List<Object[]> expectedMultipleAnd = new ArrayList<>();
+    expectedMultipleAnd.add(new Object[]{
+        1005,
+        "Distributed systems, Java, C++, Go, distributed query engines for analytics and data warehouses, Machine "
+            + "learning, spark, Kubernetes, transaction processing"
+    });
+    expectedMultipleAnd.add(new Object[]{
+        1017,
+        "Distributed systems, Apache Kafka, publish-subscribe, building and deploying large scale production systems,"
+            + " concurrency, multi-threading, C++, CPU processing, Java"
+    });
+
+    String queryMultipleAnd =
+        "SELECT INT_COL, SKILLS_TEXT_COL FROM " + TABLE_NAME + " WHERE " + "TEXT_MATCH(" + SKILLS_TEXT_COL_NAME
+            + ", '\"distributed systems\"', 'parser=CLASSIC') AND " + "TEXT_MATCH(" + SKILLS_TEXT_COL_NAME
+            + ", 'Java', 'parser=CLASSIC') AND " + "TEXT_MATCH(" + SKILLS_TEXT_COL_NAME
+            + ", 'C++', 'parser=CLASSIC') LIMIT 50000";
+    testTextSearchSelectQueryHelper(queryMultipleAnd, expectedMultipleAnd.size(), false, expectedMultipleAnd);
+
+    // Test 2: Multiple TEXT_MATCH with OR operator - exactly 2 documents
+    List<Object[]> expectedMultipleOr = new ArrayList<>();
+    expectedMultipleOr.add(new Object[]{
+        1005,
+        "Distributed systems, Java, C++, Go, distributed query engines for analytics and data warehouses, Machine "
+            + "learning, spark, Kubernetes, transaction processing"
+    });
+    expectedMultipleOr.add(new Object[]{
+        1017,
+        "Distributed systems, Apache Kafka, publish-subscribe, building and deploying large scale production systems,"
+            + " concurrency, multi-threading, C++, CPU processing, Java"
+    });
+
+    String queryMultipleOr =
+        "SELECT INT_COL, SKILLS_TEXT_COL FROM " + TABLE_NAME + " WHERE " + "TEXT_MATCH(" + SKILLS_TEXT_COL_NAME
+            + ", '\"distributed systems\"', 'parser=CLASSIC') AND " + "(TEXT_MATCH(" + SKILLS_TEXT_COL_NAME
+            + ", 'Java', 'parser=CLASSIC') AND " + "TEXT_MATCH(" + SKILLS_TEXT_COL_NAME
+            + ", 'C++', 'parser=CLASSIC')) LIMIT 50000";
+    testTextSearchSelectQueryHelper(queryMultipleOr, expectedMultipleOr.size(), false, expectedMultipleOr);
+
+    // Test 3: Aggregation queries with multiple TEXT_MATCH
+    String queryAggMultipleAnd = "SELECT COUNT(*) FROM " + TABLE_NAME + " WHERE " + "TEXT_MATCH(" + SKILLS_TEXT_COL_NAME
+        + ", '\"distributed systems\"', 'parser=CLASSIC') AND " + "TEXT_MATCH(" + SKILLS_TEXT_COL_NAME
+        + ", 'Java', 'parser=CLASSIC') AND " + "TEXT_MATCH(" + SKILLS_TEXT_COL_NAME + ", 'C++', 'parser=CLASSIC')";
+    testTextSearchAggregationQueryHelper(queryAggMultipleAnd, expectedMultipleAnd.size());
+  }
+
+  @Test
+  public void testMultipleTextMatchDifferentColumns()
+      throws Exception {
+    // Test Multiple TEXT_MATCH on different columns with AND - exactly 2 documents
+    List<Object[]> expectedDifferentColumnsAnd = new ArrayList<>();
+    expectedDifferentColumnsAnd.add(new Object[]{
+        1005,
+        "Distributed systems, Java, C++, Go, distributed query engines for analytics and data warehouses, Machine "
+            + "learning, spark, Kubernetes, transaction processing"
+    });
+    expectedDifferentColumnsAnd.add(new Object[]{
+        1017,
+        "Distributed systems, Apache Kafka, publish-subscribe, building and deploying large scale production systems,"
+            + " concurrency, multi-threading, C++, CPU processing, Java"
+    });
+
+    String queryDifferentColumnsAnd =
+        "SELECT INT_COL, SKILLS_TEXT_COL FROM " + TABLE_NAME + " WHERE " + "TEXT_MATCH(" + SKILLS_TEXT_COL_NAME
+            + ", '\"distributed systems\"', 'parser=CLASSIC') AND " + "TEXT_MATCH(" + SKILLS_TEXT_COL_NAME
+            + ", 'Java', 'parser=CLASSIC') AND " + "TEXT_MATCH(" + SKILLS_TEXT_COL_NAME
+            + ", 'C++', 'parser=CLASSIC') LIMIT 50000";
+    testTextSearchSelectQueryHelper(queryDifferentColumnsAnd, expectedDifferentColumnsAnd.size(), false,
+        expectedDifferentColumnsAnd);
+
+    // Test Multiple TEXT_MATCH with different parser options
+    String queryDifferentParsers =
+        "SELECT INT_COL, SKILLS_TEXT_COL FROM " + TABLE_NAME + " WHERE " + "TEXT_MATCH(" + SKILLS_TEXT_COL_NAME
+            + ", '\"distributed systems\"', 'parser=CLASSIC') AND " + "TEXT_MATCH(" + SKILLS_TEXT_COL_NAME
+            + ", 'Java', 'parser=STANDARD') AND " + "TEXT_MATCH(" + SKILLS_TEXT_COL_NAME
+            + ", 'C++', 'parser=COMPLEX') LIMIT 50000";
+    testTextSearchSelectQueryHelper(queryDifferentParsers, expectedDifferentColumnsAnd.size(), false,
+        expectedDifferentColumnsAnd);
+  }
+
+  @Test
+  public void testTextFilterOptimizerWithWildcardsSameOptions()
+      throws Exception {
+    // Test that optimizer works when all TEXT_MATCH expressions have the same options with wildcards
+    String query =
+        "SELECT INT_COL, SKILLS_TEXT_COL FROM " + TABLE_NAME + " WHERE " + "TEXT_MATCH(" + SKILLS_TEXT_COL_NAME
+            + ", '*CUDA*', 'parser=CLASSIC,allowLeadingWildcard=true') AND " + "TEXT_MATCH(" + SKILLS_TEXT_COL_NAME
+            + ", '*Python*', 'parser=CLASSIC,allowLeadingWildcard=true') LIMIT 50000";
+
+    BrokerResponseNative brokerResponse = getBrokerResponseForOptimizedQuery(query, SCHEMA);
+    assertTrue(brokerResponse.getNumDocsScanned() > 0, "Query should scan some documents");
+  }
+
+  @Test
+  public void testTextFilterOptimizerWithWildcardsDifferentOptions()
+      throws Exception {
+    // This should pass: trailing wildcard is allowed by default
+    String queryTrailing =
+        "SELECT INT_COL, SKILLS_TEXT_COL FROM " + TABLE_NAME + " WHERE " + "TEXT_MATCH(" + SKILLS_TEXT_COL_NAME
+            + ", '*CUDA*', 'parser=CLASSIC,allowLeadingWildcard=true') AND " + "TEXT_MATCH(" + SKILLS_TEXT_COL_NAME
+            + ", 'Python*', 'parser=STANDARD') LIMIT 50000";
+    BrokerResponseNative responseTrailing = getBrokerResponseForOptimizedQuery(queryTrailing, SCHEMA);
+    assertTrue(responseTrailing.getNumDocsScanned() > 0, "Trailing wildcard should scan some documents");
+
+    // This should fail: leading wildcard is NOT allowed with parser=STANDARD
+    // The optimizer should NOT merge these expressions because they have options
+    String queryLeading =
+        "SELECT INT_COL, SKILLS_TEXT_COL FROM " + TABLE_NAME + " WHERE " + "TEXT_MATCH(" + SKILLS_TEXT_COL_NAME
+            + ", '*CUDA*', 'parser=CLASSIC,allowLeadingWildcard=true') AND " + "TEXT_MATCH(" + SKILLS_TEXT_COL_NAME
+            + ", '*Python*', 'parser=STANDARD') LIMIT 50000";
+
+    BrokerResponseNative responseLeading = getBrokerResponseForOptimizedQuery(queryLeading, SCHEMA);
+    List<QueryProcessingException> exceptions = responseLeading.getExceptions();
+    assertFalse(exceptions.isEmpty(), "Expected error for leading wildcard with parser=STANDARD");
+    String errorMsg = exceptions.toString();
+    assertTrue(errorMsg.contains("Leading wildcard is not allowed") || errorMsg.contains(
+            "Failed while searching the text index"),
+        "Expected error related to leading wildcard or text search failure, got: " + errorMsg);
+  }
+
+  @Test
+  public void testTextSearchWithMinimumShouldMatchParser()
+      throws Exception {
+    // Test 1: Require at least 2 out of 3 terms (minimumShouldMatch=2) - AWS hadoop big
+    List<Object[]> expectedMin2Of3 = new ArrayList<>();
+    expectedMin2Of3.add(new Object[]{
+        1008, "Amazon EC2, AWS, hadoop, big data, spark, building high performance scalable systems, building and "
+          + "deploying large scale production systems, concurrency, multi-threading, Java, C++, CPU processing"
+    });
+
+    String queryMin2Of3 =
+        "SELECT INT_COL, SKILLS_TEXT_COL FROM " + TABLE_NAME + " WHERE TEXT_MATCH(" + SKILLS_TEXT_COL_NAME
+            + ", 'AWS hadoop big', 'parser=MATCH,minimumShouldMatch=2') LIMIT 50000";
+    testTextSearchSelectQueryHelper(queryMin2Of3, expectedMin2Of3.size(), false, expectedMin2Of3);
+
+    // Test 2: Percentage minimum_should_match - require at least 60% (2 out of 3 terms)
+    String queryMin80Percent =
+        "SELECT INT_COL, SKILLS_TEXT_COL FROM " + TABLE_NAME + " WHERE TEXT_MATCH(" + SKILLS_TEXT_COL_NAME
+            + ", 'AWS hadoop big', 'parser=MATCH,minimumShouldMatch=80%') LIMIT 50000";
+    testTextSearchSelectQueryHelper(queryMin80Percent, expectedMin2Of3.size(), false, expectedMin2Of3);
+
+    // Test 3: Require at least 1 out of 2 terms (minimumShouldMatch=1) - Stanford Tensor
+    List<Object[]> expectedMin1Of2 = new ArrayList<>();
+    expectedMin1Of2.add(new Object[]{
+        1004, "Machine learning, Tensor flow, Java, Stanford university,"
+    });
+    expectedMin1Of2.add(new Object[]{
+        1007, "C++, Python, Tensor flow, database kernel, storage, indexing and transaction processing, building "
+          + "large scale systems, Machine learning"
+    });
+    expectedMin1Of2.add(new Object[]{
+        1016, "CUDA, GPU processing, Tensor flow, Pandas, Python, Jupyter notebook, spark, Machine learning, building"
+          + " high performance scalable systems"
+    });
+
+    String queryMin1Of2 =
+        "SELECT INT_COL, SKILLS_TEXT_COL FROM " + TABLE_NAME + " WHERE TEXT_MATCH(" + SKILLS_TEXT_COL_NAME
+            + ", 'Stanford Tensor', 'parser=MATCH,minimumShouldMatch=1') LIMIT 50000";
+    testTextSearchSelectQueryHelper(queryMin1Of2, expectedMin1Of2.size(), false, expectedMin1Of2);
+
+    // Test 4: Require at least 3 out of 4 terms (minimumShouldMatch=3) - Apache Kafka publish subscribe
+    List<Object[]> expectedMin3Of4 = new ArrayList<>();
+    expectedMin3Of4.add(new Object[]{
+        1017, "Distributed systems, Apache Kafka, publish-subscribe, building and deploying large scale production "
+          + "systems, concurrency, multi-threading, C++, CPU processing, Java"
+    });
+
+    String queryMin3Of4 =
+        "SELECT INT_COL, SKILLS_TEXT_COL FROM " + TABLE_NAME + " WHERE TEXT_MATCH(" + SKILLS_TEXT_COL_NAME
+            + ", 'Apache Kafka publish subscribe', 'parser=MATCH,minimumShouldMatch=3') LIMIT 50000";
+    testTextSearchSelectQueryHelper(queryMin3Of4, expectedMin3Of4.size(), false, expectedMin3Of4);
+
+    // Test 5: Require all 3 terms (minimumShouldMatch=3) - AWS hadoop spark
+    List<Object[]> expectedMin3Of3 = new ArrayList<>();
+    expectedMin3Of3.add(new Object[]{
+        1008, "Amazon EC2, AWS, hadoop, big data, spark, building high performance scalable systems, building and "
+          + "deploying large scale production systems, concurrency, multi-threading, Java, C++, CPU processing"
+    });
+
+    String queryMin3Of3 =
+        "SELECT INT_COL, SKILLS_TEXT_COL FROM " + TABLE_NAME + " WHERE TEXT_MATCH(" + SKILLS_TEXT_COL_NAME
+            + ", 'AWS hadoop spark', 'parser=MATCH,minimumShouldMatch=3') LIMIT 50000";
+    testTextSearchSelectQueryHelper(queryMin3Of3, expectedMin3Of3.size(), false, expectedMin3Of3);
   }
 }

@@ -24,16 +24,15 @@ import java.util.Set;
 import java.util.function.Function;
 import org.apache.pinot.core.data.manager.InstanceDataManager;
 import org.apache.pinot.core.data.manager.realtime.RealtimeSegmentDataManager;
+import org.apache.pinot.core.data.manager.realtime.RealtimeTableDataManager;
 import org.apache.pinot.spi.stream.StreamPartitionMsgOffset;
 
 
-/**
- * This class is used at startup time to have a more accurate estimate of the catchup period in which no query execution
- * happens and consumers try to catch up to the latest messages available in streams.
- * To achieve this, every time status check is called - {@link #getNumConsumingSegmentsNotReachedIngestionCriteria} -
- * for each consuming segment, we check if segment's latest ingested offset has reached the latest stream offset that's
- * fetched once at startup time.
- */
+/// This class is used at startup time to have a more accurate estimate of the catchup period in which no query
+/// execution happens and consumers try to catch up to the latest messages available in streams. To achieve this, every
+/// time status check is called - [#getNumConsumingSegmentsNotReachedIngestionCriteria] - for each consuming
+/// segment, we check if segment's stream position has reached the latest stream offset that's fetched once at startup
+/// time.
 public class OffsetBasedConsumptionStatusChecker extends IngestionBasedConsumptionStatusChecker {
 
   public OffsetBasedConsumptionStatusChecker(InstanceDataManager instanceDataManager,
@@ -42,18 +41,20 @@ public class OffsetBasedConsumptionStatusChecker extends IngestionBasedConsumpti
   }
 
   @Override
-  protected boolean isSegmentCaughtUp(String segmentName, RealtimeSegmentDataManager rtSegmentDataManager) {
-    StreamPartitionMsgOffset latestIngestedOffset = rtSegmentDataManager.getCurrentOffset();
+  protected boolean isSegmentCaughtUp(String segmentName, RealtimeSegmentDataManager rtSegmentDataManager,
+      RealtimeTableDataManager realtimeTableDataManager) {
+    // The stream position includes progress across offsets that never deliver a record, such as Kafka commit markers.
+    StreamPartitionMsgOffset streamPosition = rtSegmentDataManager.getStreamPosition();
     StreamPartitionMsgOffset latestStreamOffset = rtSegmentDataManager.getLatestStreamOffsetAtStartupTime();
 
-    if (isOffsetCaughtUp(segmentName, latestIngestedOffset, latestStreamOffset)) {
-      _logger.info("Segment {} with latest ingested offset {} has caught up to the latest stream offset {}",
-          segmentName, latestIngestedOffset, latestStreamOffset);
+    if (isOffsetCaughtUp(segmentName, streamPosition, latestStreamOffset)) {
+      _logger.info("Segment {} with stream position {} has caught up to the latest stream offset {}", segmentName,
+          streamPosition, latestStreamOffset);
       return true;
     }
 
-    _logger.info("Latest ingested offset {} in segment {} is smaller than stream latest available offset {} ",
-        latestIngestedOffset, segmentName, latestStreamOffset);
+    _logger.info("Stream position {} in segment {} is smaller than stream latest available offset {}", streamPosition,
+        segmentName, latestStreamOffset);
     return false;
   }
 }

@@ -36,9 +36,7 @@ import static org.testng.Assert.fail;
 
 public class StreamConfigTest {
 
-  /**
-   * Checks that we fail if any of the mandatory properties are missing
-   */
+  /// Checks that we fail if any of the mandatory properties are missing
   @Test
   public void testStreamConfig() {
     String streamType = "fakeStream";
@@ -113,9 +111,7 @@ public class StreamConfigTest {
     }
   }
 
-  /**
-   * Checks that we use defaults where applicable
-   */
+  /// Checks that we use defaults where applicable
   @Test
   public void testStreamConfigDefaults() {
     String streamType = "fakeStream";
@@ -206,9 +202,7 @@ public class StreamConfigTest {
     assertEquals(streamConfig.getFlushThresholdSegmentSizeBytes(), DataSizeUtils.toBytes("10M"));
   }
 
-  /**
-   * Checks that we fail on invalid properties or use defaults
-   */
+  /// Checks that we fail on invalid properties or use defaults
   @Test
   public void testStreamConfigValidations() {
     String streamType = "fakeStream";
@@ -301,9 +295,7 @@ public class StreamConfigTest {
     }
   }
 
-  /**
-   * Checks that we return the right flush threshold for regular vs llc configs
-   */
+  /// Checks that we return the right flush threshold for regular vs llc configs
   @Test
   public void testFlushThresholdStreamConfigs() {
     StreamConfig streamConfig;
@@ -366,5 +358,44 @@ public class StreamConfigTest {
     assertEquals(streamConfig.getFlushThresholdRows(), Integer.parseInt(flushThresholdRowsLLC));
     assertEquals(streamConfig.getFlushThresholdSegmentRows(), -1);
     assertEquals(streamConfig.getFlushThresholdSegmentSizeBytes(), -1);
+  }
+
+  @Test
+  public void testDecodeRetryConfigs() {
+    String streamType = "fakeStream";
+    Map<String, String> streamConfigMap = new HashMap<>();
+    streamConfigMap.put(StreamConfigProperties.STREAM_TYPE, streamType);
+    streamConfigMap.put(
+        StreamConfigProperties.constructStreamProperty(streamType, StreamConfigProperties.STREAM_TOPIC_NAME),
+        "fakeTopic");
+    streamConfigMap.put(
+        StreamConfigProperties.constructStreamProperty(streamType, StreamConfigProperties.STREAM_DECODER_CLASS),
+        FakeStreamMessageDecoder.class.getName());
+    assertEquals(new StreamConfig("fakeTable_REALTIME", streamConfigMap).getDecodeRetryMaxBackoffMillis(),
+        StreamConfig.DEFAULT_DECODE_RETRY_MAX_BACKOFF_MILLIS);
+
+    streamConfigMap.put(StreamConfigProperties.DECODE_RETRY_MAX_BACKOFF_MILLIS, "2500");
+    assertEquals(new StreamConfig("fakeTable_REALTIME", streamConfigMap).getDecodeRetryMaxBackoffMillis(), 2500L);
+
+    // Invalid values fall back to the default instead of failing the stream config
+    for (String invalidValue : new String[]{"abc", "0", "-1"}) {
+      streamConfigMap.put(StreamConfigProperties.DECODE_RETRY_MAX_BACKOFF_MILLIS, invalidValue);
+      assertEquals(new StreamConfig("fakeTable_REALTIME", streamConfigMap).getDecodeRetryMaxBackoffMillis(),
+          StreamConfig.DEFAULT_DECODE_RETRY_MAX_BACKOFF_MILLIS, invalidValue);
+    }
+
+    // No limit on the retry duration by default, and 0 disables retries
+    assertEquals(new StreamConfig("fakeTable_REALTIME", streamConfigMap).getDecodeRetryMaxDurationMillis(),
+        Long.MAX_VALUE);
+    for (String value : new String[]{"0", "60000"}) {
+      streamConfigMap.put(StreamConfigProperties.DECODE_RETRY_MAX_DURATION_MILLIS, value);
+      assertEquals(new StreamConfig("fakeTable_REALTIME", streamConfigMap).getDecodeRetryMaxDurationMillis(),
+          Long.parseLong(value));
+    }
+    for (String invalidValue : new String[]{"abc", "-1"}) {
+      streamConfigMap.put(StreamConfigProperties.DECODE_RETRY_MAX_DURATION_MILLIS, invalidValue);
+      assertEquals(new StreamConfig("fakeTable_REALTIME", streamConfigMap).getDecodeRetryMaxDurationMillis(),
+          StreamConfig.DEFAULT_DECODE_RETRY_MAX_DURATION_MILLIS, invalidValue);
+    }
   }
 }

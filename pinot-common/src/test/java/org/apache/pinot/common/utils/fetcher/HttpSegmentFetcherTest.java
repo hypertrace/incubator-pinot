@@ -18,21 +18,30 @@
  */
 package org.apache.pinot.common.utils.fetcher;
 
+import com.sun.net.httpserver.HttpServer;
 import java.io.File;
+import java.io.IOException;
+import java.net.InetSocketAddress;
 import java.net.URI;
+import java.nio.file.Files;
 import java.util.List;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.function.Supplier;
 import org.apache.commons.io.FileUtils;
+import org.apache.hc.core5.http.HttpStatus;
+import org.apache.pinot.common.exception.HttpErrorStatusException;
 import org.apache.pinot.common.utils.FileUploadDownloadClient;
 import org.apache.pinot.spi.env.PinotConfiguration;
 import org.apache.pinot.spi.utils.retry.AttemptsExceededException;
+import org.apache.pinot.spi.utils.retry.RetriableOperationException;
 import org.testng.Assert;
 import org.testng.annotations.BeforeClass;
 import org.testng.annotations.Test;
 
 import static org.apache.pinot.common.utils.fetcher.HttpSegmentFetcher.*;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
@@ -125,5 +134,91 @@ public class HttpSegmentFetcherTest {
     HttpSegmentFetcher segmentFetcher = getSegmentFetcher(client);
     List<URI> uris = List.of();
     segmentFetcher.fetchSegmentToLocal(SEGMENT_NAME, () -> uris, SEGMENT_FILE);
+  }
+
+  @Test
+  public void testUploadFetchDoesNotFollowRedirects()
+      throws Exception {
+    HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+    File dest = Files.createTempFile("upload-segment", ".tar.gz").toFile();
+    try (FileUploadDownloadClient client = new FileUploadDownloadClient()) {
+      server.createContext("/redirect", exchange -> {
+        exchange.getResponseHeaders().set("Location", "/segment");
+        exchange.sendResponseHeaders(HttpStatus.SC_MOVED_TEMPORARILY, -1);
+        exchange.close();
+      });
+      server.createContext("/segment", exchange -> {
+        exchange.sendResponseHeaders(HttpStatus.SC_OK, 1);
+        exchange.getResponseBody().write(0);
+        exchange.close();
+      });
+      server.start();
+      HttpSegmentFetcher fetcher = new HttpSegmentFetcher();
+      fetcher.setHttpClient(client);
+      fetcher.init(_fetcherConfig);
+      URI redirect = URI.create("http://127.0.0.1:" + server.getAddress().getPort() + "/redirect");
+
+      RetriableOperationException exception = Assert.expectThrows(RetriableOperationException.class,
+          () -> fetcher.fetchSegmentToLocalForUpload(redirect, dest));
+      Assert.assertTrue(exception.getCause() instanceof HttpErrorStatusException);
+      Assert.assertEquals(((HttpErrorStatusException) exception.getCause()).getStatusCode(),
+          HttpStatus.SC_MOVED_TEMPORARILY);
+      Assert.assertEquals(dest.length(), 0L);
+
+      fetcher.fetchSegmentToLocal(redirect, dest);
+      Assert.assertEquals(dest.length(), 1L);
+    } finally {
+      server.stop(0);
+      FileUtils.deleteQuietly(dest);
+    }
+  }
+
+  @Test
+  public void testFetchUntarSegmentToLocalStreamedSucceedAtFirstAttempt()
+      throws Exception {
+    FileUploadDownloadClient client = mock(FileUploadDownloadClient.class);
+    when(client.downloadUntarFileStreamed(any(), any(), any(), any(), anyLong(), anyInt(), anyInt())).thenReturn(
+        SEGMENT_FILE);
+    HttpSegmentFetcher segmentFetcher = getSegmentFetcher(client);
+    List<URI> uris = List.of(new URI("http://h1:8080"), new URI("http://h2:8080"));
+    File result = segmentFetcher.fetchUntarSegmentToLocalStreamed(SEGMENT_NAME, () -> uris, SEGMENT_FILE, -1);
+    Assert.assertEquals(result, SEGMENT_FILE);
+  }
+
+  @Test(expectedExceptions = AttemptsExceededException.class)
+  public void testFetchUntarSegmentToLocalStreamedAllDownloadAttemptsFailed()
+      throws Exception {
+    FileUploadDownloadClient client = mock(FileUploadDownloadClient.class);
+    // All attempts failed
+    when(client.downloadUntarFileStreamed(any(), any(), any(), any(), anyLong(), anyInt(), anyInt())).thenThrow(
+        new IOException("Failed to download"));
+    HttpSegmentFetcher segmentFetcher = getSegmentFetcher(client);
+    List<URI> uris = List.of(new URI("http://h1:8080"), new URI("http://h2:8080"));
+    segmentFetcher.fetchUntarSegmentToLocalStreamed(SEGMENT_NAME, () -> uris, SEGMENT_FILE, -1);
+  }
+
+  @Test
+  public void testFetchUntarSegmentToLocalStreamedSuccessAfterRetry()
+      throws Exception {
+    FileUploadDownloadClient client = mock(FileUploadDownloadClient.class);
+    // The first two attempts failed and the last attempt succeeded
+    when(client.downloadUntarFileStreamed(any(), any(), any(), any(), anyLong(), anyInt(), anyInt())).thenThrow(
+        new IOException("Failed to download")).thenThrow(new IOException("Failed to download"))
+        .thenReturn(SEGMENT_FILE);
+    HttpSegmentFetcher segmentFetcher = getSegmentFetcher(client);
+    List<URI> uris = List.of(new URI("http://h1:8080"), new URI("http://h2:8080"));
+    File result = segmentFetcher.fetchUntarSegmentToLocalStreamed(SEGMENT_NAME, () -> uris, SEGMENT_FILE, -1);
+    Assert.assertEquals(result, SEGMENT_FILE);
+  }
+
+  @Test(expectedExceptions = AttemptsExceededException.class)
+  public void testFetchUntarSegmentToLocalStreamedFailureWithNoPeerServers()
+      throws Exception {
+    FileUploadDownloadClient client = mock(FileUploadDownloadClient.class);
+    when(client.downloadUntarFileStreamed(any(), any(), any(), any(), anyLong(), anyInt(), anyInt())).thenReturn(
+        SEGMENT_FILE);
+    HttpSegmentFetcher segmentFetcher = getSegmentFetcher(client);
+    List<URI> uris = List.of();
+    segmentFetcher.fetchUntarSegmentToLocalStreamed(SEGMENT_NAME, () -> uris, SEGMENT_FILE, -1);
   }
 }

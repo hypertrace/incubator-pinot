@@ -17,26 +17,23 @@
  * under the License.
  */
 package org.apache.pinot.controller.helix.core.rebalance;
-
-import com.fasterxml.jackson.databind.JsonNode;
-import java.io.IOException;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import javax.annotation.Nullable;
-import org.apache.commons.collections.CollectionUtils;
-import org.apache.hc.client5.http.impl.io.PoolingHttpClientConnectionManager;
+import org.apache.commons.collections4.CollectionUtils;
 import org.apache.pinot.common.assignment.InstanceAssignmentConfigUtils;
-import org.apache.pinot.common.exception.InvalidConfigException;
 import org.apache.pinot.common.restlet.resources.DiskUsageInfo;
-import org.apache.pinot.common.utils.PauselessConsumptionUtils;
+import org.apache.pinot.common.restlet.resources.RebalanceConfig;
+import org.apache.pinot.common.restlet.resources.RebalancePreCheckerResult;
+import org.apache.pinot.common.restlet.resources.RebalanceSummaryResult;
 import org.apache.pinot.controller.helix.core.PinotHelixResourceManager;
 import org.apache.pinot.controller.helix.core.assignment.segment.SegmentAssignmentUtils;
-import org.apache.pinot.controller.util.TableMetadataReader;
 import org.apache.pinot.controller.util.TableSizeReader;
 import org.apache.pinot.controller.validation.ResourceUtilizationInfo;
 import org.apache.pinot.spi.config.table.TableConfig;
@@ -52,17 +49,15 @@ import org.slf4j.LoggerFactory;
 
 
 public class DefaultRebalancePreChecker implements RebalancePreChecker {
-  public static final String NEEDS_RELOAD_STATUS = "needsReloadStatus";
   public static final String IS_MINIMIZE_DATA_MOVEMENT = "isMinimizeDataMovement";
-  public static final String DISK_UTILIZATION_DURING_REBALANCE = "diskUtilizationDuringRebalance";
-  public static final String DISK_UTILIZATION_AFTER_REBALANCE = "diskUtilizationAfterRebalance";
+  public static final String DISK_UTILIZATION = "diskUtilization";
   public static final String REBALANCE_CONFIG_OPTIONS = "rebalanceConfigOptions";
   public static final String REPLICA_GROUPS_INFO = "replicaGroupsInfo";
 
   public static final int SEGMENT_ADD_THRESHOLD = 200;
   public static final int RECOMMENDED_BATCH_SIZE = 200;
 
-  private static double _diskUtilizationThreshold;
+  private static double _defaultDiskUtilizationThreshold;
 
   protected PinotHelixResourceManager _pinotHelixResourceManager;
   protected ExecutorService _executorService;
@@ -72,7 +67,7 @@ public class DefaultRebalancePreChecker implements RebalancePreChecker {
       double diskUtilizationThreshold) {
     _pinotHelixResourceManager = pinotHelixResourceManager;
     _executorService = executorService;
-    _diskUtilizationThreshold = diskUtilizationThreshold;
+    _defaultDiskUtilizationThreshold = diskUtilizationThreshold;
   }
 
   @Override
@@ -86,22 +81,26 @@ public class DefaultRebalancePreChecker implements RebalancePreChecker {
 
     tableRebalanceLogger.info("Start pre-checks");
 
-    Map<String, RebalancePreCheckerResult> preCheckResult = new HashMap<>();
-    // Check for reload status
-    preCheckResult.put(NEEDS_RELOAD_STATUS, checkReloadNeededOnServers(tableNameWithType, tableRebalanceLogger));
+    // Right now pre-check items are done sequentially. If pre-check items are to be done in parallel, we should not
+    // use linked hash map but to sort the result in the end
+    Map<String, RebalancePreCheckerResult> preCheckResult = new LinkedHashMap<>();
     // Check whether minimizeDataMovement is set in TableConfig
     preCheckResult.put(IS_MINIMIZE_DATA_MOVEMENT,
         checkIsMinimizeDataMovement(tableConfig, rebalanceConfig, tableRebalanceLogger));
-    // Check if all servers involved in the rebalance have enough disk space for rebalance operation.
+    // Determine the disk utilization threshold to use - either from rebalance config override or default
+    double diskUtilizationThreshold = rebalanceConfig.getDiskUtilizationThreshold() >= 0.0
+        ? rebalanceConfig.getDiskUtilizationThreshold() : _defaultDiskUtilizationThreshold;
+    // clip the disk utilization threshold to [0.0, 1.0]
+    if (diskUtilizationThreshold > 1.0) {
+      tableRebalanceLogger.warn("Provided disk utilization threshold {} is greater than 1.0, clipping to 1.0",
+          diskUtilizationThreshold);
+      diskUtilizationThreshold = 1.0;
+    }
+
+    // Check if all servers involved in the rebalance have enough disk space, both while the rebalance is running and
+    // once it is done.
     // Notice this check could have false positives (disk utilization is subject to change by other operations anytime)
-    preCheckResult.put(DISK_UTILIZATION_DURING_REBALANCE,
-        checkDiskUtilization(preCheckContext.getCurrentAssignment(), preCheckContext.getTargetAssignment(),
-            preCheckContext.getTableSubTypeSizeDetails(), _diskUtilizationThreshold, true));
-    // Check if all servers involved in the rebalance will have enough disk space after the rebalance.
-    // TODO: give this check a separate threshold other than the disk utilization threshold
-    preCheckResult.put(DISK_UTILIZATION_AFTER_REBALANCE,
-        checkDiskUtilization(preCheckContext.getCurrentAssignment(), preCheckContext.getTargetAssignment(),
-            preCheckContext.getTableSubTypeSizeDetails(), _diskUtilizationThreshold, false));
+    preCheckResult.put(DISK_UTILIZATION, checkDiskUtilization(preCheckContext, diskUtilizationThreshold));
 
     preCheckResult.put(REBALANCE_CONFIG_OPTIONS, checkRebalanceConfig(rebalanceConfig, tableConfig,
         preCheckContext.getCurrentAssignment(), preCheckContext.getTargetAssignment(),
@@ -113,48 +112,7 @@ public class DefaultRebalancePreChecker implements RebalancePreChecker {
     return preCheckResult;
   }
 
-  /**
-   * Checks if the current segments on any servers needs a reload (table config or schema change that hasn't been
-   * applied yet). This check does not guarantee that the segments in deep store are up to date.
-   * TODO: Add an API to check for whether segments in deep store are up to date with the table configs and schema
-   *       and add a pre-check here to call that API.
-   */
-  private RebalancePreCheckerResult checkReloadNeededOnServers(String tableNameWithType, Logger tableRebalanceLogger) {
-    tableRebalanceLogger.info("Fetching whether reload is needed");
-    Boolean needsReload = null;
-    if (_executorService == null) {
-      tableRebalanceLogger.warn("Executor service is null, skipping needsReload check");
-      return RebalancePreCheckerResult.error("Could not determine needReload status, run needReload API manually");
-    }
-    try (PoolingHttpClientConnectionManager connectionManager = new PoolingHttpClientConnectionManager()) {
-      TableMetadataReader metadataReader = new TableMetadataReader(_executorService, connectionManager,
-          _pinotHelixResourceManager);
-      TableMetadataReader.TableReloadJsonResponse needsReloadMetadataPair =
-          metadataReader.getServerCheckSegmentsReloadMetadata(tableNameWithType, 30_000);
-      Map<String, JsonNode> needsReloadMetadata = needsReloadMetadataPair.getServerReloadJsonResponses();
-      int failedResponses = needsReloadMetadataPair.getNumFailedResponses();
-      tableRebalanceLogger.info("Received {} needs reload responses and {} failed responses from servers assigned "
-          + "to table", needsReloadMetadata.size(), failedResponses);
-      needsReload = needsReloadMetadata.values().stream().anyMatch(value -> value.get("needReload").booleanValue());
-      if (!needsReload && failedResponses > 0) {
-        tableRebalanceLogger.warn(
-            "Received {} failed responses from servers and needsReload is false from returned responses, "
-                + "check needsReload status manually", failedResponses);
-        needsReload = null;
-      }
-    } catch (InvalidConfigException | IOException e) {
-      tableRebalanceLogger.warn("Caught exception while trying to fetch reload status from servers", e);
-    }
-
-    return needsReload == null
-        ? RebalancePreCheckerResult.error("Could not determine needReload status, run needReload API manually")
-        : !needsReload ? RebalancePreCheckerResult.pass("No need to reload")
-            : RebalancePreCheckerResult.warn("Reload needed prior to running rebalance");
-  }
-
-  /**
-   * Checks if minimize data movement is set for the given table in the TableConfig
-   */
+  /// Checks if minimize data movement is set for the given table in the TableConfig
   private RebalancePreCheckerResult checkIsMinimizeDataMovement(TableConfig tableConfig,
       RebalanceConfig rebalanceConfig, Logger tableRebalanceLogger) {
     tableRebalanceLogger.info("Checking whether minimizeDataMovement is set");
@@ -195,13 +153,12 @@ public class DefaultRebalancePreChecker implements RebalancePreChecker {
           }
           if (instanceAssignmentConfigConsuming.isMinimizeDataMovement()) {
             return rebalanceConfig.getMinimizeDataMovement() == Enablement.DISABLE
-                ? RebalancePreCheckerResult.warn(
-                "minimizeDataMovement is enabled for CONSUMING segments in table config but it's overridden "
-                    + "with disabled")
+                ? RebalancePreCheckerResult.warn("minimizeDataMovement is enabled for CONSUMING segments in table "
+                + "config but it's overridden with disabled")
                 : RebalancePreCheckerResult.pass("minimizeDataMovement is enabled");
           }
-          return RebalancePreCheckerResult.warn(
-              "minimizeDataMovement is not enabled for CONSUMING segments, but instance assignment is allowed");
+          return RebalancePreCheckerResult.warn("minimizeDataMovement is not enabled for CONSUMING segments, but "
+              + "instance assignment is allowed");
         }
         return RebalancePreCheckerResult.pass("Instance assignment not allowed, no need for minimizeDataMovement");
       }
@@ -225,55 +182,70 @@ public class DefaultRebalancePreChecker implements RebalancePreChecker {
         if (instanceAssignmentConfigCompleted.isMinimizeDataMovement()
             && instanceAssignmentConfigConsuming.isMinimizeDataMovement()) {
           return rebalanceConfig.getMinimizeDataMovement() == Enablement.DISABLE
-              ? RebalancePreCheckerResult.warn(
-              "minimizeDataMovement is enabled for both COMPLETED and CONSUMING segments in table config but it's "
-                  + "overridden with disabled")
+              ? RebalancePreCheckerResult.warn("minimizeDataMovement is enabled for both COMPLETED and CONSUMING "
+              + "segments in table config but it's overridden with disabled")
               : RebalancePreCheckerResult.pass("minimizeDataMovement is enabled");
         }
-        return RebalancePreCheckerResult.warn(
-            "minimizeDataMovement is not enabled for either or both COMPLETED and CONSUMING segments, but instance "
-                + "assignment is allowed for both");
+        return RebalancePreCheckerResult.warn("minimizeDataMovement is not enabled for either or both COMPLETED and "
+            + "CONSUMING segments, but instance assignment is allowed for both");
       } else if (instanceAssignmentConfigConsuming != null) {
         if (rebalanceConfig.getMinimizeDataMovement() == Enablement.ENABLE) {
           return RebalancePreCheckerResult.pass("minimizeDataMovement is enabled");
         }
         if (instanceAssignmentConfigConsuming.isMinimizeDataMovement()) {
           return rebalanceConfig.getMinimizeDataMovement() == Enablement.DISABLE
-              ? RebalancePreCheckerResult.warn(
-              "minimizeDataMovement is enabled for CONSUMING segments in table config but it's overridden with "
-                  + "disabled")
+              ? RebalancePreCheckerResult.warn("minimizeDataMovement is enabled for CONSUMING segments in table "
+              + "config but it's overridden with disabled")
               : RebalancePreCheckerResult.pass("minimizeDataMovement is enabled");
         }
-        return RebalancePreCheckerResult.warn(
-            "minimizeDataMovement is not enabled for CONSUMING segments, but instance assignment is allowed");
+        return RebalancePreCheckerResult.warn("minimizeDataMovement is not enabled for CONSUMING segments, but "
+            + "instance assignment is allowed");
       } else {
         if (rebalanceConfig.getMinimizeDataMovement() == Enablement.ENABLE) {
           return RebalancePreCheckerResult.pass("minimizeDataMovement is enabled");
         }
         if (instanceAssignmentConfigCompleted.isMinimizeDataMovement()) {
           return rebalanceConfig.getMinimizeDataMovement() == Enablement.DISABLE
-              ? RebalancePreCheckerResult.warn(
-              "minimizeDataMovement is enabled for COMPLETED segments in table config but it's overridden "
-                  + "with disabled")
+              ? RebalancePreCheckerResult.warn("minimizeDataMovement is enabled for COMPLETED segments in table "
+              + "config but it's overridden with disabled")
               : RebalancePreCheckerResult.pass("minimizeDataMovement is enabled");
         }
-        return RebalancePreCheckerResult.warn(
-            "minimizeDataMovement is not enabled for COMPLETED segments, but instance assignment is allowed");
+        return RebalancePreCheckerResult.warn("minimizeDataMovement is not enabled for COMPLETED segments, but "
+            + "instance assignment is allowed");
       }
     } catch (IllegalStateException e) {
-      tableRebalanceLogger.warn(
-          "Error while trying to fetch instance assignment config, assuming minimizeDataMovement is false", e);
+      tableRebalanceLogger.warn("Error while trying to fetch instance assignment config, assuming minimizeDataMovement "
+          + "is false", e);
     }
     return RebalancePreCheckerResult.error("Got exception when fetching instance assignment, check manually");
   }
 
-  private RebalancePreCheckerResult checkDiskUtilization(Map<String, Map<String, String>> currentAssignment,
-      Map<String, Map<String, String>> targetAssignment,
-      TableSizeReader.TableSubTypeSizeDetails tableSubTypeSizeDetails, double threshold, boolean worstCase) {
-    boolean isDiskUtilSafe = true;
-    StringBuilder message =
-        new StringBuilder("UNSAFE. Servers with unsafe disk utilization (>" + (short) (threshold * 100) + "%): ");
-    String sep = "";
+  /// Estimates whether the servers of the target assignment stay within the disk utilization threshold, based on the
+  /// average segment size and the number of segments added to and removed from each server. Two points in time are
+  /// estimated:
+  ///
+  /// - **After the rebalance**, i.e. once every server has both added and removed all the segments it has to. Going
+  ///   over the threshold there is an error whatever the rebalance config, since no way of running the rebalance
+  ///   brings the end state back within the threshold.
+  /// - **During the rebalance**, where a server can transiently hold the segments it is gaining on top of the ones it
+  ///   is about to lose. Only servers actually gaining segments are estimated: one that merely sheds them can only be
+  ///   over the threshold because it already was, which the rebalance neither causes nor can be blamed for. Only
+  ///   `lowDiskMode` rules that peak out, by waiting for the segments to be deleted before adding the new ones, so
+  ///   going over the threshold there is an error unless it is enabled. `downtime` does not help: it replaces the
+  ///   IdealState with the target assignment in one go, without ordering the drops before the adds. Worse, that
+  ///   one-shot path skips the incremental one `lowDiskMode` acts on, so `downtime` cancels `lowDiskMode` out
+  ///   entirely. `bestEfforts` weakens it rather than cancelling it — the deletes are still awaited, just no longer
+  ///   unconditionally — so it downgrades the result to a warning instead of an error.
+  ///
+  /// Every segment is assumed to take up disk space on each server it is assigned to. Downstream projects where that
+  /// does not hold (e.g. because a segment can be stored outside of the server, as indicated by
+  /// [TierConfig#getTierBackend()]) can override this.
+  protected RebalancePreCheckerResult checkDiskUtilization(PreCheckContext preCheckContext, double threshold) {
+    Map<String, Map<String, String>> currentAssignment = preCheckContext.getCurrentAssignment();
+    Map<String, Map<String, String>> targetAssignment = preCheckContext.getTargetAssignment();
+    TableSizeReader.TableSubTypeSizeDetails tableSubTypeSizeDetails = preCheckContext.getTableSubTypeSizeDetails();
+    List<String> serversUnsafeDuringRebalance = new ArrayList<>();
+    List<String> serversUnsafeAfterRebalance = new ArrayList<>();
     Map<String, Set<String>> existingServersToSegmentMap = new HashMap<>();
     Map<String, Set<String>> newServersToSegmentMap = new HashMap<>();
 
@@ -298,8 +270,7 @@ public class DefaultRebalancePreChecker implements RebalancePreChecker {
       if (diskUsage.getTotalSpaceBytes() < 0) {
         return RebalancePreCheckerResult.warn(
             "Disk usage info has not been updated. Try later or set controller.resource.utilization.checker.initial"
-                + ".delay to a"
-                + " shorter period");
+                + ".delay to a shorter period");
       }
 
       Set<String> segmentSet = entry.getValue();
@@ -320,27 +291,65 @@ public class DefaultRebalancePreChecker implements RebalancePreChecker {
       long diskUtilizationGain = newSegmentSet.size() * avgSegmentSize;
       long diskUtilizationLoss = removedSegmentSet.size() * avgSegmentSize;
 
-      long diskUtilizationFootprint =
-          diskUsage.getUsedSpaceBytes() + diskUtilizationGain - (worstCase ? 0 : diskUtilizationLoss);
-      double diskUtilizationFootprintRatio =
-          (double) diskUtilizationFootprint / diskUsage.getTotalSpaceBytes();
-
-      if (diskUtilizationFootprintRatio >= threshold) {
-        isDiskUtilSafe = false;
-        message.append(sep)
-            .append(server)
-            .append(String.format(" (%d%%)", (short) (diskUtilizationFootprintRatio * 100)));
-        sep = ", ";
+      // While the rebalance is running, the segments being added can co-exist with the ones being removed. A server
+      // gaining nothing never builds up that transient usage: it is only ever over the threshold because it already
+      // was, which is not something this rebalance causes nor something lowDiskMode could do anything about. If it is
+      // still over once the rebalance is done, the estimate below catches it
+      if (diskUtilizationGain > 0) {
+        addIfOverThreshold(serversUnsafeDuringRebalance, server,
+            (double) (diskUsage.getUsedSpaceBytes() + diskUtilizationGain) / diskUsage.getTotalSpaceBytes(), threshold);
       }
+      addIfOverThreshold(serversUnsafeAfterRebalance, server,
+          (double) (diskUsage.getUsedSpaceBytes() + diskUtilizationGain - diskUtilizationLoss)
+              / diskUsage.getTotalSpaceBytes(), threshold);
     }
-    return isDiskUtilSafe ? RebalancePreCheckerResult.pass(
-        String.format("Within threshold (<%d%%)", (short) (threshold * 100)))
-        : RebalancePreCheckerResult.error(message.toString());
+
+    // A server over the threshold once the rebalance is done is over it during the rebalance as well, so the end state
+    // is what to report first: it is both the more severe problem and the one that has to be solved by adding capacity
+    // rather than by tuning the rebalance config
+    if (!serversUnsafeAfterRebalance.isEmpty()) {
+      return RebalancePreCheckerResult.error(
+          getUnsafeDiskUtilizationMessage("AFTER rebalance", serversUnsafeAfterRebalance, threshold));
+    }
+    String withinThreshold = String.format("Within threshold (<%d%%)", (short) (threshold * 100));
+    if (serversUnsafeDuringRebalance.isEmpty()) {
+      return RebalancePreCheckerResult.pass(withinThreshold);
+    }
+    // lowDiskMode is the only way to rule the transient disk usage above out, since it waits for the segments to be
+    // deleted before adding the new ones. It is however only honored by the incremental rebalance path, which downtime
+    // skips altogether by replacing the IdealState with the target assignment in one go
+    RebalanceConfig rebalanceConfig = preCheckContext.getRebalanceConfig();
+    if (rebalanceConfig.isDowntime() || !rebalanceConfig.isLowDiskMode()) {
+      return RebalancePreCheckerResult.error(
+          getUnsafeDiskUtilizationMessage("DURING rebalance", serversUnsafeDuringRebalance, threshold)
+              + (rebalanceConfig.isDowntime()
+              ? ". lowDiskMode, which would delete segments before adding the new ones, has no effect while downtime "
+              + "is enabled"
+              : ". Enable lowDiskMode to delete segments before adding the new ones"));
+    }
+    String serversGoingOver = " Servers that would go over it DURING the rebalance: " + String.join(", ",
+        serversUnsafeDuringRebalance) + ".";
+    return RebalancePreCheckerResult.pass(withinThreshold + " AFTER rebalance." + serversGoingOver + " lowDiskMode "
+        + "avoids that transient disk usage by deleting segments before adding the new ones");
+  }
+
+  private static void addIfOverThreshold(List<String> servers, String server, double utilizationRatio,
+      double threshold) {
+    if (utilizationRatio >= threshold) {
+      servers.add(server + String.format(" (%d%%)", (short) (utilizationRatio * 100)));
+    }
+  }
+
+  /// The threshold is rendered as `>=` because [#addIfOverThreshold] flags a server whose utilization reaches it, not
+  /// only one that exceeds it.
+  private static String getUnsafeDiskUtilizationMessage(String when, List<String> servers, double threshold) {
+    return String.format("UNSAFE. Servers with unsafe disk utilization %s (>=%d%%): %s", when,
+        (short) (threshold * 100), String.join(", ", servers));
   }
 
   private RebalancePreCheckerResult checkRebalanceConfig(RebalanceConfig rebalanceConfig, TableConfig tableConfig,
       Map<String, Map<String, String>> currentAssignment, Map<String, Map<String, String>> targetAssignment,
-      RebalanceSummaryResult rebalanceSummaryResult) {
+      @Nullable RebalanceSummaryResult rebalanceSummaryResult) {
     List<String> warnings = new ArrayList<>();
     boolean pass = true;
     if (rebalanceConfig.isBestEfforts()) {
@@ -350,36 +359,56 @@ public class DefaultRebalancePreChecker implements RebalancePreChecker {
     List<String> segmentsToMove = SegmentAssignmentUtils.getSegmentsToMove(currentAssignment, targetAssignment);
 
     int numReplicas = Integer.MAX_VALUE;
-    if (rebalanceConfig.isDowntime() || PauselessConsumptionUtils.isPauselessEnabled(tableConfig)) {
+    String peerSegmentDownloadScheme = tableConfig.getValidationConfig().getPeerSegmentDownloadScheme();
+    if (rebalanceConfig.isDowntime() || peerSegmentDownloadScheme != null) {
       for (String segment : segmentsToMove) {
         numReplicas = Math.min(targetAssignment.get(segment).size(), numReplicas);
       }
     }
 
+    // For non-peer download enabled tables, warn if downtime is enabled but numReplicas > 1. Should only use
+    // downtime=true for such tables if downtime is indeed acceptable whereas for numReplicas = 1, rebalance cannot
+    // be done without downtime
     if (rebalanceConfig.isDowntime()) {
       if (!segmentsToMove.isEmpty() && numReplicas > 1) {
         pass = false;
         warnings.add("Number of replicas (" + numReplicas + ") is greater than 1, downtime is not recommended.");
       }
+      // Downtime replaces the IdealState with the target assignment in one go, skipping the incremental path that is
+      // the only one honoring lowDiskMode
+      if (rebalanceConfig.isLowDiskMode()) {
+        pass = false;
+        warnings.add("lowDiskMode has no effect when downtime is enabled, disable downtime for segments to be deleted "
+            + "before the new ones are added.");
+      }
     }
 
-    // It was revealed a risk of data loss for pauseless tables during rebalance, when downtime=true or
-    // minAvailableReplicas=0 -- If a segment is being moved and has not yet uploaded to deep store, premature
-    // deletion could cause irrecoverable data loss. This pre-check added as a workaround to warn the potential risk.
-    // TODO: Get to the root cause of the issue and revisit this pre-check.
-    if (PauselessConsumptionUtils.isPauselessEnabled(tableConfig)) {
+    // Peer download enabled tables may have data loss during rebalance, when downtime=true or minAvailableReplicas=0.
+    // The scenario plays out as follows:
+    // 1. If the newly built consuming segment cannot be uploaded to deep store, it may set up the download URI
+    //    as an empty string: ""
+    // 2. When this happens, other servers expect to download the segment from a peer server that built the segment or
+    //    has a copy of the segment
+    // 3. With downtime rebalance (or if minAvailableReplicas=0), the IS may be updated for all the servers of a given
+    //    segment
+    // 4. The above may lead to dropping the existing segments from the existing servers without waiting for the newly
+    //    added servers to download the segment from the peer. In this case since a deep store copy does not exist,
+    //    there is no way to recover this segment without manually re-building it
+    // Thus, to avoid the above data loss scenario, it is not recommended to run downtime rebalance for peer download
+    // enabled tables. This pre-check is added to warn of the potential risk.
+    if (peerSegmentDownloadScheme != null) {
       int minAvailableReplica = rebalanceConfig.getMinAvailableReplicas();
       if (minAvailableReplica < 0) {
         minAvailableReplica = numReplicas + minAvailableReplica;
       }
       if (numReplicas == 1) {
         pass = false;
-        warnings.add(
-            "Replication of the table is 1, which is not recommended for pauseless tables as it may cause data loss "
-                + "during rebalance");
+        warnings.add("Replication of the table is 1, which is not recommended for peer-download enabled tables as it "
+            + "may cause data loss during rebalance");
       } else if (rebalanceConfig.isDowntime() || minAvailableReplica <= 0) {
         pass = false;
-        warnings.add("Downtime or minAvailableReplicas=0 for pauseless tables may cause data loss during rebalance");
+        warnings.add("Downtime or minAvailableReplicas<=0 for peer-download enabled tables may cause data loss during "
+            + "rebalance");
       }
     }
 
@@ -389,8 +418,8 @@ public class DefaultRebalancePreChecker implements RebalancePreChecker {
     }
     if (rebalanceConfig.isBootstrap()) {
       pass = false;
-      warnings.add(
-          "bootstrap is enabled which can cause a large amount of data movement, double check if this is intended");
+      warnings.add("bootstrap is enabled which can cause a large amount of data movement, double check if this is "
+          + "intended");
     }
     if (CollectionUtils.isNotEmpty(tableConfig.getTierConfigsList()) && !rebalanceConfig.isUpdateTargetTier()) {
       pass = false;
@@ -398,16 +427,23 @@ public class DefaultRebalancePreChecker implements RebalancePreChecker {
     }
 
     // --- Batch size per server recommendation check using summary ---
-    int maxSegmentsToAddOnServer = rebalanceSummaryResult.getSegmentInfo().getMaxSegmentsAddedToASingleServer();
-    int batchSizePerServer = rebalanceConfig.getBatchSizePerServer();
-    if (maxSegmentsToAddOnServer > SEGMENT_ADD_THRESHOLD) {
-      if (batchSizePerServer == RebalanceConfig.DISABLE_BATCH_SIZE_PER_SERVER
-          || batchSizePerServer > RECOMMENDED_BATCH_SIZE) {
-        pass = false;
-        warnings.add("Number of segments to add to a single server (" + maxSegmentsToAddOnServer + ") is high (>"
-            + SEGMENT_ADD_THRESHOLD + "). It is recommended to set batchSizePerServer to " + RECOMMENDED_BATCH_SIZE
-            + " or lower to avoid excessive load on servers.");
+    if (rebalanceSummaryResult != null) {
+      int maxSegmentsToAddOnServer = rebalanceSummaryResult.getSegmentInfo().getMaxSegmentsAddedToASingleServer();
+      int batchSizePerServer = rebalanceConfig.getBatchSizePerServer();
+      if (maxSegmentsToAddOnServer > SEGMENT_ADD_THRESHOLD) {
+        if (batchSizePerServer == RebalanceConfig.DISABLE_BATCH_SIZE_PER_SERVER
+            || batchSizePerServer > RECOMMENDED_BATCH_SIZE) {
+          pass = false;
+          warnings.add("Number of segments to add to a single server (" + maxSegmentsToAddOnServer + ") is high (>"
+              + SEGMENT_ADD_THRESHOLD + "). It is recommended to set batchSizePerServer to " + RECOMMENDED_BATCH_SIZE
+              + " or lower to avoid excessive load on servers.");
+        }
       }
+    } else {
+      // Rebalance summary should not be null when pre-checks are enabled unless an exception was thrown while
+      // calculating it
+      pass = false;
+      warnings.add("Could not assess batchSizePerServer recommendation as rebalance summary could not be calculated");
     }
 
     return pass ? RebalancePreCheckerResult.pass("All rebalance parameters look good")
@@ -439,8 +475,8 @@ public class DefaultRebalancePreChecker implements RebalancePreChecker {
       tierMessage = "\n" + StringUtil.join("\n", tierMessageList.toArray(String[]::new));
     }
     if (hasAnyReplicaGroup && !rebalanceConfig.isReassignInstances()) {
-      return RebalancePreCheckerResult.warn(
-          "reassignInstances is disabled, replica groups may not be updated.\n" + message + tierMessage);
+      return RebalancePreCheckerResult.warn("reassignInstances is disabled, replica groups may not be updated.\n"
+          + message + tierMessage);
     }
     return RebalancePreCheckerResult.pass(message + tierMessage);
   }
@@ -465,8 +501,7 @@ public class DefaultRebalancePreChecker implements RebalancePreChecker {
       return "numReplicaGroups: " + numReplicaGroups
           + ", numInstancesPerReplicaGroup: 0 (using as many instances as possible)";
     }
-    return "numReplicaGroups: " + numReplicaGroups
-        + ", numInstancesPerReplicaGroup: " + numInstancePerReplicaGroup;
+    return "numReplicaGroups: " + numReplicaGroups + ", numInstancesPerReplicaGroup: " + numInstancePerReplicaGroup;
   }
 
   private DiskUsageInfo getDiskUsageInfoOfInstance(String instanceId) {

@@ -21,14 +21,11 @@ package org.apache.pinot.integration.tests;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.google.common.base.Function;
 import java.io.File;
-import java.io.IOException;
 import java.net.URI;
-import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import javax.annotation.Nullable;
-import org.apache.commons.io.FileUtils;
 import org.apache.pinot.plugin.inputformat.avro.AvroRecordReader;
 import org.apache.pinot.plugin.segmentuploader.SegmentUploaderDefault;
 import org.apache.pinot.plugin.segmentwriter.filebased.FileBasedSegmentWriter;
@@ -41,21 +38,18 @@ import org.apache.pinot.spi.data.readers.GenericRow;
 import org.apache.pinot.spi.ingestion.batch.BatchConfigProperties;
 import org.apache.pinot.spi.ingestion.segment.uploader.SegmentUploader;
 import org.apache.pinot.spi.ingestion.segment.writer.SegmentWriter;
-import org.apache.pinot.spi.utils.JsonUtils;
 import org.apache.pinot.spi.utils.builder.TableNameBuilder;
 import org.apache.pinot.util.TestUtils;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.testng.Assert;
-import org.testng.annotations.AfterClass;
 import org.testng.annotations.BeforeClass;
 import org.testng.annotations.Test;
 
 
-/**
- * Tests creating segments via the {@link SegmentWriter} implementations
- */
-public class SegmentWriterUploaderIntegrationTest extends BaseClusterIntegrationTest {
+/// Tests creating segments via the [SegmentWriter] implementations
+@Test(suiteName = "CustomClusterIntegrationTest")
+public class SegmentWriterUploaderIntegrationTest extends SharedOfflineUploadIntegrationTestSuite {
 
   private static final Logger LOGGER = LoggerFactory.getLogger(SegmentWriterUploaderIntegrationTest.class);
 
@@ -67,12 +61,6 @@ public class SegmentWriterUploaderIntegrationTest extends BaseClusterIntegration
   public void setUp()
       throws Exception {
     TestUtils.ensureDirectoriesExistAndEmpty(_tempDir, _segmentDir, _tarDir);
-
-    // Start the Pinot cluster
-    startZk();
-    startController();
-    startBroker();
-    startServer();
 
     // Create and upload the schema
     _schema = createSchema();
@@ -91,15 +79,13 @@ public class SegmentWriterUploaderIntegrationTest extends BaseClusterIntegration
     batchConfigMap.put(BatchConfigProperties.PUSH_CONTROLLER_URI, getControllerBaseApiUrl());
     IngestionConfig ingestionConfig = new IngestionConfig();
     ingestionConfig.setBatchIngestionConfig(
-        new BatchIngestionConfig(Collections.singletonList(batchConfigMap), "APPEND", "HOURLY"));
+        new BatchIngestionConfig(List.of(batchConfigMap), "APPEND", "HOURLY"));
     return ingestionConfig;
   }
 
-  /**
-   * Write the records from 3 avro files into the Pinot table using the {@link FileBasedSegmentWriter}
-   * Calls {@link SegmentWriter#flush()} after writing records from each avro file
-   * Checks the number of segments created and total docs from the query
-   */
+  /// Write the records from 3 avro files into the Pinot table using the [FileBasedSegmentWriter]
+  /// Calls [SegmentWriter#flush()] after writing records from each avro file
+  /// Checks the number of segments created and total docs from the query
   @Test
   public void testFileBasedSegmentWriterAndDefaultUploader()
       throws Exception {
@@ -148,16 +134,14 @@ public class SegmentWriterUploaderIntegrationTest extends BaseClusterIntegration
     Assert.assertEquals(getNumSegments(), 3);
     // check totalDocs in query
     checkTotalDocsInQuery(totalDocs);
-
-    dropOfflineTable(_tableNameWithType);
   }
 
   private int getNumSegments()
-      throws IOException {
-    String jsonOutputStr = sendGetRequest(_controllerRequestURLBuilder.
-        forSegmentListAPI(_tableNameWithType, TableType.OFFLINE.toString()));
-    JsonNode array = JsonUtils.stringToJsonNode(jsonOutputStr);
-    return array.get(0).get("OFFLINE").size();
+      throws Exception {
+    List<String> segments =
+        getOrCreateAdminClient().getSegmentClient().listSegments(_tableNameWithType, TableType.OFFLINE.toString(),
+            false);
+    return segments.size();
   }
 
   private int getTotalDocsFromQuery()
@@ -167,21 +151,19 @@ public class SegmentWriterUploaderIntegrationTest extends BaseClusterIntegration
   }
 
   private int getNumDocsInLatestSegment()
-      throws IOException {
-    String jsonOutputStr = sendGetRequest(_controllerRequestURLBuilder.
-        forSegmentListAPI(_tableNameWithType, TableType.OFFLINE.toString()));
-    JsonNode array = JsonUtils.stringToJsonNode(jsonOutputStr);
-    JsonNode segments = array.get(0).get("OFFLINE");
-    String segmentName = segments.get(segments.size() - 1).asText();
-
-    jsonOutputStr = sendGetRequest(_controllerRequestURLBuilder.
-        forSegmentMetadata(_tableNameWithType, segmentName));
-    JsonNode metadata = JsonUtils.stringToJsonNode(jsonOutputStr);
-    return metadata.get("segment.total.docs").asInt();
+      throws Exception {
+    List<String> segments =
+        getOrCreateAdminClient().getSegmentClient().listSegments(_tableNameWithType, TableType.OFFLINE.toString(),
+            false);
+    String segmentName = segments.get(segments.size() - 1);
+    Map<String, Object> metadata =
+        getOrCreateAdminClient().getSegmentClient().getSegmentMetadata(_tableNameWithType, segmentName, null);
+    Object totalDocs = metadata.get("segment.total.docs");
+    return totalDocs == null ? 0 : Integer.parseInt(totalDocs.toString());
   }
 
   private void checkTotalDocsInQuery(long expectedTotalDocs) {
-    TestUtils.waitForCondition(new Function<Void, Boolean>() {
+    TestUtils.waitForCondition(new Function<>() {
       @Nullable
       @Override
       public Boolean apply(@Nullable Void aVoid) {
@@ -192,11 +174,11 @@ public class SegmentWriterUploaderIntegrationTest extends BaseClusterIntegration
           return null;
         }
       }
-    }, 100L, 120_000, "Failed to load " + expectedTotalDocs + " documents", true);
+    }, 100L, 120_000L, "Failed to load " + expectedTotalDocs + " documents");
   }
 
   private void checkNumSegments(int expectedNumSegments) {
-    TestUtils.waitForCondition(new Function<Void, Boolean>() {
+    TestUtils.waitForCondition(new Function<>() {
       @Nullable
       @Override
       public Boolean apply(@Nullable Void aVoid) {
@@ -207,17 +189,6 @@ public class SegmentWriterUploaderIntegrationTest extends BaseClusterIntegration
           return null;
         }
       }
-    }, 100L, 120_000, "Failed to load get num segments", true);
-  }
-
-  @AfterClass
-  public void tearDown()
-      throws Exception {
-    stopServer();
-    stopBroker();
-    stopController();
-    stopZk();
-
-    FileUtils.deleteDirectory(_tempDir);
+    }, 100L, 120_000L, "Failed to load get num segments");
   }
 }

@@ -161,6 +161,11 @@ public class PulsarMessageBatchTest {
     }
 
     @Override
+    public Optional<byte[]> getSchemaId() {
+      return Optional.empty();
+    }
+
+    @Override
     public boolean isReplicated() {
       return false;
     }
@@ -209,7 +214,8 @@ public class PulsarMessageBatchTest {
     PulsarConfig config = mock(PulsarConfig.class);
     when(config.getEnableKeyValueStitch()).thenReturn(false);
     List<BytesStreamMessage> streamMessages = List.of(PulsarUtils.buildPulsarStreamMessage(_message, config));
-    PulsarMessageBatch messageBatch = new PulsarMessageBatch(streamMessages, mock(MessageIdStreamOffset.class), false);
+    PulsarMessageBatch messageBatch =
+        new PulsarMessageBatch(streamMessages, mock(MessageIdStreamOffset.class), false, 0);
     byte[] valueBytes = messageBatch.getStreamMessage(0).getValue();
     assertEquals(valueBytes, _expectedValueBytes);
   }
@@ -219,7 +225,8 @@ public class PulsarMessageBatchTest {
     PulsarConfig config = mock(PulsarConfig.class);
     when(config.getEnableKeyValueStitch()).thenReturn(true);
     List<BytesStreamMessage> streamMessages = List.of(PulsarUtils.buildPulsarStreamMessage(_message, config));
-    PulsarMessageBatch messageBatch = new PulsarMessageBatch(streamMessages, mock(MessageIdStreamOffset.class), false);
+    PulsarMessageBatch messageBatch =
+        new PulsarMessageBatch(streamMessages, mock(MessageIdStreamOffset.class), false, 0);
     BytesStreamMessage streamMessage = messageBatch.getStreamMessage(0);
     byte[] keyValueBytes = streamMessage.getValue();
     assertNotNull(keyValueBytes);

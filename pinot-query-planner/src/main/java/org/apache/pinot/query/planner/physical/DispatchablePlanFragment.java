@@ -23,8 +23,10 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import org.apache.pinot.core.routing.TimeBoundaryInfo;
+import org.apache.pinot.core.routing.SegmentsToQuery;
+import org.apache.pinot.core.routing.timeboundary.TimeBoundaryInfo;
 import org.apache.pinot.query.planner.PlanFragment;
+import org.apache.pinot.query.planner.plannode.PlanNode;
 import org.apache.pinot.query.routing.QueryServerInstance;
 import org.apache.pinot.query.routing.WorkerMetadata;
 
@@ -43,13 +45,27 @@ public class DispatchablePlanFragment {
   // used for table scan stage - we use ServerInstance instead of VirtualServer
   // here because all virtual servers that share a server instance will have the
   // same segments on them
-  private final Map<Integer, Map<String, List<String>>> _workerIdToSegmentsMap;
+  private final Map<Integer, Map<String, SegmentsToQuery>> _workerIdToSegmentsMap;
 
   // used for passing custom properties to build StageMetadata on the server.
   private final Map<String, String> _customProperties;
 
   public DispatchablePlanFragment(PlanFragment planFragment) {
     this(planFragment, new ArrayList<>(), new HashMap<>(), new HashMap<>());
+  }
+
+  /// Returns a copy of `original` with its plan fragment root replaced by `newRoot`.
+  /// Worker metadata, server-instance mapping and the worker-to-segments map are shallow-copied so the new fragment is
+  /// independent of the original.
+  public static DispatchablePlanFragment copyWithRoot(DispatchablePlanFragment original, PlanNode newRoot) {
+    int fragmentId = original.getPlanFragment().getFragmentId();
+    DispatchablePlanFragment copy = new DispatchablePlanFragment(
+        new PlanFragment(fragmentId, newRoot, List.of()),
+        new ArrayList<>(original.getWorkerMetadataList()),
+        new HashMap<>(original.getServerInstanceToWorkerIdMap()),
+        new HashMap<>(original.getCustomProperties()));
+    copy.setWorkerIdToSegmentsMap(original.getWorkerIdToSegmentsMap());
+    return copy;
   }
 
   public DispatchablePlanFragment(PlanFragment planFragment, List<WorkerMetadata> workerMetadataList,
@@ -95,11 +111,11 @@ public class DispatchablePlanFragment {
     _customProperties.put(TIME_BOUNDARY_VALUE_KEY, timeBoundaryInfo.getTimeValue());
   }
 
-  public Map<Integer, Map<String, List<String>>> getWorkerIdToSegmentsMap() {
+  public Map<Integer, Map<String, SegmentsToQuery>> getWorkerIdToSegmentsMap() {
     return _workerIdToSegmentsMap;
   }
 
-  public void setWorkerIdToSegmentsMap(Map<Integer, Map<String, List<String>>> workerIdToSegmentsMap) {
+  public void setWorkerIdToSegmentsMap(Map<Integer, Map<String, SegmentsToQuery>> workerIdToSegmentsMap) {
     _workerIdToSegmentsMap.clear();
     _workerIdToSegmentsMap.putAll(workerIdToSegmentsMap);
   }

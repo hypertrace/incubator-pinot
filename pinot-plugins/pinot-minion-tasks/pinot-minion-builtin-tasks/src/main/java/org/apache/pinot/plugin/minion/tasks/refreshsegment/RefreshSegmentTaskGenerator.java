@@ -88,16 +88,9 @@ public class RefreshSegmentTaskGenerator extends BaseTaskGenerator {
     LOGGER.info("Start generating RefreshSegment tasks for table: {}", tableNameWithType);
 
     int tableNumTasks = 0;
-    int tableMaxNumTasks = RefreshSegmentTask.MAX_NUM_TASKS_PER_TABLE;
-    String tableMaxNumTasksConfig = taskConfigs.get(MinionConstants.TABLE_MAX_NUM_TASKS_KEY);
-    if (tableMaxNumTasksConfig != null) {
-      try {
-        tableMaxNumTasks = Integer.parseInt(tableMaxNumTasksConfig);
-      } catch (Exception e) {
-        tableMaxNumTasks = RefreshSegmentTask.MAX_NUM_TASKS_PER_TABLE;
-        LOGGER.warn("MaxNumTasks have been wrongly set for table : {}, and task {}", tableNameWithType, taskType);
-      }
-    }
+    // Get max number of subtasks for this table
+    int tableMaxNumTasks = getAndUpdateMaxNumSubTasks(taskConfigs,
+        RefreshSegmentTask.MAX_NUM_TASKS_PER_TABLE, tableNameWithType);
 
     // Get info about table and schema.
     Stat tableStat = pinotHelixResourceManager.getTableStat(tableNameWithType);
@@ -134,8 +127,12 @@ public class RefreshSegmentTaskGenerator extends BaseTaskGenerator {
       }
 
       Map<String, String> configs = new HashMap<>(getBaseTaskConfigs(tableConfig, List.of(segmentName)));
+      configs.putAll(MinionTaskUtils.getPushTaskConfig(tableNameWithType, taskConfigs, _clusterInfoAccessor));
       configs.put(MinionConstants.DOWNLOAD_URL_KEY, segmentZKMetadata.getDownloadUrl());
-      configs.put(MinionConstants.UPLOAD_URL_KEY, _clusterInfoAccessor.getVipUrl() + "/segments");
+      // Refresh can reuse the original index directory, whose metadata may name the source table. Other conversion
+      // tasks use v1 because they regenerate destination-bound metadata; any future artifact-reuse path must use v2.
+      configs.put(MinionConstants.UPLOAD_URL_KEY,
+          _clusterInfoAccessor.getVipUrlForLeadController(tableNameWithType) + "/v2/segments");
       configs.put(MinionConstants.ORIGINAL_SEGMENT_CRC_KEY, String.valueOf(segmentZKMetadata.getCrc()));
       pinotTaskConfigs.add(new PinotTaskConfig(taskType, configs));
       tableNumTasks++;
@@ -146,14 +143,12 @@ public class RefreshSegmentTaskGenerator extends BaseTaskGenerator {
     return pinotTaskConfigs;
   }
 
-  /**
-   * We need not refresh when: There were no tableConfig or schema updates after the last time the segment was
-   * refreshed by this task.
-   *
-   * Note that newly created segments after the latest tableConfig/schema update will still need to be refreshed. This
-   * is because inverted index created is disabled by default during segment generation. This can be added as an
-   * additional check in the future, if required.
-   */
+  /// We need not refresh when: There were no tableConfig or schema updates after the last time the segment was
+  /// refreshed by this task.
+  ///
+  /// Note that newly created segments after the latest tableConfig/schema update will still need to be refreshed. This
+  /// is because inverted index created is disabled by default during segment generation. This can be added as an
+  /// additional check in the future, if required.
   private boolean shouldRefreshSegment(SegmentZKMetadata segmentZKMetadata, TableConfig tableConfig, Stat tableStat,
       Stat schemaStat) {
     String tableNameWithType = tableConfig.getTableName();
