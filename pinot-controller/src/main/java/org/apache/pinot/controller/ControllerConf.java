@@ -336,8 +336,6 @@ public class ControllerConf extends PinotConfiguration {
   public static final String ENFORCE_POOL_BASED_ASSIGNMENT_KEY = "enforce.pool.based.assignment";
   public static final boolean DEFAULT_ENFORCE_POOL_BASED_ASSIGNMENT = false;
 
-  private volatile Boolean _clusterIngestionGroovyDisabled;
-
   public ControllerConf() {
     super(new HashMap<>());
   }
@@ -1107,15 +1105,11 @@ public class ControllerConf extends PinotConfiguration {
     return getProperty(CONTROLLER_RESOURCE_PACKAGES, DEFAULT_CONTROLLER_RESOURCE_PACKAGES);
   }
 
-  /// Updates the live cluster policy without mutating the instance configuration shared by request threads.
-  public void setClusterIngestionGroovyDisabled(boolean disabled) {
-    _clusterIngestionGroovyDisabled = disabled;
-  }
-
-  /// @return true if ingestion Groovy functions are disabled by the cluster policy or controller config.
+  /**
+   * @return true if Groovy functions are disabled in controller config, otherwise returns false.
+   */
   public boolean isDisableIngestionGroovy() {
-    Boolean clusterDisabled = _clusterIngestionGroovyDisabled;
-    return clusterDisabled != null ? clusterDisabled : getProperty(DISABLE_GROOVY, DEFAULT_DISABLE_GROOVY);
+    return getProperty(DISABLE_GROOVY, DEFAULT_DISABLE_GROOVY);
   }
 
   private long convertPeriodToUnit(String period, TimeUnit timeUnitToConvertTo) {
