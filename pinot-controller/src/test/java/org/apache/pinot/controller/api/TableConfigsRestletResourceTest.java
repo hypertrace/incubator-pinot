@@ -26,6 +26,7 @@ import java.io.IOException;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import org.apache.pinot.client.admin.PinotAdminClient;
 import org.apache.pinot.controller.ControllerConf;
 import org.apache.pinot.controller.helix.ControllerTest;
 import org.apache.pinot.core.realtime.impl.fakestream.FakeStreamConfigUtils;
@@ -544,6 +545,7 @@ public class TableConfigsRestletResourceTest extends ControllerTest {
   @Test
   public void testSchemaGroovyPolicy()
       throws Exception {
+    PinotAdminClient adminClient = getOrCreateAdminClient();
     ControllerConf controllerConf = DEFAULT_INSTANCE.getControllerConfig();
     boolean originalDisableGroovy = controllerConf.isDisableIngestionGroovy();
     String tableName = "tableConfigsSchemaGroovyPolicy";
@@ -553,40 +555,38 @@ public class TableConfigsRestletResourceTest extends ControllerTest {
     try {
       DEFAULT_INSTANCE.setClusterIngestionGroovyConfig(null);
       schema.getFieldSpecFor("dimA").setTransformFunction("Groovy({dimB.reverse()}, dimB)");
-      assertTrue(expectThrows(IOException.class, () -> sendPostRequest(
-          DEFAULT_INSTANCE.getControllerRequestURLBuilder().forTableConfigsValidate()
-              + "?validationTypesToSkip=ALL", tableConfigs.toJsonString())).getMessage().contains(disabledMessage));
-      assertTrue(expectThrows(IOException.class,
-          () -> sendPostRequest(_createTableConfigsUrl + "?validationTypesToSkip=ALL", tableConfigs.toJsonString()))
+      assertTrue(expectThrows(Exception.class,
+          () -> adminClient.getTableClient().validateTableConfigs(tableConfigs.toJsonString(), "ALL"))
+          .getMessage().contains(disabledMessage));
+      assertTrue(expectThrows(Exception.class,
+          () -> adminClient.getTableClient().createTableConfigs(tableConfigs.toJsonString(), "ALL", null))
           .getMessage().contains(disabledMessage));
       assertTrue(expectThrows(Exception.class, () -> sendPostRequest(
           DEFAULT_INSTANCE.getControllerRequestURLBuilder().forTableConfigsTune(), tableConfigs.toJsonString()))
           .getMessage().contains(disabledMessage));
 
       schema.getFieldSpecFor("dimA").setTransformFunction("reverse(dimB)");
-      sendPostRequest(_createTableConfigsUrl, tableConfigs.toJsonString());
+      adminClient.getTableClient().createTableConfigs(tableConfigs.toJsonString(), null, null);
       schema.getFieldSpecFor("dimA").setTransformFunction("Groovy({dimB.reverse()}, dimB)");
-      assertTrue(expectThrows(IOException.class, () -> sendPutRequest(
-          DEFAULT_INSTANCE.getControllerRequestURLBuilder().forTableConfigsUpdate(tableName)
-              + "?validationTypesToSkip=ALL", tableConfigs.toJsonString())).getMessage().contains(disabledMessage));
+      assertTrue(expectThrows(Exception.class, () -> adminClient.getTableClient()
+          .updateTableConfigs(tableName, tableConfigs.toJsonString(), "ALL", false, false))
+          .getMessage().contains(disabledMessage));
 
       DEFAULT_INSTANCE.setClusterIngestionGroovyConfig("false");
       IngestionConfig ingestionConfig = new IngestionConfig();
       ingestionConfig.setFilterConfig(new FilterConfig("Groovy({dimB.length() > 0}, dimB)"));
       tableConfigs.getOffline().setIngestionConfig(ingestionConfig);
-      sendPostRequest(DEFAULT_INSTANCE.getControllerRequestURLBuilder().forTableConfigsValidate(),
-          tableConfigs.toJsonString());
-      sendPutRequest(DEFAULT_INSTANCE.getControllerRequestURLBuilder().forTableConfigsUpdate(tableName),
-          tableConfigs.toJsonString());
+      adminClient.getTableClient().validateTableConfigs(tableConfigs.toJsonString(), null);
+      adminClient.getTableClient().updateTableConfigs(tableName, tableConfigs.toJsonString(), null, false, false);
 
       DEFAULT_INSTANCE.setClusterIngestionGroovyConfig("true");
       schema.getFieldSpecFor("dimA").setTransformFunction("reverse(dimB)");
-      assertTrue(expectThrows(IOException.class, () -> sendPostRequest(
-          DEFAULT_INSTANCE.getControllerRequestURLBuilder().forTableConfigsValidate(), tableConfigs.toJsonString()))
+      assertTrue(expectThrows(Exception.class,
+          () -> adminClient.getTableClient().validateTableConfigs(tableConfigs.toJsonString(), null))
           .getMessage().contains("Groovy filter functions are disabled for table config"));
     } finally {
       DEFAULT_INSTANCE.setClusterIngestionGroovyConfig(Boolean.toString(originalDisableGroovy));
-      sendDeleteRequest(DEFAULT_INSTANCE.getControllerRequestURLBuilder().forTableConfigsDelete(tableName));
+      adminClient.getTableClient().deleteTableConfigs(tableName, null);
     }
   }
 

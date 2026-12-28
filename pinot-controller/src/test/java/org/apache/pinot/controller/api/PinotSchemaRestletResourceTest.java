@@ -20,10 +20,11 @@ package org.apache.pinot.controller.api;
 
 import java.io.IOException;
 import java.util.List;
+import org.apache.pinot.client.admin.PinotAdminClient;
+import org.apache.pinot.segment.local.function.GroovyFunctionEvaluator;
 import org.apache.pinot.common.utils.SimpleHttpResponse;
 import org.apache.pinot.controller.ControllerConf;
 import org.apache.pinot.controller.helix.ControllerTest;
-import org.apache.pinot.segment.local.function.GroovyFunctionEvaluator;
 import org.apache.pinot.spi.data.DimensionFieldSpec;
 import org.apache.pinot.spi.data.FieldSpec.DataType;
 import org.apache.pinot.spi.data.Schema;
@@ -33,7 +34,6 @@ import org.testng.annotations.Test;
 
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertTrue;
-import static org.testng.Assert.expectThrows;
 import static org.testng.Assert.fail;
 
 
@@ -198,6 +198,7 @@ public class PinotSchemaRestletResourceTest {
   @Test
   public void testSchemaGroovyPolicy()
       throws Exception {
+    PinotAdminClient adminClient = TEST_INSTANCE.getOrCreateAdminClient();
     ControllerConf controllerConf = TEST_INSTANCE.getControllerConfig();
     boolean originalDisableGroovy = controllerConf.isDisableIngestionGroovy();
     String schemaName = "schemaGroovyPolicy";
@@ -211,35 +212,27 @@ public class PinotSchemaRestletResourceTest {
       // Even invalid Groovy must be rejected by policy before evaluator compilation.
       for (String prefix : List.of("Groovy", "groovy", "gRoOvY")) {
         schema.getFieldSpecFor("result").setTransformFunction(prefix + "({ def invalid = }, source)");
-        IOException error = expectThrows(IOException.class, () -> ControllerTest.sendPostRequest(
-            TEST_INSTANCE.getControllerRequestURLBuilder().forSchemaValidate(), schema.toSingleLineJsonString()));
-        assertTrue(error.getMessage().contains(disabledMessage), error.getMessage());
+        expectValidationExceptionWithMessage(
+            () -> adminClient.getSchemaClient().validateSchema(schema.toSingleLineJsonString()), disabledMessage);
       }
       schema.getFieldSpecFor("result").setTransformFunction("Groovy({source.reverse()}, source)");
-      IOException error = expectThrows(IOException.class, () -> ControllerTest.sendPostRequest(
-          TEST_INSTANCE.getControllerRequestURLBuilder().forSchemaCreate(), schema.toSingleLineJsonString()));
-      assertTrue(error.getMessage().contains(disabledMessage), error.getMessage());
+      expectValidationExceptionWithMessage(
+          () -> adminClient.getSchemaClient().createSchema(schema.toSingleLineJsonString()), disabledMessage);
 
       schema.getFieldSpecFor("result").setTransformFunction("groovySource");
-      ControllerTest.sendPostRequest(TEST_INSTANCE.getControllerRequestURLBuilder().forSchemaValidate(),
-          schema.toSingleLineJsonString());
+      adminClient.getSchemaClient().validateSchema(schema.toSingleLineJsonString());
       schema.getFieldSpecFor("result").setTransformFunction("reverse(source)");
-      ControllerTest.sendPostRequest(TEST_INSTANCE.getControllerRequestURLBuilder().forSchemaCreate(),
-          schema.toSingleLineJsonString());
+      adminClient.getSchemaClient().createSchema(schema.toSingleLineJsonString());
       schema.getFieldSpecFor("result").setTransformFunction("Groovy({source.reverse()}, source)");
-      error = expectThrows(IOException.class, () -> ControllerTest.sendPutRequest(
-          TEST_INSTANCE.getControllerRequestURLBuilder().forSchemaUpdate(schemaName),
-          schema.toSingleLineJsonString()));
-      assertTrue(error.getMessage().contains(disabledMessage), error.getMessage());
+      expectValidationExceptionWithMessage(
+          () -> adminClient.getSchemaClient().updateSchema(schemaName, schema.toSingleLineJsonString()),
+          disabledMessage);
 
       TEST_INSTANCE.setClusterIngestionGroovyConfig("false");
-      ControllerTest.sendPostRequest(TEST_INSTANCE.getControllerRequestURLBuilder().forSchemaValidate(),
-          schema.toSingleLineJsonString());
-      ControllerTest.sendPutRequest(TEST_INSTANCE.getControllerRequestURLBuilder().forSchemaUpdate(schemaName),
-          schema.toSingleLineJsonString());
-      ControllerTest.sendDeleteRequest(TEST_INSTANCE.getControllerRequestURLBuilder().forSchemaDelete(schemaName));
-      ControllerTest.sendPostRequest(TEST_INSTANCE.getControllerRequestURLBuilder().forSchemaCreate(),
-          schema.toSingleLineJsonString());
+      adminClient.getSchemaClient().validateSchema(schema.toSingleLineJsonString());
+      adminClient.getSchemaClient().updateSchema(schemaName, schema.toSingleLineJsonString());
+      adminClient.getSchemaClient().deleteSchema(schemaName);
+      adminClient.getSchemaClient().createSchema(schema.toSingleLineJsonString());
     } finally {
       TEST_INSTANCE.setClusterIngestionGroovyConfig(Boolean.toString(originalDisableGroovy));
       TEST_INSTANCE.getHelixResourceManager().deleteSchema(schemaName);
@@ -261,8 +254,7 @@ public class PinotSchemaRestletResourceTest {
         DimensionFieldSpec fieldSpec = schema.getDimensionFieldSpecs().get(0);
         fieldSpec.setTransformFunction("");
         fieldSpec.setVirtualColumnProvider("test");
-        ControllerTest.sendPostRequest(TEST_INSTANCE.getControllerRequestURLBuilder().forSchemaValidate(),
-            schema.toSingleLineJsonString());
+        TEST_INSTANCE.getOrCreateAdminClient().getSchemaClient().validateSchema(schema.toSingleLineJsonString());
       }
     } finally {
       GroovyFunctionEvaluator.setIngestionGroovyDisabled(false);
