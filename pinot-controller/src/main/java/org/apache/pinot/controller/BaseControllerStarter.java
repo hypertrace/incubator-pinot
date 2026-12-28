@@ -211,7 +211,8 @@ public abstract class BaseControllerStarter implements ServiceStartable {
     _config = new ControllerConf(pinotConfiguration.toMap());
     _clusterConfigChangeHandler = new DefaultClusterConfigChangeHandler();
     _clusterConfigChangeHandler.registerClusterConfigChangeListener((changedConfigs, clusterConfigs) -> {
-      boolean disabled = CommonConstants.Groovy.isControllerIngestionGroovyDisabled(clusterConfigs);
+      boolean disabled =
+          CommonConstants.Groovy.isIngestionGroovyDisabled(clusterConfigs.get(ControllerConf.DISABLE_GROOVY));
       TableConfigUtils.setDisableGroovy(disabled);
       _config.setClusterIngestionGroovyDisabled(disabled);
     });
@@ -478,7 +479,6 @@ public abstract class BaseControllerStarter implements ServiceStartable {
 
     LOGGER.info("Registering and connecting Helix participant manager as Helix Participant role");
     registerAndConnectAsHelixParticipant();
-    subscribeToClusterConfig();
 
     // LeadControllerManager needs to be started after the connection
     // as it can check Helix leadership and resource config only after connecting to Helix cluster.
@@ -502,6 +502,15 @@ public abstract class BaseControllerStarter implements ServiceStartable {
         new PinotLLCRealtimeSegmentManager(_helixResourceManager, _config, _controllerMetrics);
     // TODO: Need to put this inside HelixResourceManager when HelixControllerLeadershipManager is removed.
     _helixResourceManager.registerPinotLLCRealtimeSegmentManager(_pinotLLCRealtimeSegmentManager);
+
+    try {
+      // Register cluster config change handler with Helix
+      _helixParticipantManager.addClusterfigChangeListener(_clusterConfigChangeHandler);
+    } catch (Exception e) {
+      TableConfigUtils.setDisableGroovy(true);
+      _config.setClusterIngestionGroovyDisabled(true);
+      throw new IllegalStateException("Failed to register cluster config change handler", e);
+    }
 
     SegmentCompletionConfig segmentCompletionConfig = new SegmentCompletionConfig(_config);
 
@@ -838,18 +847,6 @@ public abstract class BaseControllerStarter implements ServiceStartable {
       throw new RuntimeException(
           "Error registering resource config listener for " + CommonConstants.Helix.LEAD_CONTROLLER_RESOURCE_NAME, e);
     }
-  }
-
-  @VisibleForTesting
-  void subscribeToClusterConfig() {
-    _clusterConfigChangeHandler.subscribe(_helixParticipantManager, () -> {
-      TableConfigUtils.setDisableGroovy(true);
-      _config.setClusterIngestionGroovyDisabled(true);
-    }, () -> {
-      if (_helixControllerManager != null) {
-        stopHelixController();
-      }
-    }, _executorService::shutdownNow);
   }
 
   private void updateInstanceConfigIfNeeded() {

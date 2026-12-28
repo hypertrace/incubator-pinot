@@ -246,7 +246,7 @@ public class ControllerTest {
       @Override
       protected Map<String, String> getDefaultClusterConfigs() {
         Map<String, String> configs = super.getDefaultClusterConfigs();
-        configs.put(CommonConstants.Groovy.INGESTION_GROOVY_DISABLED, "false");
+        configs.put(ControllerConf.DISABLE_GROOVY, "false");
         return configs;
       }
     };
@@ -992,13 +992,12 @@ public class ControllerTest {
     ConfigAccessor configAccessor = _helixManager.getConfigAccessor();
     ClusterConfig clusterConfig = configAccessor.getClusterConfig(getHelixClusterName());
     if (value == null) {
-      clusterConfig.getRecord().getSimpleFields().remove(CommonConstants.Groovy.INGESTION_GROOVY_DISABLED);
+      clusterConfig.getRecord().getSimpleFields().remove(ControllerConf.DISABLE_GROOVY);
     } else {
-      clusterConfig.getRecord().setSimpleField(CommonConstants.Groovy.INGESTION_GROOVY_DISABLED, value);
+      clusterConfig.getRecord().setSimpleField(ControllerConf.DISABLE_GROOVY, value);
     }
     configAccessor.setClusterConfig(getHelixClusterName(), clusterConfig);
-    boolean disabled =
-        CommonConstants.Groovy.isControllerIngestionGroovyDisabled(clusterConfig.getRecord().getSimpleFields());
+    boolean disabled = CommonConstants.Groovy.isIngestionGroovyDisabled(value);
     TestUtils.waitForCondition(aVoid -> _controllerConfig.isDisableIngestionGroovy() == disabled, 10_000L,
         "Controller did not apply the cluster ingestion Groovy policy");
   }
