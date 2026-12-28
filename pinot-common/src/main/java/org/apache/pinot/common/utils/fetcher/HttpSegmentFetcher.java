@@ -22,8 +22,6 @@ import com.google.common.annotations.VisibleForTesting;
 import com.google.common.net.InetAddresses;
 import java.io.File;
 import java.io.IOException;
-import java.net.Inet4Address;
-import java.net.InetAddress;
 import java.net.URI;
 import java.util.LinkedList;
 import java.util.List;
@@ -61,80 +59,50 @@ public class HttpSegmentFetcher extends BaseSegmentFetcher {
   @Override
   public void fetchSegmentToLocal(URI downloadURI, File dest)
       throws Exception {
-    fetchSegmentToLocal(downloadURI, dest, false);
-  }
-
-  void fetchSegmentToLocalForUpload(URI downloadURI, File dest)
-      throws Exception {
-    fetchSegmentToLocal(downloadURI, dest, true);
-  }
-
-  private void fetchSegmentToLocal(URI downloadURI, File dest, boolean forUpload)
-      throws Exception {
+    // Create a RoundRobinURIProvider to round robin IP addresses when retry uploading. Otherwise may always try to
+    // download from a same broken host as: 1) DNS may not RR the IP addresses 2) OS cache the DNS resolution result.
     RoundRobinURIProvider uriProvider = new RoundRobinURIProvider(List.of(downloadURI), true);
-    if (forUpload) {
-      validateUploadAddresses(downloadURI.getHost(), uriProvider);
-    }
 
     int retryCount = getRetryCount(uriProvider);
+
     _logger.info("Retry downloading for {} times. retryCount from pinot server config: {}, number of IP addresses for "
-        + "download source {}", retryCount, _retryCount, uriProvider.numAddresses(),
-        forUpload ? downloadURI.getHost() : downloadURI);
+        + "download URI: {}", retryCount, _retryCount, uriProvider.numAddresses());
     RetryPolicies.exponentialBackoffRetryPolicy(retryCount, _retryWaitMs, _retryDelayScaleFactor).attempt(() -> {
       URI uri = uriProvider.next();
-      Object source = forUpload ? downloadURI.getHost() : uri;
       try {
         String hostName = downloadURI.getHost();
         int port = downloadURI.getPort();
+        // If the original download address is specified as host name, need add a "HOST" HTTP header to the HTTP
+        // request. Otherwise, if the download address is a LB address, when the LB be configured as "disallow direct
+        // access by IP address", downloading will fail.
         List<Header> httpHeaders = new LinkedList<>();
         if (!InetAddresses.isInetAddress(hostName)) {
           httpHeaders.add(new BasicHeader(HttpHeaders.HOST, hostName + ":" + port));
         }
-        int statusCode = forUpload
-            ? _httpClient.downloadFileWithoutRedirects(uri, dest, _authProvider, httpHeaders)
-            : _httpClient.downloadFile(uri, dest, _authProvider, httpHeaders);
-        _logger.info("Downloaded segment from: {} to: {} of size: {}; Response status code: {}", source, dest,
+        int statusCode = _httpClient.downloadFile(uri, dest, _authProvider, httpHeaders);
+        _logger.info("Downloaded segment from: {} to: {} of size: {}; Response status code: {}", uri, dest,
             dest.length(), statusCode);
         return true;
       } catch (HttpErrorStatusException e) {
         int statusCode = e.getStatusCode();
         if (statusCode == HttpStatus.SC_NOT_FOUND || statusCode >= 500) {
-          _logger.warn("Got temporary error status code: {} while downloading segment from: {} to: {}", statusCode,
-              source, dest, e);
+          // Temporary exception
+          // 404 is treated as a temporary exception, as the downloadURI may be backed by multiple hosts,
+          // if singe host is down, can retry with another host.
+          _logger.warn("Got temporary error status code: {} while downloading segment from: {} to: {}", statusCode, uri,
+              dest, e);
           return false;
-        }
-        _logger.error("Got permanent error status code: {} while downloading segment from: {} to: {}, won't retry",
-            statusCode, source, dest, e);
-        throw e;
-      } catch (Exception e) {
-        if (forUpload) {
-          _logger.warn("Could not download segment from {}: {}", source, e.getClass().getSimpleName());
         } else {
-          _logger.warn("Caught exception while downloading segment from: {} to: {}", source, dest, e);
+          // Permanent exception
+          _logger.error("Got permanent error status code: {} while downloading segment from: {} to: {}, won't retry",
+              statusCode, uri, dest, e);
+          throw e;
         }
+      } catch (Exception e) {
+        _logger.warn("Caught exception while downloading segment from: {} to: {}", uri, dest, e);
         return false;
       }
     });
-  }
-
-  private static void validateUploadAddresses(String host, RoundRobinURIProvider uriProvider) {
-    boolean literalHost = InetAddresses.isUriInetAddress(host);
-    for (int i = 0; i < uriProvider.numAddresses(); i++) {
-      InetAddress address = InetAddresses.forUriString(uriProvider.next().getHost());
-      if (address.isAnyLocalAddress() || address.isLinkLocalAddress() || address.isMulticastAddress()
-          || (address.isLoopbackAddress() && !literalHost) || isReservedIPv4Address(address)) {
-        throw new IllegalArgumentException("HTTP upload source resolves to a restricted address");
-      }
-    }
-  }
-
-  private static boolean isReservedIPv4Address(InetAddress address) {
-    if (!(address instanceof Inet4Address)) {
-      return false;
-    }
-    byte[] bytes = address.getAddress();
-    int first = Byte.toUnsignedInt(bytes[0]);
-    return first == 0 || first >= 240;
   }
 
   private int getRetryCount(RoundRobinURIProvider uriProvider) {

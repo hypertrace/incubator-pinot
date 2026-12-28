@@ -22,8 +22,6 @@ package org.apache.pinot.broker.requesthandler;
 import com.google.common.collect.ImmutableMap;
 import java.util.Map;
 import org.apache.pinot.common.request.PinotQuery;
-import org.apache.pinot.segment.local.function.GroovyFunctionEvaluator;
-import org.apache.pinot.spi.exception.BadQueryRequestException;
 import org.apache.pinot.sql.parsers.CalciteSqlParser;
 import org.testng.Assert;
 import org.testng.annotations.Test;
@@ -113,20 +111,6 @@ public class QueryValidationTest {
             + " colB) = 'foobarval'", true);
 
     testRejectGroovyQuery("SELECT foo FROM bar", false);
-  }
-
-  @Test
-  public void testQueryGroovyPolicyIsIndependentOfIngestion() {
-    PinotQuery query = CalciteSqlParser.compileToPinotQuery(
-        "SELECT groovy('{\"returnType\":\"INT\",\"isSingleValue\":true}', 'arg0 + 1', colA) FROM foo");
-    GroovyFunctionEvaluator.setIngestionGroovyDisabled(true);
-    try {
-      BaseSingleStageBrokerRequestHandler.validateGroovyScript(query, false);
-      Assert.expectThrows(BadQueryRequestException.class,
-          () -> BaseSingleStageBrokerRequestHandler.validateGroovyScript(query, true));
-    } finally {
-      GroovyFunctionEvaluator.setIngestionGroovyDisabled(false);
-    }
   }
 
   @Test

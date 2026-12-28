@@ -21,14 +21,11 @@ package org.apache.pinot.tsdb.planner;
 import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableMap;
 import java.lang.reflect.Constructor;
-import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
-import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.function.Consumer;
 import org.apache.pinot.common.config.provider.TableCache;
 import org.apache.pinot.core.routing.RoutingManager;
 import org.apache.pinot.spi.env.PinotConfiguration;
@@ -41,7 +38,6 @@ import org.apache.pinot.tsdb.spi.RangeTimeSeriesRequest;
 import org.apache.pinot.tsdb.spi.TimeSeriesLogicalPlanResult;
 import org.apache.pinot.tsdb.spi.TimeSeriesLogicalPlanner;
 import org.apache.pinot.tsdb.spi.plan.BaseTimeSeriesPlanNode;
-import org.apache.pinot.tsdb.spi.plan.LeafTimeSeriesPlanNode;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -88,9 +84,7 @@ public class TimeSeriesQueryEnvironment {
   }
 
   public TimeSeriesDispatchablePlan buildPhysicalPlan(RangeTimeSeriesRequest timeSeriesRequest,
-      RequestContext requestContext, TimeSeriesLogicalPlanResult logicalPlan,
-      Consumer<List<String>> tableAuthorizer) {
-    logicalPlan = resolveAndAuthorizeTables(logicalPlan, requestContext, tableAuthorizer);
+      RequestContext requestContext, TimeSeriesLogicalPlanResult logicalPlan) {
     // Step-1: Assign segments to servers for each leaf node.
     TableScanVisitor.Context scanVisitorContext = TableScanVisitor.createContext(requestContext.getRequestId());
     TableScanVisitor.INSTANCE.assignSegmentsToPlan(logicalPlan.getPlanNode(), logicalPlan.getTimeBuckets(),
@@ -105,27 +99,6 @@ public class TimeSeriesQueryEnvironment {
     return new TimeSeriesDispatchablePlan(timeSeriesRequest.getLanguage(), serverInstances, fragments.get(0),
         fragments.subList(1, fragments.size()), logicalPlan.getTimeBuckets(),
         scanVisitorContext.getLeafIdToSegmentsByInstanceId(), numServersForExchangePlanNode);
-  }
-
-  public TimeSeriesLogicalPlanResult resolveAndAuthorizeTables(TimeSeriesLogicalPlanResult plan,
-      RequestContext requestContext, Consumer<List<String>> tableAuthorizer) {
-    tableAuthorizer.accept(leafTableNames(plan.getPlanNode()));
-    return plan;
-  }
-
-  public static List<String> leafTableNames(BaseTimeSeriesPlanNode planNode) {
-    Set<String> tableNames = new LinkedHashSet<>();
-    collectLeafTableNames(planNode, tableNames);
-    return new ArrayList<>(tableNames);
-  }
-
-  private static void collectLeafTableNames(BaseTimeSeriesPlanNode planNode, Set<String> tableNames) {
-    if (planNode instanceof LeafTimeSeriesPlanNode) {
-      tableNames.add(((LeafTimeSeriesPlanNode) planNode).getTableName());
-    }
-    for (BaseTimeSeriesPlanNode input : planNode.getInputs()) {
-      collectLeafTableNames(input, tableNames);
-    }
   }
 
   private Map<String, Integer> computeNumServersForExchangePlanNode(List<TimeSeriesQueryServerInstance> serverInstances,

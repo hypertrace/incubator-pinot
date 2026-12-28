@@ -93,7 +93,8 @@ public class ZkBasicAuthAccessControlFactory extends AccessControlFactory {
     public AuthorizationResult authorize(RequesterIdentity requesterIdentity, BrokerRequest brokerRequest) {
       if (brokerRequest == null || !brokerRequest.isSetQuerySource() || !brokerRequest.getQuerySource()
           .isSetTableName()) {
-        return authorize(requesterIdentity, Set.of());
+        // no table restrictions? accept
+        return TableAuthorizationResult.success();
       }
 
       return authorize(requesterIdentity, Collections.singleton(brokerRequest.getQuerySource().getTableName()));

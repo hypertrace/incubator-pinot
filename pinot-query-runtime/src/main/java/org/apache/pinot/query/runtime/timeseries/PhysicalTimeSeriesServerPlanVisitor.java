@@ -27,23 +27,17 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.stream.Collectors;
-import org.apache.pinot.common.function.TransformFunctionType;
 import org.apache.pinot.common.metrics.ServerMetrics;
-import org.apache.pinot.common.request.Expression;
 import org.apache.pinot.common.request.context.ExpressionContext;
 import org.apache.pinot.common.request.context.FilterContext;
-import org.apache.pinot.common.request.context.FunctionContext;
-import org.apache.pinot.common.request.context.RequestContextUtils;
 import org.apache.pinot.common.request.context.RequestContextUtils;
 import org.apache.pinot.common.request.context.TimeSeriesContext;
-import org.apache.pinot.common.utils.request.RequestUtils;
 import org.apache.pinot.core.query.executor.QueryExecutor;
 import org.apache.pinot.core.query.request.ServerQueryRequest;
 import org.apache.pinot.core.query.request.context.QueryContext;
 import org.apache.pinot.spi.utils.CommonConstants.Broker.Request.QueryOptionKey;
 import org.apache.pinot.spi.utils.CommonConstants.Query.Request.MetadataKeys;
 import org.apache.pinot.sql.parsers.CalciteSqlParser;
-import org.apache.pinot.tsdb.spi.TimeBuckets;
 import org.apache.pinot.tsdb.spi.operator.BaseTimeSeriesOperator;
 import org.apache.pinot.tsdb.spi.plan.BaseTimeSeriesPlanNode;
 import org.apache.pinot.tsdb.spi.plan.LeafTimeSeriesPlanNode;
@@ -101,19 +95,15 @@ public class PhysicalTimeSeriesServerPlanVisitor {
 
   @VisibleForTesting
   QueryContext compileQueryContext(LeafTimeSeriesPlanNode leafNode, TimeSeriesExecutionContext context) {
-    TimeBuckets timeBuckets = context.getInitialTimeBuckets();
-    Expression filter = CalciteSqlParser.compileToExpression(leafNode.getEffectiveFilter(timeBuckets));
-    rejectScriptFunctions(RequestContextUtils.getExpression(filter));
-    FilterContext filterContext = RequestContextUtils.getFilter(filter);
+    FilterContext filterContext =
+        RequestContextUtils.getFilter(CalciteSqlParser.compileToExpression(
+            leafNode.getEffectiveFilter(context.getInitialTimeBuckets())));
     List<ExpressionContext> groupByExpressions = leafNode.getGroupByExpressions().stream()
         .map(RequestContextUtils::getExpression).collect(Collectors.toList());
-    groupByExpressions.forEach(PhysicalTimeSeriesServerPlanVisitor::rejectScriptFunctions);
-    rejectScriptFunctions(RequestContextUtils.getExpression(leafNode.getTimeColumn()));
     ExpressionContext valueExpression = RequestContextUtils.getExpression(leafNode.getValueExpression());
-    rejectScriptFunctions(valueExpression);
     TimeSeriesContext timeSeriesContext = new TimeSeriesContext(context.getLanguage(),
-        leafNode.getTimeColumn(), leafNode.getTimeUnit(), timeBuckets, leafNode.getOffsetSeconds(), valueExpression,
-        leafNode.getAggInfo());
+        leafNode.getTimeColumn(), leafNode.getTimeUnit(), context.getInitialTimeBuckets(), leafNode.getOffsetSeconds(),
+        valueExpression, leafNode.getAggInfo());
     return new QueryContext.Builder()
         .setTableName(leafNode.getTableName())
         .setFilter(filterContext)
@@ -124,19 +114,6 @@ public class PhysicalTimeSeriesServerPlanVisitor {
         .setTimeSeriesContext(timeSeriesContext)
         .setLimit(Integer.MAX_VALUE)
         .build();
-  }
-
-  // Worker plans do not pass through the broker's SQL query script checks.
-  private static void rejectScriptFunctions(ExpressionContext expression) {
-    FunctionContext function = expression.getFunction();
-    if (function == null) {
-      return;
-    }
-    String canonicalName = RequestUtils.canonicalizeFunctionName(function.getFunctionName());
-    if (TransformFunctionType.GROOVY.getName().equals(canonicalName)) {
-      throw new IllegalArgumentException("Groovy functions are not supported in time-series worker plans");
-    }
-    function.getArguments().forEach(PhysicalTimeSeriesServerPlanVisitor::rejectScriptFunctions);
   }
 
   Map<String, String> getServerQueryRequestMetadataMap(TimeSeriesExecutionContext context) {

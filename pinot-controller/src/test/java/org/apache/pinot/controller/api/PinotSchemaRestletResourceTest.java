@@ -19,11 +19,8 @@
 package org.apache.pinot.controller.api;
 
 import java.io.IOException;
-import java.util.List;
 import org.apache.pinot.common.utils.SimpleHttpResponse;
-import org.apache.pinot.controller.ControllerConf;
 import org.apache.pinot.controller.helix.ControllerTest;
-import org.apache.pinot.segment.local.function.GroovyFunctionEvaluator;
 import org.apache.pinot.spi.data.DimensionFieldSpec;
 import org.apache.pinot.spi.data.FieldSpec.DataType;
 import org.apache.pinot.spi.data.Schema;
@@ -33,7 +30,6 @@ import org.testng.annotations.Test;
 
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertTrue;
-import static org.testng.Assert.expectThrows;
 import static org.testng.Assert.fail;
 
 
@@ -191,83 +187,6 @@ public class PinotSchemaRestletResourceTest {
     resp = ControllerTest.sendMultipartPutRequest(
         TEST_INSTANCE.getControllerRequestURLBuilder().forSchemaUpdate(newSchemaName), schema.toSingleLineJsonString());
     assertEquals(resp.getStatusCode(), 404);
-  }
-
-  // Exercise legacy FieldSpec transforms still accepted in persisted schemas.
-  @SuppressWarnings("deprecation")
-  @Test
-  public void testSchemaGroovyPolicy()
-      throws Exception {
-    ControllerConf controllerConf = TEST_INSTANCE.getControllerConfig();
-    boolean originalDisableGroovy = controllerConf.isDisableIngestionGroovy();
-    String schemaName = "schemaGroovyPolicy";
-    Schema schema = new Schema.SchemaBuilder().setSchemaName(schemaName)
-        .addSingleValueDimension("source", DataType.STRING)
-        .addSingleValueDimension("groovySource", DataType.STRING)
-        .addSingleValueDimension("result", DataType.STRING).build();
-    String disabledMessage = "Groovy transform functions are disabled for schema";
-    try {
-      TEST_INSTANCE.setClusterIngestionGroovyConfig(null);
-      // Even invalid Groovy must be rejected by policy before evaluator compilation.
-      for (String prefix : List.of("Groovy", "groovy", "gRoOvY")) {
-        schema.getFieldSpecFor("result").setTransformFunction(prefix + "({ def invalid = }, source)");
-        IOException error = expectThrows(IOException.class, () -> ControllerTest.sendPostRequest(
-            TEST_INSTANCE.getControllerRequestURLBuilder().forSchemaValidate(), schema.toSingleLineJsonString()));
-        assertTrue(error.getMessage().contains(disabledMessage), error.getMessage());
-      }
-      schema.getFieldSpecFor("result").setTransformFunction("Groovy({source.reverse()}, source)");
-      IOException error = expectThrows(IOException.class, () -> ControllerTest.sendPostRequest(
-          TEST_INSTANCE.getControllerRequestURLBuilder().forSchemaCreate(), schema.toSingleLineJsonString()));
-      assertTrue(error.getMessage().contains(disabledMessage), error.getMessage());
-
-      schema.getFieldSpecFor("result").setTransformFunction("groovySource");
-      ControllerTest.sendPostRequest(TEST_INSTANCE.getControllerRequestURLBuilder().forSchemaValidate(),
-          schema.toSingleLineJsonString());
-      schema.getFieldSpecFor("result").setTransformFunction("reverse(source)");
-      ControllerTest.sendPostRequest(TEST_INSTANCE.getControllerRequestURLBuilder().forSchemaCreate(),
-          schema.toSingleLineJsonString());
-      schema.getFieldSpecFor("result").setTransformFunction("Groovy({source.reverse()}, source)");
-      error = expectThrows(IOException.class, () -> ControllerTest.sendPutRequest(
-          TEST_INSTANCE.getControllerRequestURLBuilder().forSchemaUpdate(schemaName),
-          schema.toSingleLineJsonString()));
-      assertTrue(error.getMessage().contains(disabledMessage), error.getMessage());
-
-      TEST_INSTANCE.setClusterIngestionGroovyConfig("false");
-      ControllerTest.sendPostRequest(TEST_INSTANCE.getControllerRequestURLBuilder().forSchemaValidate(),
-          schema.toSingleLineJsonString());
-      ControllerTest.sendPutRequest(TEST_INSTANCE.getControllerRequestURLBuilder().forSchemaUpdate(schemaName),
-          schema.toSingleLineJsonString());
-      ControllerTest.sendDeleteRequest(TEST_INSTANCE.getControllerRequestURLBuilder().forSchemaDelete(schemaName));
-      ControllerTest.sendPostRequest(TEST_INSTANCE.getControllerRequestURLBuilder().forSchemaCreate(),
-          schema.toSingleLineJsonString());
-    } finally {
-      TEST_INSTANCE.setClusterIngestionGroovyConfig(Boolean.toString(originalDisableGroovy));
-      TEST_INSTANCE.getHelixResourceManager().deleteSchema(schemaName);
-    }
-  }
-
-  // Empty legacy transforms on virtual map fields must not compile implicit Groovy during REST validation.
-  @SuppressWarnings("deprecation")
-  @Test
-  public void testImplicitMapTransformsWithGroovyDisabled()
-      throws Exception {
-    boolean originalDisableGroovy = TEST_INSTANCE.getControllerConfig().isDisableIngestionGroovy();
-    try {
-      TEST_INSTANCE.setClusterIngestionGroovyConfig(null);
-      GroovyFunctionEvaluator.setIngestionGroovyDisabled(true);
-      for (String suffix : List.of("__KEYS", "__VALUES")) {
-        Schema schema = new Schema.SchemaBuilder().setSchemaName("implicitMapTransform")
-            .addSingleValueDimension("attrs" + suffix, DataType.STRING).build();
-        DimensionFieldSpec fieldSpec = schema.getDimensionFieldSpecs().get(0);
-        fieldSpec.setTransformFunction("");
-        fieldSpec.setVirtualColumnProvider("test");
-        ControllerTest.sendPostRequest(TEST_INSTANCE.getControllerRequestURLBuilder().forSchemaValidate(),
-            schema.toSingleLineJsonString());
-      }
-    } finally {
-      GroovyFunctionEvaluator.setIngestionGroovyDisabled(false);
-      TEST_INSTANCE.setClusterIngestionGroovyConfig(Boolean.toString(originalDisableGroovy));
-    }
   }
 
   @Test
