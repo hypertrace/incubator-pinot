@@ -38,6 +38,7 @@ import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.net.InetAddress;
 import java.net.URI;
+import java.net.URISyntaxException;
 import java.net.UnknownHostException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -71,6 +72,7 @@ import org.apache.commons.io.IOUtils;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.commons.lang3.tuple.ImmutablePair;
 import org.apache.commons.lang3.tuple.Pair;
+import org.apache.pinot.common.metadata.segment.SegmentZKMetadata;
 import org.apache.pinot.common.metrics.ControllerGauge;
 import org.apache.pinot.common.metrics.ControllerMeter;
 import org.apache.pinot.common.metrics.ControllerMetrics;
@@ -92,6 +94,8 @@ import org.apache.pinot.controller.api.access.Authenticate;
 import org.apache.pinot.controller.api.exception.ControllerApplicationException;
 import org.apache.pinot.controller.api.upload.SegmentMetadataInfo;
 import org.apache.pinot.controller.api.upload.SegmentUploadMetadata;
+import org.apache.pinot.controller.api.upload.SegmentUploadSourcePolicy;
+import org.apache.pinot.controller.api.upload.SegmentUploadSourcePolicy.Mode;
 import org.apache.pinot.controller.api.upload.SegmentValidationUtils;
 import org.apache.pinot.controller.api.upload.ZKOperator;
 import org.apache.pinot.controller.helix.core.PinotHelixResourceManager;
@@ -289,7 +293,13 @@ public class PinotSegmentUploadDownloadRestletResource {
                 "Source download URI is required in header field 'DOWNLOAD_URI' for URI upload mode",
                 Response.Status.BAD_REQUEST);
           }
-          downloadSegmentFileFromURI(sourceDownloadURIStr, destFile, tableName);
+          String requestedRawTableName = StringUtils.isNotEmpty(tableName)
+              ? TableNameBuilder.extractRawTableName(tableName) : null;
+          URI source = validateSource(provider, sourceDownloadURIStr, requestedRawTableName,
+              copySegmentToFinalLocation ? Mode.URI_COPY : Mode.URI_REFERENCE);
+          sourceDownloadURIStr = source.toString();
+          segmentDownloadURIStr = sourceDownloadURIStr;
+          fetchUploadSource(source, destFile);
           segmentSizeInBytes = destFile.length();
           break;
         case METADATA:
@@ -309,19 +319,7 @@ public class PinotSegmentUploadDownloadRestletResource {
               extractHttpHeader(headers, FileUploadDownloadClient.CustomHeaders.COPY_SEGMENT_TO_DEEP_STORE);
           copySegmentToFinalLocation = Boolean.parseBoolean(copySegmentToDeepStore);
           createSegmentFileFromMultipart(multiPart, destFile);
-          PinotFS pinotFS = null;
-          try {
-            URI segmentURI = new URI(sourceDownloadURIStr);
-            pinotFS = PinotFSFactory.create(segmentURI.getScheme());
-            segmentSizeInBytes = pinotFS.length(segmentURI);
-          } catch (Exception e) {
-            segmentSizeInBytes = -1;
-            LOGGER.warn("Could not fetch segment size for metadata push", e);
-          } finally {
-            if (pinotFS != null) {
-              pinotFS.close();
-            }
-          }
+          segmentSizeInBytes = -1;
           break;
         default:
           throw new ControllerApplicationException(LOGGER, "Unsupported upload type: " + uploadType,
@@ -351,6 +349,17 @@ public class PinotSegmentUploadDownloadRestletResource {
       String tableNameWithType = tableType == TableType.OFFLINE
           ? TableNameBuilder.OFFLINE.tableNameWithType(rawTableName)
           : TableNameBuilder.REALTIME.tableNameWithType(rawTableName);
+
+      if (uploadType == FileUploadType.METADATA) {
+        source = validateMetadataSource(provider, sourceDownloadURIStr, rawTableName, tableNameWithType, segmentName,
+            copySegmentToFinalLocation);
+        sourceDownloadURIStr = source.toString();
+        segmentDownloadURIStr = sourceDownloadURIStr;
+        segmentSizeInBytes = SegmentValidationUtils.getSegmentSizeFromFile(source);
+      } else if (uploadType == FileUploadType.SEGMENT && !copySegmentToFinalLocation) {
+        segmentDownloadURIStr = validateSource(provider, sourceDownloadURIStr, rawTableName,
+            Mode.SEGMENT_REFERENCE).toString();
+      }
 
       if (UploadedRealtimeSegmentName.isUploadedRealtimeSegmentName(segmentName) && tableType != TableType.REALTIME) {
         throw new ControllerApplicationException(LOGGER, "Cannot upload segment: " + segmentName
@@ -465,6 +474,13 @@ public class PinotSegmentUploadDownloadRestletResource {
     List<String> segmentNames = new ArrayList<>();
     Map<String, SegmentMetadataInfo> segmentsMetadataInfoMap = createSegmentsMetadataInfoMap(multiPart);
     LOGGER.info("Uploading segments in batch mode of size: {}", segmentsMetadataInfoMap.size());
+    boolean copySegmentToFinalLocation = Boolean.parseBoolean(
+        extractHttpHeader(headers, FileUploadDownloadClient.CustomHeaders.COPY_SEGMENT_TO_DEEP_STORE));
+    Map<String, URI> validatedSources = new HashMap<>();
+    for (Map.Entry<String, SegmentMetadataInfo> entry : segmentsMetadataInfoMap.entrySet()) {
+      validatedSources.put(entry.getKey(), validateMetadataSource(provider, entry.getValue().getSegmentDownloadURI(),
+          rawTableName, tableNameWithType, entry.getKey(), copySegmentToFinalLocation));
+    }
 
     try {
       int entryCount = 0;
@@ -475,12 +491,8 @@ public class PinotSegmentUploadDownloadRestletResource {
         File tempEncryptedFile;
         File tempDecryptedFile;
         File tempSegmentDir;
-        String sourceDownloadURIStr = segmentMetadataInfo.getSegmentDownloadURI();
-        if (StringUtils.isEmpty(sourceDownloadURIStr)) {
-          throw new ControllerApplicationException(LOGGER,
-              "'DOWNLOAD_URI' is required as a field within the multipart object for METADATA batch upload mode.",
-              Response.Status.BAD_REQUEST);
-        }
+        URI source = validatedSources.get(segmentName);
+        String sourceDownloadURIStr = source.toString();
         // The downloadUri for putting into segment zk metadata
         String segmentDownloadURIStr = sourceDownloadURIStr;
 
@@ -494,11 +506,6 @@ public class PinotSegmentUploadDownloadRestletResource {
 
         boolean encryptSegment = StringUtils.isNotEmpty(crypterClassNameInHeader);
         File destFile = encryptSegment ? tempEncryptedFile : tempDecryptedFile;
-        // override copySegmentToFinalLocation if override provided in headers:COPY_SEGMENT_TO_DEEP_STORE
-        // else set to false for backward compatibility
-        String copySegmentToDeepStore = extractHttpHeader(headers,
-            FileUploadDownloadClient.CustomHeaders.COPY_SEGMENT_TO_DEEP_STORE);
-        boolean copySegmentToFinalLocation = Boolean.parseBoolean(copySegmentToDeepStore);
         createSegmentFileFromSegmentMetadataInfo(segmentMetadataInfo, destFile);
         if (encryptSegment) {
           decryptFile(crypterClassNameInHeader, tempEncryptedFile, tempDecryptedFile);
@@ -516,7 +523,7 @@ public class PinotSegmentUploadDownloadRestletResource {
         }
         // TODO: Include the un-tarred segment size when using the METADATA push rest API. Currently we can only use the
         //  tarred segment size as an approximation. Additionally, add the storage quota check for batch upload mode.
-        long segmentSizeInBytes = getSegmentSizeFromFile(sourceDownloadURIStr);
+        long segmentSizeInBytes = SegmentValidationUtils.getSegmentSizeFromFile(source);
 
         // Encrypt segment
         String crypterNameInTableConfig = tableConfig.getValidationConfig().getCrypterClassName();
@@ -615,20 +622,47 @@ public class PinotSegmentUploadDownloadRestletResource {
     return out;
   }
 
-  private void downloadSegmentFileFromURI(String currentSegmentLocationURI, File destFile, String tableName)
-      throws Exception {
-    if (currentSegmentLocationURI == null || currentSegmentLocationURI.isEmpty()) {
-      throw new ControllerApplicationException(LOGGER, "Failed to get downloadURI, needed for URI upload",
-          Response.Status.BAD_REQUEST);
+  private URI validateSource(ControllerFilePathProvider provider, @Nullable String source,
+      @Nullable String rawTableName, Mode mode) {
+    if (StringUtils.isEmpty(source)) {
+      throw new ControllerApplicationException(LOGGER, "DOWNLOAD_URI is required", Response.Status.BAD_REQUEST);
     }
-    LOGGER.info("Downloading segment from {} to {} for table {}", currentSegmentLocationURI, destFile.getAbsolutePath(),
-        tableName);
-    URI uri = new URI(currentSegmentLocationURI);
-    if (uri.getScheme().equalsIgnoreCase("file")) {
-      throw new ControllerApplicationException(LOGGER, "Unsupported URI: " + currentSegmentLocationURI,
-          Response.Status.BAD_REQUEST);
+    try {
+      SegmentUploadSourcePolicy policy = new SegmentUploadSourcePolicy(provider.getDataDirURI(),
+          _controllerConf.getSegmentUploadAllowedSources(rawTableName));
+      return policy.validate(new URI(source), rawTableName, mode);
+    } catch (IllegalArgumentException | URISyntaxException e) {
+      LOGGER.debug("Could not validate segment upload source: {}", e.getClass().getSimpleName());
+      throw new ControllerApplicationException(LOGGER, "Segment upload source URI is not allowed; check "
+          + ControllerConf.SEGMENT_UPLOAD_ALLOWED_SOURCES, Response.Status.BAD_REQUEST);
     }
-    SegmentFetcherFactory.fetchSegmentToLocal(currentSegmentLocationURI, destFile);
+  }
+
+  private URI validateMetadataSource(ControllerFilePathProvider provider, @Nullable String source, String rawTableName,
+      String tableNameWithType, String segmentName, boolean copy) {
+    if (!copy && provider.getDataDirURI().getScheme().equals(CommonConstants.Segment.LOCAL_SEGMENT_SCHEME)) {
+      String controllerUrl = URIUtils.getPath(provider.getVip(), "segments", rawTableName,
+          URIUtils.encode(segmentName));
+      if (controllerUrl.equals(source)) {
+        SegmentZKMetadata existing = _pinotHelixResourceManager.getSegmentZKMetadata(tableNameWithType, segmentName);
+        if (existing != null && controllerUrl.equals(existing.getDownloadUrl())) {
+          return URI.create(controllerUrl);
+        }
+      }
+    }
+    return validateSource(provider, source, rawTableName, copy ? Mode.METADATA_COPY : Mode.METADATA_REFERENCE);
+  }
+
+  private static void fetchUploadSource(URI source, File destination) {
+    try {
+      SegmentFetcherFactory.fetchSegmentToLocalForUpload(source, destination);
+    } catch (IllegalArgumentException e) {
+      throw new ControllerApplicationException(LOGGER, "Segment upload source URI is not allowed",
+          Response.Status.BAD_REQUEST);
+    } catch (Exception e) {
+      throw new ControllerApplicationException(LOGGER, "Could not download segment from source",
+          Response.Status.INTERNAL_SERVER_ERROR);
+    }
   }
 
   private SegmentMetadata getSegmentMetadata(File tempDecryptedFile, File tempSegmentDir, String metadataProviderClass)
@@ -1109,21 +1143,7 @@ public class PinotSegmentUploadDownloadRestletResource {
   @VisibleForTesting
   static long getSegmentSizeFromFile(String sourceDownloadURIStr)
       throws IOException {
-    long segmentSizeInBytes = -1;
-    PinotFS pinotFS = null;
-    try {
-      URI segmentURI = new URI(sourceDownloadURIStr);
-      pinotFS = PinotFSFactory.create(segmentURI.getScheme());
-      segmentSizeInBytes = pinotFS.length(segmentURI);
-    } catch (Exception e) {
-      LOGGER.warn(String.format("Exception while determining segment size for segment download uri: %s",
-          sourceDownloadURIStr), e);
-    } finally {
-      if (pinotFS != null) {
-        pinotFS.close();
-      }
-    }
-    return segmentSizeInBytes;
+    return SegmentValidationUtils.getSegmentSizeFromFile(URI.create(sourceDownloadURIStr));
   }
 
   @VisibleForTesting

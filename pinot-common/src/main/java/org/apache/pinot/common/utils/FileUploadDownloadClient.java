@@ -1228,6 +1228,11 @@ public class FileUploadDownloadClient implements AutoCloseable {
     return _httpClient.downloadFile(uri, HttpClient.DEFAULT_SOCKET_TIMEOUT_MS, dest, authProvider, httpHeaders);
   }
 
+  public int downloadFileWithoutRedirects(URI uri, File dest, AuthProvider authProvider, List<Header> httpHeaders)
+      throws IOException, HttpErrorStatusException {
+    return _httpClient.downloadFile(uri, HttpClient.DEFAULT_SOCKET_TIMEOUT_MS, dest, authProvider, httpHeaders, false);
+  }
+
   /**
    * Download and untar a file in a streamed way with rate limit
    *

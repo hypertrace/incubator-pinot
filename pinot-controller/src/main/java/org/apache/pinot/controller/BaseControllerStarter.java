@@ -60,6 +60,7 @@ import org.apache.helix.store.zk.ZkHelixPropertyStore;
 import org.apache.helix.task.TaskDriver;
 import org.apache.helix.zookeeper.datamodel.ZNRecord;
 import org.apache.pinot.common.Utils;
+import org.apache.pinot.common.config.DefaultClusterConfigChangeHandler;
 import org.apache.pinot.common.config.TlsConfig;
 import org.apache.pinot.common.function.FunctionRegistry;
 import org.apache.pinot.common.http.PoolingHttpClientConnectionManagerHelper;
@@ -91,6 +92,7 @@ import org.apache.pinot.controller.api.access.AccessControlFactory;
 import org.apache.pinot.controller.api.events.MetadataEventNotifierFactory;
 import org.apache.pinot.controller.api.resources.ControllerFilePathProvider;
 import org.apache.pinot.controller.api.resources.InvalidControllerConfigException;
+import org.apache.pinot.controller.api.upload.SegmentUploadSourcePolicy;
 import org.apache.pinot.controller.cursors.ResponseStoreCleaner;
 import org.apache.pinot.controller.helix.RealtimeConsumerMonitor;
 import org.apache.pinot.controller.helix.SegmentStatusChecker;
@@ -176,6 +178,7 @@ public abstract class BaseControllerStarter implements ServiceStartable {
   protected ControllerConf.ControllerMode _controllerMode;
   protected HelixManager _helixControllerManager;
   protected HelixManager _helixParticipantManager;
+  protected DefaultClusterConfigChangeHandler _clusterConfigChangeHandler;
   protected PinotMetricsRegistry _metricsRegistry;
   protected ControllerMetrics _controllerMetrics;
   protected ValidationMetrics _validationMetrics;
@@ -209,9 +212,20 @@ public abstract class BaseControllerStarter implements ServiceStartable {
   public void init(PinotConfiguration pinotConfiguration)
       throws Exception {
     _config = new ControllerConf(pinotConfiguration.toMap());
+    _clusterConfigChangeHandler = new DefaultClusterConfigChangeHandler();
+    _clusterConfigChangeHandler.registerClusterConfigChangeListener((changedConfigs, clusterConfigs) -> {
+      boolean disabled = CommonConstants.Groovy.isControllerIngestionGroovyDisabled(clusterConfigs);
+      TableConfigUtils.setDisableGroovy(disabled);
+      _config.setClusterIngestionGroovyDisabled(disabled);
+    });
     _helixZkURL = HelixConfig.getAbsoluteZkPathForHelix(_config.getZkStr());
     _helixClusterName = _config.getHelixClusterName();
     ServiceStartableUtils.applyClusterConfig(_config, _helixZkURL, _helixClusterName, ServiceRole.CONTROLLER);
+    // Preserve the authoritative cluster policy across custom instance configuration hooks.
+    boolean ingestionGroovyDisabled = _config.getProperty(ControllerConf.DISABLE_GROOVY,
+        ControllerConf.DEFAULT_DISABLE_GROOVY);
+    _config.setClusterIngestionGroovyDisabled(ingestionGroovyDisabled);
+    SegmentUploadSourcePolicy.validateConfiguredSources(_config);
 
     PinotInsecureMode.setPinotInInsecureMode(Boolean.valueOf(
         _config.getProperty(CommonConstants.CONFIG_OF_PINOT_INSECURE_MODE,
@@ -468,6 +482,7 @@ public abstract class BaseControllerStarter implements ServiceStartable {
 
     LOGGER.info("Registering and connecting Helix participant manager as Helix Participant role");
     registerAndConnectAsHelixParticipant();
+    subscribeToClusterConfig();
 
     // LeadControllerManager needs to be started after the connection
     // as it can check Helix leadership and resource config only after connecting to Helix cluster.
@@ -827,6 +842,18 @@ public abstract class BaseControllerStarter implements ServiceStartable {
       throw new RuntimeException(
           "Error registering resource config listener for " + CommonConstants.Helix.LEAD_CONTROLLER_RESOURCE_NAME, e);
     }
+  }
+
+  @VisibleForTesting
+  void subscribeToClusterConfig() {
+    _clusterConfigChangeHandler.subscribe(_helixParticipantManager, () -> {
+      TableConfigUtils.setDisableGroovy(true);
+      _config.setClusterIngestionGroovyDisabled(true);
+    }, () -> {
+      if (_helixControllerManager != null) {
+        stopHelixController();
+      }
+    }, _executorService::shutdownNow);
   }
 
   private void updateInstanceConfigIfNeeded() {

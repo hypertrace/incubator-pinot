@@ -26,6 +26,7 @@ import java.io.IOException;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import org.apache.pinot.controller.ControllerConf;
 import org.apache.pinot.controller.helix.ControllerTest;
 import org.apache.pinot.core.realtime.impl.fakestream.FakeStreamConfigUtils;
 import org.apache.pinot.spi.config.TableConfigs;
@@ -33,6 +34,8 @@ import org.apache.pinot.spi.config.table.SegmentsValidationAndRetentionConfig;
 import org.apache.pinot.spi.config.table.TableConfig;
 import org.apache.pinot.spi.config.table.TableType;
 import org.apache.pinot.spi.config.table.TunerConfig;
+import org.apache.pinot.spi.config.table.ingestion.FilterConfig;
+import org.apache.pinot.spi.config.table.ingestion.IngestionConfig;
 import org.apache.pinot.spi.data.DateTimeFieldSpec;
 import org.apache.pinot.spi.data.FieldSpec;
 import org.apache.pinot.spi.data.MetricFieldSpec;
@@ -48,6 +51,8 @@ import org.testng.annotations.BeforeClass;
 import org.testng.annotations.Test;
 import org.testng.collections.Lists;
 
+import static org.testng.Assert.assertTrue;
+import static org.testng.Assert.expectThrows;
 import static org.testng.Assert.fail;
 
 
@@ -532,6 +537,57 @@ public class TableConfigsRestletResourceTest extends ControllerTest {
         tableConfigsResponse.getRealtime().getIndexingConfig().getInvertedIndexColumns().contains("dimA"));
 
     sendDeleteRequest(DEFAULT_INSTANCE.getControllerRequestURLBuilder().forTableConfigsDelete(tableName));
+  }
+
+  // Exercise legacy FieldSpec transforms supplied through the combined schema/table endpoints.
+  @SuppressWarnings("deprecation")
+  @Test
+  public void testSchemaGroovyPolicy()
+      throws Exception {
+    ControllerConf controllerConf = DEFAULT_INSTANCE.getControllerConfig();
+    boolean originalDisableGroovy = controllerConf.isDisableIngestionGroovy();
+    String tableName = "tableConfigsSchemaGroovyPolicy";
+    Schema schema = createDummySchema(tableName);
+    TableConfigs tableConfigs = new TableConfigs(tableName, schema, createOfflineTableConfig(tableName), null);
+    String disabledMessage = "Groovy transform functions are disabled for schema";
+    try {
+      DEFAULT_INSTANCE.setClusterIngestionGroovyConfig(null);
+      schema.getFieldSpecFor("dimA").setTransformFunction("Groovy({dimB.reverse()}, dimB)");
+      assertTrue(expectThrows(IOException.class, () -> sendPostRequest(
+          DEFAULT_INSTANCE.getControllerRequestURLBuilder().forTableConfigsValidate()
+              + "?validationTypesToSkip=ALL", tableConfigs.toJsonString())).getMessage().contains(disabledMessage));
+      assertTrue(expectThrows(IOException.class,
+          () -> sendPostRequest(_createTableConfigsUrl + "?validationTypesToSkip=ALL", tableConfigs.toJsonString()))
+          .getMessage().contains(disabledMessage));
+      assertTrue(expectThrows(Exception.class, () -> sendPostRequest(
+          DEFAULT_INSTANCE.getControllerRequestURLBuilder().forTableConfigsTune(), tableConfigs.toJsonString()))
+          .getMessage().contains(disabledMessage));
+
+      schema.getFieldSpecFor("dimA").setTransformFunction("reverse(dimB)");
+      sendPostRequest(_createTableConfigsUrl, tableConfigs.toJsonString());
+      schema.getFieldSpecFor("dimA").setTransformFunction("Groovy({dimB.reverse()}, dimB)");
+      assertTrue(expectThrows(IOException.class, () -> sendPutRequest(
+          DEFAULT_INSTANCE.getControllerRequestURLBuilder().forTableConfigsUpdate(tableName)
+              + "?validationTypesToSkip=ALL", tableConfigs.toJsonString())).getMessage().contains(disabledMessage));
+
+      DEFAULT_INSTANCE.setClusterIngestionGroovyConfig("false");
+      IngestionConfig ingestionConfig = new IngestionConfig();
+      ingestionConfig.setFilterConfig(new FilterConfig("Groovy({dimB.length() > 0}, dimB)"));
+      tableConfigs.getOffline().setIngestionConfig(ingestionConfig);
+      sendPostRequest(DEFAULT_INSTANCE.getControllerRequestURLBuilder().forTableConfigsValidate(),
+          tableConfigs.toJsonString());
+      sendPutRequest(DEFAULT_INSTANCE.getControllerRequestURLBuilder().forTableConfigsUpdate(tableName),
+          tableConfigs.toJsonString());
+
+      DEFAULT_INSTANCE.setClusterIngestionGroovyConfig("true");
+      schema.getFieldSpecFor("dimA").setTransformFunction("reverse(dimB)");
+      assertTrue(expectThrows(IOException.class, () -> sendPostRequest(
+          DEFAULT_INSTANCE.getControllerRequestURLBuilder().forTableConfigsValidate(), tableConfigs.toJsonString()))
+          .getMessage().contains("Groovy filter functions are disabled for table config"));
+    } finally {
+      DEFAULT_INSTANCE.setClusterIngestionGroovyConfig(Boolean.toString(originalDisableGroovy));
+      sendDeleteRequest(DEFAULT_INSTANCE.getControllerRequestURLBuilder().forTableConfigsDelete(tableName));
+    }
   }
 
   @Test

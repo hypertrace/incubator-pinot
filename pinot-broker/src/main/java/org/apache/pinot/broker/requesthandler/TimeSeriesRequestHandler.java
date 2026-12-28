@@ -26,10 +26,14 @@ import java.time.Duration;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
 import javax.annotation.Nullable;
+import javax.ws.rs.WebApplicationException;
 import javax.ws.rs.core.HttpHeaders;
+import javax.ws.rs.core.Response;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.hc.client5.http.io.HttpClientConnectionManager;
 import org.apache.http.NameValuePair;
@@ -45,7 +49,10 @@ import org.apache.pinot.common.metrics.BrokerTimer;
 import org.apache.pinot.common.response.BrokerResponse;
 import org.apache.pinot.common.response.PinotBrokerTimeSeriesResponse;
 import org.apache.pinot.common.utils.HumanReadableDuration;
+import org.apache.pinot.core.auth.Actions;
+import org.apache.pinot.core.auth.TargetType;
 import org.apache.pinot.query.service.dispatch.QueryDispatcher;
+import org.apache.pinot.spi.auth.AuthorizationResult;
 import org.apache.pinot.spi.env.PinotConfiguration;
 import org.apache.pinot.spi.trace.RequestContext;
 import org.apache.pinot.sql.parsers.SqlNodeAndOptions;
@@ -94,13 +101,15 @@ public class TimeSeriesRequestHandler extends BaseBrokerRequestHandler {
 
   @Override
   public PinotBrokerTimeSeriesResponse handleTimeSeriesRequest(String lang, String rawQueryParamString,
-      RequestContext requestContext) {
+      RequestContext requestContext, RequesterIdentity requesterIdentity, HttpHeaders httpHeaders) {
     PinotBrokerTimeSeriesResponse timeSeriesResponse = null;
     long queryStartTime = System.currentTimeMillis();
     try {
       _brokerMetrics.addMeteredGlobalValue(BrokerMeter.TIME_SERIES_GLOBAL_QUERIES, 1);
       requestContext.setBrokerId(_brokerId);
       requestContext.setRequestId(_requestIdGenerator.get());
+      AccessControl accessControl = _accessControlFactory.create();
+      checkAccess(accessControl.authorize(requesterIdentity));
       RangeTimeSeriesRequest timeSeriesRequest = null;
       try {
         timeSeriesRequest = buildRangeTimeSeriesRequest(lang, rawQueryParamString);
@@ -108,8 +117,10 @@ public class TimeSeriesRequestHandler extends BaseBrokerRequestHandler {
         return PinotBrokerTimeSeriesResponse.newErrorResponse("BAD_REQUEST", "Error building RangeTimeSeriesRequest");
       }
       TimeSeriesLogicalPlanResult logicalPlanResult = _queryEnvironment.buildLogicalPlan(timeSeriesRequest);
-      TimeSeriesDispatchablePlan dispatchablePlan =
-          _queryEnvironment.buildPhysicalPlan(timeSeriesRequest, requestContext, logicalPlanResult);
+      Consumer<List<String>> tableAuthorizer = authorizeLogicalTables(logicalPlanResult, accessControl,
+          requesterIdentity, httpHeaders);
+      TimeSeriesDispatchablePlan dispatchablePlan = _queryEnvironment.buildPhysicalPlan(timeSeriesRequest,
+          requestContext, logicalPlanResult, tableAuthorizer);
       timeSeriesResponse = _queryDispatcher.submitAndGet(requestContext, dispatchablePlan,
           timeSeriesRequest.getTimeout().toMillis(), new HashMap<>());
       return timeSeriesResponse;
@@ -183,6 +194,30 @@ public class TimeSeriesRequestHandler extends BaseBrokerRequestHandler {
     }
     // TODO: Pass full raw query param string to the request
     return new RangeTimeSeriesRequest(language, query, startTs, endTs, stepSeconds, timeout, queryParamString);
+  }
+
+  private void checkAccess(AuthorizationResult authorizationResult) {
+    if (!authorizationResult.hasAccess()) {
+      _brokerMetrics.addMeteredGlobalValue(BrokerMeter.REQUEST_DROPPED_DUE_TO_ACCESS_ERROR, 1);
+      throw new WebApplicationException("Permission denied. " + authorizationResult.getFailureMessage(),
+          Response.Status.FORBIDDEN);
+    }
+  }
+
+  private Consumer<List<String>> authorizeLogicalTables(TimeSeriesLogicalPlanResult plan, AccessControl accessControl,
+      RequesterIdentity identity, HttpHeaders headers) {
+    Set<String> tables = Set.copyOf(TimeSeriesQueryEnvironment.leafTableNames(plan.getPlanNode()));
+    try {
+      checkAccess(accessControl.authorize(identity, tables));
+    } catch (UnsupportedOperationException e) {
+      throw new WebApplicationException("The access control cannot authorize time-series tables", e,
+          Response.Status.FORBIDDEN);
+    }
+    return resolvedTables -> {
+      for (String table : resolvedTables) {
+        checkAccess(accessControl.authorize(headers, TargetType.TABLE, table, Actions.Table.QUERY));
+      }
+    };
   }
 
   public static Long getStepSeconds(@Nullable String step) {
