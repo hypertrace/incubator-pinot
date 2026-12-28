@@ -54,8 +54,6 @@ public class GroovyFunctionEvaluator implements FunctionEvaluator {
   private static final String SCRIPT_GROUP_NAME = "script";
   private static final String ARGUMENTS_SEPARATOR = ",";
 
-  private static volatile boolean _ingestionGroovyDisabled;
-
   private final List<String> _arguments;
   private final int _numArguments;
   private final Binding _binding;
@@ -63,16 +61,6 @@ public class GroovyFunctionEvaluator implements FunctionEvaluator {
   private final String _expression;
 
   public GroovyFunctionEvaluator(String closure) {
-    this(closure, false);
-  }
-
-  /// Creates a query evaluator without applying the ingestion policy.
-  public static GroovyFunctionEvaluator forQuery(String closure) {
-    return new GroovyFunctionEvaluator(closure, true);
-  }
-
-  private GroovyFunctionEvaluator(String closure, boolean forQuery) {
-    Preconditions.checkState(forQuery || !_ingestionGroovyDisabled, "Groovy ingestion compilation is disabled");
     _expression = closure;
     Matcher matcher = GROOVY_FUNCTION_PATTERN.matcher(closure);
     Preconditions.checkState(matcher.matches(), "Invalid transform expression: %s", closure);
@@ -89,28 +77,6 @@ public class GroovyFunctionEvaluator implements FunctionEvaluator {
 
   public static String getGroovyExpressionPrefix() {
     return GROOVY_EXPRESSION_PREFIX;
-  }
-
-  /// Controls new ingestion evaluator and validation-script compilation in this JVM.
-  public static void setIngestionGroovyDisabled(boolean disabled) {
-    _ingestionGroovyDisabled = disabled;
-  }
-
-  /// Parses an ingestion Groovy script and checks if it is valid.
-  public static void parseGroovyScript(String script) {
-    Preconditions.checkState(!_ingestionGroovyDisabled, "Groovy ingestion compilation is disabled");
-    parseScript(script);
-  }
-
-  /// Parses a query script without applying the ingestion policy.
-  public static void parseGroovyScriptForQuery(String script) {
-    parseScript(script);
-  }
-
-  private static void parseScript(String script) {
-    Matcher matcher = GROOVY_FUNCTION_PATTERN.matcher(script);
-    Preconditions.checkState(matcher.matches(), "Invalid transform expression: %s", script);
-    new GroovyShell(new Binding()).parse(matcher.group(SCRIPT_GROUP_NAME));
   }
 
   @Override
