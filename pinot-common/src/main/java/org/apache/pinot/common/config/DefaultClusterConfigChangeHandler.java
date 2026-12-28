@@ -28,6 +28,7 @@ import org.apache.helix.NotificationContext;
 import org.apache.helix.api.listeners.BatchMode;
 import org.apache.helix.api.listeners.ClusterConfigChangeListener;
 import org.apache.helix.model.ClusterConfig;
+import org.apache.pinot.common.utils.ExceptionUtils;
 import org.apache.pinot.spi.config.provider.PinotClusterConfigChangeListener;
 import org.apache.pinot.spi.config.provider.PinotClusterConfigProvider;
 import org.slf4j.Logger;
@@ -70,7 +71,7 @@ public class DefaultClusterConfigChangeHandler implements ClusterConfigChangeLis
     try {
       cleanup.run();
     } catch (RuntimeException e) {
-      cause.addSuppressed(e);
+      ExceptionUtils.suppress(e, cause);
     }
   }
 

@@ -27,7 +27,6 @@ import java.util.Collections;
 import java.util.List;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
-import org.apache.pinot.common.utils.config.IngestionGroovyConfigListener;
 import org.apache.pinot.spi.data.readers.GenericRow;
 
 
@@ -55,6 +54,8 @@ public class GroovyFunctionEvaluator implements FunctionEvaluator {
   private static final String SCRIPT_GROUP_NAME = "script";
   private static final String ARGUMENTS_SEPARATOR = ",";
 
+  private static volatile boolean _ingestionGroovyDisabled;
+
   private final List<String> _arguments;
   private final int _numArguments;
   private final Binding _binding;
@@ -71,8 +72,7 @@ public class GroovyFunctionEvaluator implements FunctionEvaluator {
   }
 
   private GroovyFunctionEvaluator(String closure, boolean forQuery) {
-    Preconditions.checkState(forQuery || !IngestionGroovyConfigListener.isIngestionGroovyDisabled(),
-        "Groovy ingestion compilation is disabled");
+    Preconditions.checkState(forQuery || !_ingestionGroovyDisabled, "Groovy ingestion compilation is disabled");
     _expression = closure;
     Matcher matcher = GROOVY_FUNCTION_PATTERN.matcher(closure);
     Preconditions.checkState(matcher.matches(), "Invalid transform expression: %s", closure);
@@ -93,13 +93,12 @@ public class GroovyFunctionEvaluator implements FunctionEvaluator {
 
   /// Controls new ingestion evaluator and validation-script compilation in this JVM.
   public static void setIngestionGroovyDisabled(boolean disabled) {
-    IngestionGroovyConfigListener.setIngestionGroovyDisabled(disabled);
+    _ingestionGroovyDisabled = disabled;
   }
 
   /// Parses an ingestion Groovy script and checks if it is valid.
   public static void parseGroovyScript(String script) {
-    Preconditions.checkState(!IngestionGroovyConfigListener.isIngestionGroovyDisabled(),
-        "Groovy ingestion compilation is disabled");
+    Preconditions.checkState(!_ingestionGroovyDisabled, "Groovy ingestion compilation is disabled");
     parseScript(script);
   }
 

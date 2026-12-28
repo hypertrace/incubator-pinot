@@ -27,6 +27,7 @@ import org.apache.helix.zookeeper.datamodel.ZNRecord;
 import org.apache.helix.zookeeper.datamodel.serializer.ZNRecordSerializer;
 import org.apache.helix.zookeeper.impl.client.ZkClient;
 import org.apache.pinot.common.config.DefaultClusterConfigChangeHandler;
+import org.apache.pinot.common.evaluator.GroovyFunctionEvaluator;
 import org.apache.pinot.common.utils.ServiceStartableUtils;
 import org.apache.pinot.common.utils.ZkStarter;
 import org.apache.pinot.spi.env.PinotConfiguration;
@@ -43,8 +44,6 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertSame;
-import static org.testng.Assert.assertFalse;
-import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.expectThrows;
 
 
@@ -53,35 +52,36 @@ import static org.testng.Assert.expectThrows;
 @Test(singleThreaded = true)
 public class IngestionGroovyConfigListenerTest {
   private static final String KEY = Groovy.INGESTION_GROOVY_DISABLED;
+  private static final String EXPRESSION = "Groovy({value + 1}, value)";
 
   @AfterMethod(alwaysRun = true)
   public void restoreCompilation() {
-    IngestionGroovyConfigListener.setIngestionGroovyDisabled(false);
+    GroovyFunctionEvaluator.setIngestionGroovyDisabled(false);
   }
 
   @Test
   public void testLiveUpdatesAndRemoval() {
     DefaultClusterConfigChangeHandler handler = new DefaultClusterConfigChangeHandler();
     handler.registerClusterConfigChangeListener(new IngestionGroovyConfigListener());
-    IngestionGroovyConfigListener.applyClusterConfig(Map.of());
-    assertTrue(IngestionGroovyConfigListener.isIngestionGroovyDisabled());
+    expectThrows(IllegalStateException.class, () -> new GroovyFunctionEvaluator(EXPRESSION));
+    assertEquals(GroovyFunctionEvaluator.forQuery(EXPRESSION).evaluate(new Object[]{1}), 2);
 
     ClusterConfig config = new ClusterConfig("test");
     config.getRecord().setSimpleField(Groovy.DISABLE_INGESTION_GROOVY, "true");
     config.getRecord().setSimpleField(KEY, " false ");
     handler.onClusterConfigChange(config, null);
-    assertFalse(IngestionGroovyConfigListener.isIngestionGroovyDisabled());
+    assertEquals(new GroovyFunctionEvaluator(EXPRESSION).evaluate(new Object[]{1}), 2);
 
     config.getRecord().setSimpleField(Groovy.DISABLE_INGESTION_GROOVY, "false");
     config.getRecord().setSimpleField(KEY, "true");
     handler.onClusterConfigChange(config, null);
-    assertTrue(IngestionGroovyConfigListener.isIngestionGroovyDisabled());
+    expectThrows(IllegalStateException.class, () -> new GroovyFunctionEvaluator(EXPRESSION));
 
     config.getRecord().setSimpleField(KEY, "false");
     handler.onClusterConfigChange(config, null);
     config.getRecord().getSimpleFields().remove(KEY);
     handler.onClusterConfigChange(config, null);
-    assertTrue(IngestionGroovyConfigListener.isIngestionGroovyDisabled());
+    expectThrows(IllegalStateException.class, () -> GroovyFunctionEvaluator.parseGroovyScript(EXPRESSION));
   }
 
   @Test
@@ -91,11 +91,11 @@ public class IngestionGroovyConfigListenerTest {
     // The startup read enabled compilation, but the key was deleted before the first Helix callback.
     IngestionGroovyConfigListener.applyClusterConfig(Map.of(KEY, "false"));
     handler.onClusterConfigChange(new ClusterConfig("test"), null);
-    assertTrue(IngestionGroovyConfigListener.isIngestionGroovyDisabled());
+    expectThrows(IllegalStateException.class, () -> new GroovyFunctionEvaluator(EXPRESSION));
 
     IngestionGroovyConfigListener.applyClusterConfig(Map.of(KEY, "false"));
     IngestionGroovyConfigListener.applyClusterConfig(Map.of(KEY, "invalid", Groovy.DISABLE_INGESTION_GROOVY, "false"));
-    assertTrue(IngestionGroovyConfigListener.isIngestionGroovyDisabled());
+    expectThrows(IllegalStateException.class, () -> new GroovyFunctionEvaluator(EXPRESSION));
   }
 
   @Test
@@ -113,14 +113,14 @@ public class IngestionGroovyConfigListenerTest {
       Runnable[] cleanup = server
           ? new Runnable[]{executor::shutdownNow, serverCleanup}
           : new Runnable[]{executor::shutdownNow};
-      IngestionGroovyConfigListener.setIngestionGroovyDisabled(false);
+      GroovyFunctionEvaluator.setIngestionGroovyDisabled(false);
 
       IllegalStateException failure = expectThrows(IllegalStateException.class,
           () -> IngestionGroovyConfigListener.subscribeToClusterConfig(manager, handler, cleanup));
       assertSame(failure.getCause(), registrationFailure);
       assertEquals(registrationFailure.getSuppressed().length, 1);
       assertSame(registrationFailure.getSuppressed()[0], cleanupFailure);
-      assertTrue(IngestionGroovyConfigListener.isIngestionGroovyDisabled());
+      expectThrows(IllegalStateException.class, () -> new GroovyFunctionEvaluator(EXPRESSION));
       verify(manager).disconnect();
       verify(executor).shutdownNow();
       if (server) {
@@ -149,7 +149,7 @@ public class IngestionGroovyConfigListenerTest {
 
     IngestionGroovyConfigListener.subscribeToClusterConfig(manager, handler, cleanup);
 
-    assertTrue(IngestionGroovyConfigListener.isIngestionGroovyDisabled());
+    expectThrows(IllegalStateException.class, () -> new GroovyFunctionEvaluator(EXPRESSION));
     verify(manager, never()).disconnect();
     verifyNoInteractions(cleanup);
   }
@@ -174,7 +174,7 @@ public class IngestionGroovyConfigListenerTest {
         () -> IngestionGroovyConfigListener.subscribeToClusterConfig(manager, handler, cleanup));
 
     assertEquals(failure.getCause().getMessage(), "Helix did not deliver the initial cluster config");
-    assertTrue(IngestionGroovyConfigListener.isIngestionGroovyDisabled());
+    expectThrows(IllegalStateException.class, () -> new GroovyFunctionEvaluator(EXPRESSION));
     verify(manager).disconnect();
     verify(cleanup).run();
   }
@@ -193,20 +193,20 @@ public class IngestionGroovyConfigListenerTest {
       client.writeData(path, record);
       PinotConfiguration instance = new PinotConfiguration(Map.of(KEY, "true"));
       ServiceStartableUtils.applyClusterConfig(instance, zk.getZkUrl(), cluster, ServiceRole.SERVER);
-      assertFalse(IngestionGroovyConfigListener.isIngestionGroovyDisabled());
+      assertEquals(new GroovyFunctionEvaluator(EXPRESSION).evaluate(new Object[]{1}), 2);
 
       record.getSimpleFields().remove(KEY);
       record.setSimpleField(Groovy.DISABLE_INGESTION_GROOVY, "false");
       client.writeData(path, record);
       instance.setProperty(KEY, "false");
       ServiceStartableUtils.applyClusterConfig(instance, zk.getZkUrl(), cluster, ServiceRole.MINION);
-      assertTrue(IngestionGroovyConfigListener.isIngestionGroovyDisabled());
+      expectThrows(IllegalStateException.class, () -> new GroovyFunctionEvaluator(EXPRESSION));
 
-      IngestionGroovyConfigListener.setIngestionGroovyDisabled(false);
+      GroovyFunctionEvaluator.setIngestionGroovyDisabled(false);
       ServiceStartableUtils.applyClusterConfig(instance, zk.getZkUrl(), cluster, ServiceRole.CONTROLLER);
-      assertFalse(IngestionGroovyConfigListener.isIngestionGroovyDisabled());
+      assertEquals(new GroovyFunctionEvaluator(EXPRESSION).evaluate(new Object[]{1}), 2);
       ServiceStartableUtils.applyClusterConfig(instance, zk.getZkUrl(), "missing-cluster", ServiceRole.SERVER);
-      assertTrue(IngestionGroovyConfigListener.isIngestionGroovyDisabled());
+      expectThrows(IllegalStateException.class, () -> new GroovyFunctionEvaluator(EXPRESSION));
     } finally {
       client.close();
       ZkStarter.stopLocalZkServer(zk);

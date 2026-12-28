@@ -53,7 +53,6 @@ import org.apache.helix.model.builder.HelixConfigScopeBuilder;
 import org.apache.helix.participant.statemachine.StateModelFactory;
 import org.apache.helix.zookeeper.datamodel.ZNRecord;
 import org.apache.pinot.common.Utils;
-import org.apache.pinot.common.config.DefaultClusterConfigChangeHandler;
 import org.apache.pinot.common.config.TlsConfig;
 import org.apache.pinot.common.metadata.ZKMetadataProvider;
 import org.apache.pinot.common.metrics.ServerGauge;
@@ -147,7 +146,6 @@ public abstract class BaseServerStarter implements ServiceStartable {
   protected String _instanceId;
   protected HelixConfigScope _instanceConfigScope;
   protected HelixManager _helixManager;
-  protected DefaultClusterConfigChangeHandler _clusterConfigChangeHandler;
   protected HelixAdmin _helixAdmin;
   protected ServerInstance _serverInstance;
   protected AccessControlFactory _accessControlFactory;
@@ -163,9 +161,9 @@ public abstract class BaseServerStarter implements ServiceStartable {
       throws Exception {
     // Make a clone so that changes to the config won't propagate to the caller
     _serverConf = serverConf.clone();
-    _clusterConfigChangeHandler = new DefaultClusterConfigChangeHandler();
+_clusterConfigChangeHandler = new DefaultClusterConfigChangeHandler();
     _clusterConfigChangeHandler.registerClusterConfigChangeListener(new IngestionGroovyConfigListener());
-    _zkAddress = _serverConf.getProperty(CommonConstants.Helix.CONFIG_OF_ZOOKEEPR_SERVER);
+    _zkAddress = _serverConf.getProperty(CommonConstants.Helix.CONFIG_OF_ZOOKEEPER_SERVER);
     _helixClusterName = _serverConf.getProperty(CommonConstants.Helix.CONFIG_OF_CLUSTER_NAME);
     ServiceStartableUtils.applyClusterConfig(_serverConf, _zkAddress, _helixClusterName, ServiceRole.SERVER);
 
@@ -749,7 +747,7 @@ LOGGER.info("Initializing and registering the DefaultClusterConfigChangeHandler"
     }
   }
 
-  @VisibleForTesting
+@VisibleForTesting
   void subscribeToClusterConfig(InstanceDataManager instanceDataManager) {
     IngestionGroovyConfigListener.subscribeToClusterConfig(_helixManager, _clusterConfigChangeHandler,
         instanceDataManager::shutDown);
