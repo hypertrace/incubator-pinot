@@ -311,6 +311,7 @@ public class ControllerConf extends PinotConfiguration {
   private static final String DEFAULT_ACCESS_CONTROL_FACTORY_CLASS =
       "org.apache.pinot.controller.api.access.AllowAllAccessFactory";
   private static final String DEFAULT_ACCESS_CONTROL_USERNAME = "admin";
+  private static final String DEFAULT_ACCESS_CONTROL_PASSWORD = "admin";
   private static final String DEFAULT_LINEAGE_MANAGER =
       "org.apache.pinot.controller.helix.core.lineage.DefaultLineageManager";
   private static final long DEFAULT_SEGMENT_UPLOAD_TIMEOUT_IN_MILLIS = 600_000L; // 10 minutes
@@ -932,10 +933,7 @@ public class ControllerConf extends PinotConfiguration {
   }
 
   public String getInitAccessControlPassword() {
-    String password = getProperty(ACCESS_CONTROL_PASSWORD);
-    Preconditions.checkState(StringUtils.isNotBlank(password),
-        "Set %s to a nonblank password to initialize ZooKeeper access control", ACCESS_CONTROL_PASSWORD);
-    return password;
+    return getProperty(ACCESS_CONTROL_PASSWORD, DEFAULT_ACCESS_CONTROL_PASSWORD);
   }
 
   public String getAccessControlFactoryClass() {
